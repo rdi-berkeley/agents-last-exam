@@ -15,6 +15,7 @@ members = [
     "agent-last-exam",
     "ale-ale-claw",
     "ale-antigravity-cli",
+    "ale-car",
     "ale-claude-code",
     "ale-codex",
     "ale-cursor-cli",
@@ -217,6 +218,11 @@ requires-dist = [
 name = "ale-antigravity-cli"
 version = "0.1.0"
 source = { editable = "ale_run/agents/antigravity_cli" }
+
+[[package]]
+name = "ale-car"
+version = "0.1.0"
+source = { editable = "ale_run/agents/car" }
 
 [[package]]
 name = "ale-claude-code"
