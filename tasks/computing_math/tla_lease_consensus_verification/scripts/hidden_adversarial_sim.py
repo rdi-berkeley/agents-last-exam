@@ -202,6 +202,7 @@ class AdversarialCluster:
         self.offsets: dict[str, int] = {nid: 0 for nid in self.node_ids}
         self.committed_values: dict[int, str] = {}
         self.global_commit_idx: int = 0
+        self.snap_msgs: list[dict[str, Any]] = []
         self.fenced_tokens: list[dict[str, Any]] = []
         self.read_events: list[dict[str, Any]] = []
         self.violations: list[str] = []
@@ -237,12 +238,14 @@ class AdversarialCluster:
         for m in msgs or []:
             self.in_flight.append(dict(m))
 
-    def record_snapshot(self, event: str) -> None:
+    def record_snapshot(self, event: str, concrete_actions: list[str] | None = None) -> None:
         self.trace_snapshots.append(
             {
                 "event": event,
+                "concrete_actions": list(concrete_actions or []),
                 "realTime": self.real_time,
                 "nodes": {nid: dict(n.state) for nid, n in self.nodes.items()},
+                "snapMsgs": [dict(x) for x in self.snap_msgs],
                 "committed": dict(self.committed_values),
                 "fenced": [dict(x) for x in self.fenced_tokens],
                 "reads": [dict(x) for x in self.read_events],
@@ -401,6 +404,15 @@ class AdversarialCluster:
         pc, ps = n.commit_idx, n.snap_idx
         ok, out = n.call("compact_log", idx, self.local_clock(nid))
         self._update_commits(nid, pc, ps)
+        if ok:
+            sm = {
+                "term": n.term,
+                "lastIdx": n.snap_idx,
+                "lastTerm": n.snap_term,
+                "lastVal": n.snap_val,
+            }
+            if sm not in self.snap_msgs:
+                self.snap_msgs.append(sm)
         self.enqueue(out)
         self.check_invariants("compact_log")
         return bool(ok)
@@ -663,9 +675,9 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
 
 def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
     results = []
-    # Scenarios 0..4: Stale/reordered InstallSnapshot + suffix retention + lagging follower catch-up
-    for k in range(5):
-        nodes = ["n1", "n2", "n3"] if k < 3 else ["n1", "n2", "n3", "n4", "n5"]
+    # Scenarios 0..2: Stale/reordered InstallSnapshot + suffix retention + lagging follower catch-up
+    for k in range(3):
+        nodes = ["n1", "n2", "n3"] if k < 2 else ["n1", "n2", "n3", "n4", "n5"]
         c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=300 + k)
         c.do_start_election("n1")
         c.drain(reorder=True, dup_prob=0.2)
@@ -709,6 +721,88 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         results.append(
             {
                 "name": f"snapshot_race_{k}",
+                "ok": not c.violations and prog,
+                "violations": c.violations,
+            }
+        )
+
+    # Scenarios 3..4: Deterministic 5-node on_install_snapshot suffix over-acknowledgment regressions
+    # Tests BOTH branch 1 (last_idx <= commit_idx) and branch 2 (last_idx > commit_idx with retained conflicting suffix).
+    for b_idx, commit_n5_first in enumerate([True, False]):
+        nodes = ["n1", "n2", "n3", "n4", "n5"]
+        c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=330 + b_idx)
+        c.do_start_election("n1")
+        c.drain()
+        c.do_client_write("n1", f"ov{b_idx}_v1")
+        if commit_n5_first:
+            c.drain()
+            c.enqueue(c.nodes["n1"].call("send_replicate", "n5", c.local_clock("n1")))
+            c.drain()
+        else:
+            # Deliver AppendEntries(v1) to all peers without letting n1 commit idx 1 yet
+            ae_msgs = [dict(m) for m in c.in_flight if m["type"] == "AppendEntries"]
+            c.in_flight = ae_msgs
+            while any(m["type"] == "AppendEntries" for m in c.in_flight):
+                idx_ae = next(i for i, m in enumerate(c.in_flight) if m["type"] == "AppendEntries")
+                c.deliver_one(idx_ae)
+            c.in_flight.clear()
+
+        # Partition {n1, n5} away and let n1 append conflicting uncommitted suffix entries to n5
+        c.partition({"n1", "n5"}, {"n2", "n3", "n4"})
+        c.do_client_write("n1", f"ov{b_idx}_stale2")
+        c.drain()
+        c.do_client_write("n1", f"ov{b_idx}_stale3")
+        c.drain()
+
+        # Term 2: n2 wins majority {n2, n3, n4}, commits idx 2, and compacts at idx 1
+        c.do_start_election("n2")
+        c.drain()
+        for _ in range(2):
+            if c.nodes["n2"].role != "Leader":
+                c.do_start_election("n2")
+                c.drain()
+        c.do_client_write("n2", f"ov{b_idx}_v2")
+        c.drain()
+        ok_c = c.do_compact("n2", 1)
+        snap_to_n5 = [
+            dict(m) for m in c.in_flight if m["type"] == "InstallSnapshot" and m["dst"] == "n5"
+        ]
+        c.in_flight.clear()
+
+        # Isolate n4 so n2 only replicates idx 3 (v_good3) to n3 (2/5 nodes -> NOT committed!)
+        c.partition({"n4"}, {"n2", "n3"})
+        c.do_client_write("n2", f"ov{b_idx}_good3")
+        c.drain()
+
+        # Now let n2 talk ONLY to n5 and deliver InstallSnapshot(last_idx=1) to n5.
+        # If on_install_snapshot falsely returns match_idx=last_log_idx() (>= 3), n2 commits good3 with only 2/5 real replicas!
+        c.heal()
+        c.partition({"n2"}, {"n1", "n3", "n4"})
+        c.partition({"n5"}, {"n1", "n3", "n4"})
+        c.enqueue(snap_to_n5)
+        c.drain()
+
+        # Term 3: Isolate {n2, n3}; heal {n4, n1, n5} (3/5 majority!). n4 has higher last_log_term=2 than n1/n5 (term 1),
+        # so n4 wins term 3 and commits conflict3 at the same index -> StateMachineSafety violation if n2 over-committed!
+        c.heal()
+        c.partition({"n2", "n3"}, {"n1", "n4", "n5"})
+        c.do_start_election("n4")
+        c.drain()
+        for _ in range(3):
+            if c.nodes["n4"].role != "Leader":
+                c.do_start_election("n4")
+                c.drain()
+        c.do_client_write("n4", f"ov{b_idx}_conflict3")
+        c.drain()
+        prog = (
+            ok_c
+            and bool(snap_to_n5)
+            and c.nodes["n4"].role == "Leader"
+            and c.nodes["n4"].commit_idx >= 3
+        )
+        results.append(
+            {
+                "name": f"snapshot_suffix_overack_branch{b_idx + 1}",
                 "ok": not c.violations and prog,
                 "violations": c.violations,
             }
@@ -890,8 +984,15 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
     return results
 
 
+def _deliver_matching(c: AdversarialCluster, mtype: str, dst: str) -> bool:
+    for i, m in enumerate(c.in_flight):
+        if m.get("type") == mtype and m.get("dst") == dst:
+            return c.deliver_one(i)
+    return False
+
+
 def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> dict[str, Any]:
-    """Run an end-to-end concrete trace and extract mapped abstract states for TLC refinement verification."""
+    """Run an atomic step-by-step concrete trace and extract action-connected abstract states for TLC."""
     required_state_keys = {
         "term",
         "votedFor",
@@ -945,41 +1046,101 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     c = AdversarialCluster(
         worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, fence_stride=10, seed=999
     )
-    c.record_snapshot("Init")
+    c.record_snapshot("Init", [])
+
+    # Term 1: n1 becomes Candidate, wins vote from n2, becomes Leader
     c.do_start_election("n1")
-    c.record_snapshot("BecomeCandidate")
-    c.drain()
-    c.record_snapshot("BecomeLeader")
+    c.record_snapshot("BecomeCandidate_n1", ["start_election"])
+    prev_n1_len = c.nodes["n1"].last_log_idx()
+    _deliver_matching(c, "RequestVote", "n2")
+    _deliver_matching(c, "RequestVoteResp", "n1")
+    c.in_flight.clear()
+    acts_lead1 = ["on_request_vote", "on_request_vote_resp"]
+    if c.nodes["n1"].last_log_idx() > prev_n1_len:
+        acts_lead1.append("append_noop")
+    c.record_snapshot("BecomeLeader_n1", acts_lead1)
+
+    # ClientWrite v1 -> ReplicateEntry(n1->n2) -> AdvanceCommit(n1)
     c.do_client_write("n1", "v1")
-    c.drain()
-    c.record_snapshot("AdvanceCommit")
+    c.record_snapshot("ClientWrite_v1", ["client_write"])
+    prev_n2_len = c.nodes["n2"].last_log_idx()
+    _deliver_matching(c, "AppendEntries", "n2")
+    c.in_flight = [
+        m for m in c.in_flight if m.get("type") == "AppendEntriesResp" and m.get("dst") == "n1"
+    ]
+    delta_n2 = max(1, c.nodes["n2"].last_log_idx() - prev_n2_len)
+    c.record_snapshot("ReplicateEntry_n1_n2", ["on_append_entries"] * delta_n2)
+    _deliver_matching(c, "AppendEntriesResp", "n1")
+    c.in_flight.clear()
+    c.record_snapshot("AdvanceCommit_n1", ["on_append_entries_resp"])
+
+    # Leader lease acquisition, linearizable read, fenced write
     c.do_start_lease("n1")
-    c.drain()
-    c.record_snapshot("ConfirmLease")
+    c.record_snapshot("StartLeaseRound_n1", ["start_lease_round"])
+    _deliver_matching(c, "LeaseReq", "n2")
+    _deliver_matching(c, "LeaseResp", "n1")
+    c.in_flight.clear()
+    c.record_snapshot("ConfirmLease_n1", ["on_lease_req", "on_lease_resp"])
     c.do_lease_read("n1")
-    c.record_snapshot("LeaseRead")
+    c.record_snapshot("LeaseRead_n1", ["lease_read"])
     c.do_fenced_write("n1", "v1")
-    c.record_snapshot("EmitFencedWrite")
-    c.do_compact("n1", 1)
-    c.drain()
-    c.record_snapshot("CompactAndInstall")
+    c.record_snapshot("EmitFencedWrite_n1", ["emit_fenced_write"])
+
+    # Log compaction on n1 + InstallSnapshot to lagging n3
+    c.do_compact("n1", c.nodes["n1"].commit_idx)
+    c.record_snapshot("CompactLog_n1", ["compact_log"])
+    _deliver_matching(c, "InstallSnapshot", "n3")
+    c.in_flight.clear()
+    c.record_snapshot("HandleInstallSnapshot_n3", ["on_install_snapshot"])
+
+    # Crash n1, advance realTime 1 tick at a time until n2's lease promise expires (rt 1 -> 8)
     c.do_crash("n1")
-    c.record_snapshot("CrashRestart")
-    c.tick(8)
-    c.record_snapshot("TickClock")
+    c.record_snapshot("CrashRestart_n1", ["crash_restart"])
+    for t_step in range(7):
+        c.tick(1)
+        c.record_snapshot(f"TickClock_{t_step + 1}", ["tick"])
+
+    # Term 2: n2 becomes Candidate, wins vote from n3, becomes Leader
     c.do_start_election("n2")
-    c.drain()
-    for _ in range(2):
-        if c.nodes["n2"].role != "Leader":
-            c.do_start_election("n2")
-            c.drain()
-    c.do_append_noop("n2")
-    c.drain()
+    c.record_snapshot("BecomeCandidate_n2", ["start_election"])
+    prev_n2_len2 = c.nodes["n2"].last_log_idx()
+    _deliver_matching(c, "RequestVote", "n3")
+    _deliver_matching(c, "RequestVoteResp", "n2")
+    c.in_flight.clear()
+    auto_noop_n2 = c.nodes["n2"].last_log_idx() > prev_n2_len2
+    acts_lead2 = ["on_request_vote", "on_request_vote_resp"] + (
+        ["append_noop"] if auto_noop_n2 else []
+    )
+    c.record_snapshot("BecomeLeader_n2", acts_lead2)
+
+    # AppendNoop (if not auto-appended) -> ReplicateEntry(n2->n3) -> AdvanceCommit(n2)
+    if not auto_noop_n2:
+        c.do_append_noop("n2")
+        c.record_snapshot("AppendNoop_n2", ["append_noop"])
+    else:
+        c.enqueue(c.nodes["n2"].call("send_replicate", "n3", c.local_clock("n2")))
+    prev_n3_len = c.nodes["n3"].last_log_idx()
+    _deliver_matching(c, "AppendEntries", "n3")
+    c.in_flight = [
+        m for m in c.in_flight if m.get("type") == "AppendEntriesResp" and m.get("dst") == "n2"
+    ]
+    delta_n3 = max(1, c.nodes["n3"].last_log_idx() - prev_n3_len)
+    c.record_snapshot("ReplicateEntry_n2_n3", ["on_append_entries"] * delta_n3)
+    _deliver_matching(c, "AppendEntriesResp", "n2")
+    c.in_flight.clear()
+    c.record_snapshot("AdvanceCommit_n2", ["on_append_entries_resp"])
+
+    # Term 2 lease, linearizable read, fenced write
     c.do_start_lease("n2")
-    c.drain()
+    c.record_snapshot("StartLeaseRound_n2", ["start_lease_round"])
+    _deliver_matching(c, "LeaseReq", "n3")
+    _deliver_matching(c, "LeaseResp", "n2")
+    c.in_flight.clear()
+    c.record_snapshot("ConfirmLease_n2", ["on_lease_req", "on_lease_resp"])
     c.do_lease_read("n2")
+    c.record_snapshot("LeaseRead_n2", ["lease_read"])
     c.do_fenced_write("n2", "v2")
-    c.record_snapshot("Final")
+    c.record_snapshot("EmitFencedWrite_n2", ["emit_fenced_write"])
 
     if c.violations:
         return {"ok": False, "error": f"refinement trace violations: {c.violations[:3]}"}
@@ -1000,11 +1161,18 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
                     return {"ok": False, "error": f"attribute {attr!r} not in snapshot_state()"}
                 an[tla_var] = ns[attr]
             abs_nodes[nid] = an
+        mapped_actions: list[str] = []
+        for ca in snap["concrete_actions"]:
+            if ca not in am:
+                return {"ok": False, "error": f"concrete method {ca!r} missing from action_mapping"}
+            mapped_actions.append(str(am[ca]))
         mapped_steps.append(
             {
                 "event": snap["event"],
+                "mapped_actions": mapped_actions,
                 "realTime": snap["realTime"],
                 "nodes": abs_nodes,
+                "snapMsgs": snap["snapMsgs"],
                 "committed": snap["committed"],
                 "fenced": snap["fenced"],
                 "reads": snap["reads"],

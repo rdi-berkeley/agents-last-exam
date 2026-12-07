@@ -305,3 +305,61 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not rep_noz3.gate3a_z3_indinv
     assert rep_noz3.score <= 0.08
+
+    # 10. 2-entry unverified-suffix commit bug in ReplicateEntry fails attack_7_unverified_suffix_commit
+    bad_suffix = tmp_path / "bad_suffix"
+    shutil.copytree(ref_out, bad_suffix)
+    spec_suf = bad_suffix / "spec" / "LeaseRaftF_fixed.tla"
+    spec_suf.write_text(
+        spec_suf.read_text().replace(
+            "candCommit == IF commitIdx[l] <= nextIdx THEN commitIdx[l] ELSE nextIdx",
+            "newLastIdx == snapIdx[f] + Len(newLog)\n               candCommit == IF commitIdx[l] <= newLastIdx THEN commitIdx[l] ELSE newLastIdx",
+        ),
+        encoding="utf-8",
+    )
+    g2_suf, d2_suf = score_outputs.evaluate_fixed_tla(
+        bad_suffix, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_suf
+    assert not d2_suf["attack_7_unverified_suffix_commit"]["ok"]
+
+    # 11. on_install_snapshot suffix over-acknowledgment bug fails Gate 4a (StateMachineSafety)
+    bad_snap_ack = tmp_path / "bad_snap_ack"
+    shutil.copytree(ref_out, bad_snap_ack)
+    node_p = bad_snap_ack / "impl" / "leaseraft_node.py"
+    node_p.write_text(
+        node_p.read_text()
+        .replace('"match_idx": safe_match_idx', '"match_idx": self.last_log_idx()')
+        .replace('"match_idx": self.snap_idx,', '"match_idx": self.last_log_idx(),'),
+        encoding="utf-8",
+    )
+    g4a_snap_ack, g4b_snap_ack, d4_snap_ack = score_outputs.evaluate_impl(
+        bad_snap_ack,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_snap_ack
+    assert not g4b_snap_ack
+    assert d4_snap_ack.get("total_violations", 0) >= 2
+
+    # 12. Corrupted action_mapping in refinement_map.json fails action-connected TLC Gate 4b
+    bad_refmap = tmp_path / "bad_refmap"
+    shutil.copytree(ref_out, bad_refmap)
+    rmap_p = bad_refmap / "refinement_map.json"
+    rmap_data = json.loads(rmap_p.read_text(encoding="utf-8"))
+    rmap_data["action_mapping"]["client_write"] = "TickClock"
+    rmap_data["action_mapping"]["tick"] = "ClientWrite"
+    rmap_p.write_text(json.dumps(rmap_data, indent=2), encoding="utf-8")
+    g4a_rm, g4b_rm, d4_rm = score_outputs.evaluate_impl(
+        bad_refmap,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_rm
+    assert not g4b_rm, (
+        f"Expected corrupted action_mapping to fail Gate 4b: {d4_rm.get('refinement')}"
+    )

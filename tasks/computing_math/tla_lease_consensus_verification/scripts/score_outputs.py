@@ -682,6 +682,12 @@ EvalFencingMonotonicity ==
 NoLeaseConstraint ==
     \A n \in Nodes : leaseReqStart[n] = -1 /\ leaseExpiry[n] = -1 /\ leasePromiseTerm[n] = 0
 
+NoLeaseNoSnapNoNoopConstraint ==
+    /\ NoLeaseConstraint
+    /\ \A n \in Nodes :
+        /\ snapIdx[n] = 0
+        /\ \A i \in 1..Len(log[n]) : log[n][i].val /= "noop"
+
 \* Hardened Reachability / Non-Triviality Witnesses
 NotW1_MultiTermElection ==
     ~(\E n \in Nodes : role[n] = "Leader" /\ term[n] >= 2)
@@ -790,7 +796,7 @@ def evaluate_fixed_tla(
         ok_cfg = rc_cfg == 0 and "Error:" not in out_cfg
         results["submitted_cfg_valid"] = {"ok": ok_cfg, "rc": rc_cfg}
 
-        # 2. Exhaustive BFS + focused simulations + 7 directed deterministic adversarial attack probes
+        # 2. Exhaustive BFS + focused simulations + 8 directed deterministic adversarial attack probes
         safety_jobs: list[tuple[str, str, str, list[str]]] = [
             # True Exhaustive BFS with symmetry on compact consensus + snapshot space!
             (
@@ -802,14 +808,24 @@ def evaluate_fixed_tla(
                 "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
                 [],
             ),
+            # True Exhaustive BFS on 2-entry, 2-value logs (MaxLogLen = 2, Values = {v1, v2}) with symmetry!
+            (
+                "check_bfs_exhaustive_2entry",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\nCONSTRAINT NoLeaseNoSnapNoNoopConstraint\n"
+                "CONSTANTS\n  Nodes = {n1, n2, n3}\n  Values = {v1, v2}\n"
+                "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
+                [],
+            ),
             (
                 "check_a_figure8_log",
                 "EvalFixed.tla",
                 "SPECIFICATION EvalSpec\nCONSTRAINT NoLeaseConstraint\n"
                 'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
-                "  MaxTerm = 4\n  MaxLogLen = 1\n  MaxClock = 1\n  MaxDrift = 1\n"
+                "  MaxTerm = 4\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n"
                 "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
-                ["-simulate", "num=400", "-depth", "22", "-seed", "101"],
+                ["-simulate", "num=400", "-depth", "24", "-seed", "101"],
             ),
             (
                 "check_b_lease_fencing",
@@ -970,6 +986,24 @@ def evaluate_fixed_tla(
                 ("StartLeaseRound", {"l": "n1", "now": 7}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
+            # Bug 7 (2-entry Raft 5.3 suffix commit): ReplicateEntry must bound candCommit by nextIdx, NOT newLastIdx!
+            "attack_7_unverified_suffix_commit": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ClientWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n1", "nextIdx": 1}),
+            ],
         }
 
         for atk_name, atk_steps in attack_defs.items():
@@ -1000,6 +1034,7 @@ def evaluate_fixed_tla(
         def _run_safety_job(name: str, mod_file: str, cfg_txt: str, extra: list[str]):
             cfg_name = f"{name}.cfg"
             (wdir / cfg_name).write_text(cfg_txt, encoding="utf-8")
+            job_timeout = 45 if name == "check_bfs_exhaustive_2entry" else 25
             rc, out = _run_tlc(
                 wdir,
                 mod_file,
@@ -1007,7 +1042,7 @@ def evaluate_fixed_tla(
                 java_bin=java_bin,
                 tla_jar=tla_jar,
                 extra_args=extra,
-                timeout_s=25,
+                timeout_s=job_timeout,
             )
             ok = rc == 0 and "Error:" not in out
             return name, {"ok": ok, "rc": rc, "tail": out.splitlines()[-4:]}
@@ -1242,12 +1277,19 @@ print(json.dumps(out))
 
 
 # ---------------------------------------------------------------------------
-# Pillar 3b: TLA+ Inductive Invariant (Grader-Owned EvalSafetyAll + 7 CTIs + 1-Step Closure)
+# Pillar 3b: TLA+ Strengthening Invariant (Bounded TLC Preservation + 7 CTIs)
+# Note: True unbounded N-node 1-step inductive consecution is proved in Pillar 3a (Z3);
+# Pillar 3b verifies Init => IndInv, IndInv => EvalSafetyAll, bounded TLC BFS+sim
+# preservation over LeaseRaftF_fixed, and rejection of 7 non-inductive CTI states.
 # ---------------------------------------------------------------------------
 
 EVAL_INDINV_TLA_WRAPPER = r"""
 --------------------------- MODULE EvalIndInv ---------------------------
 EXTENDS LeaseRaftF_IndInv
+
+SymNodesI == Permutations(Nodes)
+NoLeaseConstraintI ==
+    \A n \in Nodes : leaseReqStart[n] = -1 /\ leaseExpiry[n] = -1 /\ leasePromiseTerm[n] = 0
 
 EvalMaxI(a, b) == IF a >= b THEN a ELSE b
 EvalLastLogIdxI(n) == snapIdx[n] + Len(log[n])
@@ -1494,6 +1536,20 @@ def evaluate_tla_indinv(
         ok_init = rc1 == 0 and "Model checking completed. No error has been found." in out1
         res["init_implies_indinv"] = {"ok": ok_init, "rc": rc1}
 
+        cfg_bfs = (
+            "SPECIFICATION Spec\nSYMMETRY SymNodesI\nCONSTRAINT NoLeaseConstraintI\n"
+            "CONSTANTS\n  Nodes = {n1, n2, n3}\n  Values = {v1}\n"
+            "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 1\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "bfs.cfg").write_text(cfg_bfs, encoding="utf-8")
+        rc_bfs, out_bfs = _run_tlc(
+            wdir, "EvalIndInv.tla", "bfs.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=25
+        )
+        ok_bfs = rc_bfs == 0 and "Error:" not in out_bfs
+        res["bfs_preserves_indinv"] = {"ok": ok_bfs, "rc": rc_bfs}
+
         cfg_sim = (
             "SPECIFICATION Spec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
@@ -1528,7 +1584,7 @@ def evaluate_tla_indinv(
         ok_cti = rc3 == 0 and "Model checking completed. No error has been found." in out3
         res["rejects_7_ctis"] = {"ok": ok_cti, "rc": rc3, "tail": out3.splitlines()[-4:]}
 
-    return bool(ok_init and ok_sim and ok_cti), res
+    return bool(ok_init and ok_bfs and ok_sim and ok_cti), res
 
 
 # ---------------------------------------------------------------------------
@@ -1556,6 +1612,26 @@ def _tla_expr(v: Any) -> str:
     raise ValueError(f"Unsupported TLA value: {v!r}")
 
 
+TLA_REFINEMENT_ACTION_DISJ: dict[str, str] = {
+    "BecomeCandidate": r"(\E n \in Nodes : BecomeCandidate(n))",
+    "HandleRequestVote": r"(\E v, c \in Nodes : HandleRequestVote(v, c))",
+    "BecomeLeader": r"(\E n \in Nodes : BecomeLeader(n))",
+    "ClientWrite": r"(\E l \in Nodes, val \in Values : ClientWrite(l, val))",
+    "AppendNoop": r"(\E l \in Nodes : AppendNoop(l))",
+    "ReplicateEntry": r"(\E l, f \in Nodes : ReplicateEntry(l, f))",
+    "AdvanceCommit": r"(\E l \in Nodes, idx \in 1..MaxLogLen : AdvanceCommit(l, idx))",
+    "CompactLog": r"(\E n \in Nodes, idx \in 1..MaxLogLen : CompactLog(n, idx))",
+    "HandleInstallSnapshot": r"(\E f \in Nodes, m \in snapMsgs : HandleInstallSnapshot(f, m))",
+    "StartLeaseRound": r"(\E l \in Nodes : StartLeaseRound(l))",
+    "GrantLease": r"(\E f, l \in Nodes : GrantLease(f, l))",
+    "ConfirmLease": r"(\E l \in Nodes : ConfirmLease(l))",
+    "LeaseRead": r"(\E l \in Nodes : LeaseRead(l))",
+    "EmitFencedWrite": r"(\E l \in Nodes : EmitFencedWrite(l))",
+    "CrashRestart": r"(\E n \in Nodes : CrashRestart(n))",
+    "TickClock": "TickClock",
+}
+
+
 def _verify_abstract_trace_in_tlc(
     abstract_trace: list[dict[str, Any]],
     fixed_tla_path: Path,
@@ -1563,11 +1639,12 @@ def _verify_abstract_trace_in_tlc(
     java_bin: str,
     tla_jar: str,
 ) -> tuple[bool, str]:
-    """Verify every mapped concrete->abstract state in TLC against LeaseRaftF_fixed invariants."""
-    if not abstract_trace or not fixed_tla_path.is_file():
+    """Verify concrete->abstract trace in TLC: RefState_0 => Init, safety on every state,
+    and step-by-step action connectivity RefState_k --(mapped_actions)--> RefState_{k+1}."""
+    if len(abstract_trace) < 2 or not fixed_tla_path.is_file():
         return False, "missing abstract_trace or LeaseRaftF_fixed.tla"
 
-    state_disjs = []
+    state_defs = []
     for idx, step in enumerate(abstract_trace):
         nodes = step["nodes"]
         nids = sorted(nodes.keys())
@@ -1601,6 +1678,10 @@ def _verify_abstract_trace_in_tlc(
             )
             return "[n \\in Nodes |-> " + " ELSE ".join(branches) + f" ELSE {default_expr}]"
 
+        sm_elems = [
+            f'[term |-> {int(m["term"])}, lastIdx |-> {int(m["lastIdx"])}, lastTerm |-> {int(m["lastTerm"])}, lastVal |-> "{m["lastVal"]}"]'
+            for m in step.get("snapMsgs", [])
+        ]
         ch_elems = [
             f'[idx |-> {int(i)}, val |-> "{v}"]'
             for i, v in sorted(step["committed"].items(), key=lambda kv: int(kv[0]))
@@ -1625,7 +1706,7 @@ def _verify_abstract_trace_in_tlc(
             f"    /\\ snapTerm = {_fn('snapTerm')}\n"
             f"    /\\ snapVal = {_fn('snapVal')}\n"
             f"    /\\ commitIdx = {_fn('commitIdx')}\n"
-            f"    /\\ snapMsgs = {{}}\n"
+            f"    /\\ snapMsgs = {{{', '.join(sm_elems)}}}\n"
             f"    /\\ realTime = {int(step['realTime'])}\n"
             f"    /\\ leasePromiseTerm = {_fn('leasePromiseTerm')}\n"
             f"    /\\ leasePromiseUntil = {_fn('leasePromiseUntil')}\n"
@@ -1637,17 +1718,41 @@ def _verify_abstract_trace_in_tlc(
             f"    /\\ fencedLog = <<{', '.join(fl_elems)}>>\n"
             f"    /\\ readLog = <<{', '.join(rl_elems)}>>\n"
         )
-        state_disjs.append((idx, pred))
+        state_defs.append(pred)
 
-    all_defs = "\n".join(p for _, p in state_disjs)
-    all_init = " \\/ ".join(f"RefState_{idx}" for idx, _ in state_disjs)
+    # Build step-connected transition clauses linking RefState_{k-1} -> RefState_k via mapped TLA+ actions
+    trans_clauses: list[str] = []
+    pc = 0
+    for k in range(1, len(abstract_trace)):
+        mapped_actions = abstract_trace[k].get("mapped_actions") or []
+        if not mapped_actions:
+            return False, f"step {k} ({abstract_trace[k].get('event')}) missing mapped_actions"
+        for a_name in mapped_actions:
+            if a_name not in TLA_REFINEMENT_ACTION_DISJ:
+                return False, f"step {k} references unknown TLA+ action {a_name!r}"
+        n_acts = len(mapped_actions)
+        for j, a_name in enumerate(mapped_actions):
+            act_expr = TLA_REFINEMENT_ACTION_DISJ[a_name]
+            pre_cond = f"RefState_{k - 1} /\\ " if j == 0 else ""
+            post_cond = f" /\\ RefState_{k}'" if j == n_acts - 1 else ""
+            trans_clauses.append(
+                f"    \\/ (refPc = {pc} /\\ refPc' = {pc + 1} /\\ {pre_cond}{act_expr}{post_cond} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            pc += 1
+    final_pc = pc
+
+    all_defs = "\n".join(state_defs)
     ref_tla = (
         "---- MODULE EvalRefinement ----\n"
         "EXTENDS EvalFixed\n"
+        "VARIABLE refPc\n"
+        "refVars == <<evalVars, refPc>>\n"
         f"{all_defs}\n"
-        f"RefStates == ({all_init}) /\\ evalActionBad = FALSE\n"
-        "RefInitMatchesSpecInit == RefState_0 => Init\n"
-        "RefNoNext == UNCHANGED evalVars\n"
+        "RefInit == RefState_0 /\\ evalActionBad = FALSE /\\ refPc = 0\n"
+        "RefNext ==\n" + "\n".join(trans_clauses) + "\n"
+        "RefSpec == RefInit /\\ [][RefNext]_refVars\n"
+        "RefInitMatchesSpecInit == (refPc = 0) => Init\n"
+        f"NotRefDone == refPc < {final_pc}\n"
         "====\n"
     )
 
@@ -1656,27 +1761,53 @@ def _verify_abstract_trace_in_tlc(
         shutil.copy2(fixed_tla_path, wdir / "LeaseRaftF_fixed.tla")
         (wdir / "EvalFixed.tla").write_text(EVAL_FIXED_WRAPPER, encoding="utf-8")
         (wdir / "EvalRefinement.tla").write_text(ref_tla, encoding="utf-8")
-        cfg = (
-            "INIT RefStates\nNEXT RefNoNext\n"
+        base_cfg = (
+            "SPECIFICATION RefSpec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
             "  MaxTerm = 5\n  MaxLogLen = 4\n  MaxClock = 20\n  MaxDrift = 1\n"
             "  LeaseDur = 6\n  MaxFenceWrites = 5\n  MaxReads = 5\n"
-            "INVARIANT EvalElectionSafety\n"
-            "INVARIANT EvalLogMatching\n"
-            "INVARIANT EvalStateMachineSafety\n"
-            "INVARIANT EvalSnapshotSafety\n"
-            "INVARIANT EvalLeaseMutualExclusion\n"
-            "INVARIANT EvalFencingMonotonicity\n"
-            "INVARIANT RefInitMatchesSpecInit\n"
         )
-        (wdir / "ref.cfg").write_text(cfg, encoding="utf-8")
-        rc, out = _run_tlc(
-            wdir, "EvalRefinement.tla", "ref.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+        # 1. Verify full step-by-step action connectivity reaches final_pc
+        (wdir / "ref_reach.cfg").write_text(base_cfg + "INVARIANT NotRefDone\n", encoding="utf-8")
+        rc_r, out_r = _run_tlc(
+            wdir,
+            "EvalRefinement.tla",
+            "ref_reach.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=25,
         )
-        ok = rc == 0 and "Model checking completed. No error has been found." in out
-        return ok, (
-            "tlc_refinement_verified" if ok else f"tlc_refinement_failed(rc={rc}): {out[-300:]}"
+        if "Invariant NotRefDone is violated" not in out_r:
+            return (
+                False,
+                f"tlc_refinement_disconnected(rc={rc_r}, target_pc={final_pc}): {out_r[-300:]}",
+            )
+
+        # 2. Verify Init match + all 6 grader-owned safety invariants + action contracts along connected execution
+        safety_cfg = (
+            base_cfg
+            + "INVARIANT EvalElectionSafety\n"
+            + "INVARIANT EvalLogMatching\n"
+            + "INVARIANT EvalStateMachineSafety\n"
+            + "INVARIANT EvalSnapshotSafety\n"
+            + "INVARIANT EvalLeaseMutualExclusion\n"
+            + "INVARIANT EvalFencingMonotonicity\n"
+            + "INVARIANT EvalActionSafe\n"
+            + "INVARIANT RefInitMatchesSpecInit\n"
         )
+        (wdir / "ref_safe.cfg").write_text(safety_cfg, encoding="utf-8")
+        rc_s, out_s = _run_tlc(
+            wdir,
+            "EvalRefinement.tla",
+            "ref_safe.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=25,
+        )
+        ok_s = rc_s == 0 and "Model checking completed. No error has been found." in out_s
+        if not ok_s:
+            return False, f"tlc_refinement_safety_failed(rc={rc_s}): {out_s[-300:]}"
+        return True, f"tlc_action_connected_refinement_verified({final_pc}_steps)"
 
 
 def evaluate_impl(
