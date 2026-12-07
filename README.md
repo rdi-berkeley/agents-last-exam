@@ -17,6 +17,8 @@
 
 Led by **[UC Berkeley RDI](https://rdi.berkeley.edu/)** × **RDI Foundation**
 
+**Versions:** [Run v1.1](docs/releases/v1.1.md) · [Run original v1](docs/releases/v1.md)
+
 <br/>
 
 <a href="assets/teaser.pdf"><img src="assets/teaser.png" alt="ALE benchmark: domains and example workflows" width="100%" /></a>
@@ -27,13 +29,14 @@ Led by **[UC Berkeley RDI](https://rdi.berkeley.edu/)** × **RDI Foundation**
 
 Agents' Last Exam aims to build the **broadest-coverage agent evaluation
 benchmark to date**, measuring performance on long-horizon, economically
-valuable tasks with verifiable outcomes. Co-led by Berkeley RDI and 300+
-industry experts, ALE covers non-physical industries defined with reference to
-O\*NET / SOC 2018 (the U.S. federal occupational taxonomy).
+valuable tasks with verifiable outcomes. Co-led by Berkeley RDI and built with
+hundreds of industry experts, ALE organizes real professional work into 55
+subdomains across 13 industry clusters, with reference to O\*NET / SOC 2018
+(the U.S. federal occupational taxonomy).
 
 <table align="center">
   <tr>
-    <td align="center" width="25%"><b>Broadest Coverage</b><br/><sub>55 industries<br/></sub></td>
+    <td align="center" width="25%"><b>Broadest Coverage</b><br/><sub>55 subdomains<br/>across 13 clusters</sub></td>
     <td align="center" width="25%"><b>Verifiable Outcomes</b><br/><sub>Hidden references<br/>+ deterministic graders</sub></td>
     <td align="center" width="25%"><b>Long-Horizon</b><br/><sub>Multi-step workflows<br/>on real OS sandboxes</sub></td>
     <td align="center" width="25%"><b>Economically Valuable</b><br/><sub>Sourced and validated<br/>by industry experts</sub></td>
@@ -41,24 +44,83 @@ O\*NET / SOC 2018 (the U.S. federal occupational taxonomy).
 </table>
 
 This repository is the **open evaluation framework**: the `ale_run` toolkit that
-provisions sandboxes, runs agents, and grades them, plus **150 reference tasks**
-across 55 industries (the current public subset of a 1,500+ task corpus) and two reference agent harnesses.
+provisions sandboxes, runs agents, and grades them, plus task implementations
+across all 55 subdomains and reference integrations for several agent harnesses.
 
 ---
 
-## Quick start
+## Quick Start
 
-One command boots a real cloud sandbox, runs an agent on a hello-world task, and
-grades the result — after a one-time Google Cloud setup (~10 min, covered by the
-$300 free trial).
+**ALE v1.1 selects 122 active tasks after 30 retirements.** The upgrade scope
+marks 57 active tasks for rerun and 65 for retention. Updates cover instructions
+(47), verification (43), environment (32), and data (23); categories overlap.
+Six workflows move to open-source Linux tools, three also supported in Docker.
+Butterfly animation accepts any software; butterfly and skeletal animation now
+run on CPU QEMU, bringing CPU coverage to 119 tasks with three GPU tasks remaining.
+Task designs and source are frozen. Use the matching images and data pinned in
+the [asset manifest](releases/v1.1/assets.json). The compact
+[run and upgrade guide](docs/releases/v1.1.md) covers the changes, supported
+environments, setup, and existing logs; the [task review](docs/releases/v1.1-task-review.md)
+records decisions, validation scope and limits for all 57 modified tasks and
+lists all 30 retirements. To preserve the original requirements, use the
+[v1 run guide](docs/releases/v1.md) with v1 code, legacy images, and fresh logs.
 
-→ **[docs/quickstart.md](docs/quickstart.md)** walks it end to end: create a
-project, copy the sandbox image, fill in two keys, and run your first task. You can 
-manually setup your account then hand the doc to your coding agents to finish the rest.
+```bash
+git clone git@github.com:rdi-berkeley/agents-last-exam.git
+cd agents-last-exam
+bash env/install_host_deps.sh
+uv sync --all-packages --locked
+bash env/verify_host_env.sh
+cp -n secret/.env.example secret/.env
+cp example_exp.yaml my_experiment.yaml
+```
+
+The host installer supports Ubuntu 22.04/24.04/26.04 and Debian 12/13.
+The verifier checks all 122 active task entry points, evaluator imports,
+Python versions against the checked-in `uv.lock`, and native tools including
+FFmpeg/ffprobe. See [host setup](env/README.md#host-evaluation-environment) for
+requirements and validation scope. Install provider tools separately.
+
+Choose where ALE should create or attach each task sandbox:
+
+| Provider | Best for | Guide |
+|---|---|---|
+| **Google Cloud VMs** | Elastic batch runs on published Ubuntu, Windows, and GPU images | [Cloud quick start](docs/quickstart.md) |
+| **AWS (EC2 + S3)** | Existing CPU profiles; verify updated images for the six conversions | [AWS setup guide](https://agents-last-exam.org/docs?p=pages/aws.html) |
+| **Alibaba Cloud (ECS + OSS)** | Existing CPU profiles; verify updated images for the six conversions | [Alibaba setup guide](https://agents-last-exam.org/docs?p=pages/aliyun.html) |
+| **QEMU/KVM VMs** | CPU-compatible Ubuntu and Windows tasks on a Linux host with KVM | [QEMU/KVM guide](https://agents-last-exam.org/docs?p=pages/local.html) |
+| **Local containers (Docker)** | The lighter supported Ubuntu subset | [Local container guide](https://agents-last-exam.org/docs?p=pages/local-docker.html) |
+| **Existing sandbox** | Debugging against a CUA-enabled machine you already operate | [Static provider guide](https://agents-last-exam.org/docs?p=pages/static.html) |
+
+Follow the provider guide, fill in `secret/.env`, and select the environment in
+`my_experiment.yaml`. Google Cloud is the recommended production path. Start
+with the demo, then choose a benchmark list below:
+
+```bash
+uv run python -m ale_run run my_experiment.yaml --dry-run
+uv run python -m ale_run run my_experiment.yaml
+```
+
+### Roadmap
+
+Where the framework supports running sandboxes today, and what is coming next:
+
+| Platform / target | Status |
+|---|---|
+| **Google Cloud VMs** | ✅ Supported |
+| **Existing CUA sandbox** | ✅ Supported |
+| **Local containers (Ubuntu subset)** ([guide](https://agents-last-exam.org/docs?p=pages/local-docker.html)) | ✅ Supported |
+| **QEMU/KVM VMs (CPU-only)** ([guide](https://agents-last-exam.org/docs?p=pages/local.html)) | ✅ Supported |
+| **AWS (EC2 + S3)** ([guide](https://agents-last-exam.org/docs?p=pages/aws.html)) | ✅ Supported |
+| **Custom image build** ([guide](https://agents-last-exam.org/docs?p=pages/build-image.html)) | ✅ Supported |
+| **Alibaba Cloud (Ali-Yun)** ([guide](https://agents-last-exam.org/docs?p=pages/aliyun.html)) | ✅ Supported |
+| **Local VMware** | 📋 Planned |
+
+Have a question or run into an issue? [**Join our Discord**](https://discord.gg/jsG4Th3aVt) for direct questions.
 
 ---
 
-## How ALE works
+## How ALE Works
 
 ALE targets **frontier agent systems** — a harness orchestrating a foundation
 model, carrying its own action loop, tools, memory, and sub-agents. Rather than
@@ -76,10 +138,10 @@ Every run is built from three interchangeable pieces:
   one. Most harnesses are CLI-native, so ALE lifts any of them to that surface
   with a **unified, cross-OS CUA MCP bridge** — desktop actions (screenshot,
   click, type, scroll, …) exposed as ordinary tools in the agent's loop.
-- **Environment (sandbox)** — a virtual machine that **faithfully reproduces the
-  real production work context**: a full Windows or Linux OS with the actual
-  professional software installed and the task's real data on disk — not a
-  simplified or sanitized environment.
+- **Environment (sandbox)** — a machine-like Windows or Linux workspace that
+  **faithfully reproduces the real production context**, with the actual
+  professional software and task data. Most providers use full VMs; the local
+  container profile supports a smaller Ubuntu subset.
 - **Task** — a unit of real professional work, written as an executable
   `main.py`: an instruction, its input data, and a
   **hidden reference** that the grader `evaluate()` scores the output against,
@@ -117,9 +179,26 @@ and context management alongside. ALE-Claw is the reference:
 
 ## Running the benchmark
 
-Past the demo, ALE ships curated task lists across three difficulty tiers
-(near-term, full-spectrum, last-exam), plus an unlicensed track and a Linux-only slice. A full run is one experiment YAML wiring an agent matrix, an
-environment, and a task list, with outputs pushed to a GCS bucket.
+Set `tasks:` in your experiment to a compatible list:
+
+| List | Tasks | Coverage |
+|---|---:|---|
+| `selected_tasks/full.txt` | 122 | Complete benchmark; difficulty lists under `selected_tasks/full/*.txt` |
+| `selected_tasks/cpu.txt` | 119 | Ubuntu and Windows CPU tasks |
+| `selected_tasks/gpu.txt` | 3 | Windows GPU tasks |
+| `selected_tasks/ale_cli.txt` | 86 | Linux tasks, including desktop workflows |
+| `selected_tasks/docker_support.txt` | 78 | Supported local-container subset |
+
+Difficulty tracks contain 45 near-term, 46 full-spectrum, and 36 last-exam
+tasks. These lists overlap. The Hugging Face data packages cover the 122 selected
+tasks.
+
+Environment profiles default to `output_path: null`, keeping bulk task output
+in the sandbox while collecting metadata, trajectories, evaluations, and
+telemetry. Set `cleanup_mode: keep` to inspect deliverables there, then release
+the sandbox when finished. Normal resume checks each run's `task.revision`
+against the current task-folder hash; missing or changed revisions rerun.
+For existing v1 logs, follow the [short upgrade steps](docs/releases/v1.1.md#upgrade-existing-logs).
 
 The step-by-step (provider setup, configuring an experiment, choosing task lists)
 is in the docs site under **[Run

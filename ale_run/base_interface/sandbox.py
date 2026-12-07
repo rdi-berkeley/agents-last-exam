@@ -31,13 +31,14 @@ import asyncio
 import base64
 import json
 import logging
+import ntpath
 import os
 import shlex
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, ClassVar, Iterable, Literal
+from pathlib import Path, PureWindowsPath
+from typing import Any, Iterable, Literal
 
 import requests
 
@@ -65,6 +66,8 @@ class SandboxSpec:
     machine_type: str | None = None
     """Task-card ``vm.machineType`` override. None → provider uses its yaml
     fallback list. Boot disk size always comes from the image (no override)."""
+    vcpus: int | None = None
+    memory_gb: int | None = None
     gpu: str | None = None
     task_id: str = ""
     harness: str = ""
@@ -176,6 +179,11 @@ class SandboxHandle:
         return (await self.read_file(path)).decode("utf-8", errors="replace")
 
     async def exists(self, path: str) -> bool:
+        """Return whether ``path`` exists.
+
+        Raises :class:`RuntimeError` when cua-server cannot execute the probe,
+        so callers do not confuse transport failure with an absent path.
+        """
         return await asyncio.to_thread(_exists_sync, self, path)
 
     async def mkdir(self, path: str) -> None:
@@ -256,28 +264,60 @@ def _strip_bom(raw: bytes) -> bytes:
     return raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
 
 
+# SSE body read chunk. Large on purpose: ``requests.iter_lines`` defaults to a
+# 512-byte chunk and rebuilds a growing ``pending`` buffer on every chunk, which
+# is O(n^2) on the single multi-MB ``data:`` line cua-server returns for
+# read_bytes / download_range (a 5.6 MB reply measured ~19s via iter_lines vs
+# ~1s reading the body in MB chunks). We read big chunks into a bytearray
+# (amortized O(1) append) and scan for the first complete line ourselves.
+_SSE_READ_CHUNK = 1 << 20  # 1 MiB
+
+
 def _read_first_sse_event(
     resp: requests.Response, read_timeout: float = 30,
 ) -> dict[str, Any] | None:
-    """Stream until the first ``data:`` line, parse + return JSON.
+    """Read until the first SSE ``data:`` line, parse + return its JSON.
 
-    cua-server replies as SSE — first data event is the result; any
-    later events are progress/keepalives we don't consume here."""
-    deadline = asyncio.get_event_loop().time() + read_timeout if False else None  # placeholder; real timing in session caller
-    # NOTE: requests doesn't support asyncio time loops — this function is
-    # meant to be called from inside a worker thread where the host's
-    # blocking read is fine. Inline timeout is enforced via the original
-    # requests.post(stream=True, timeout=...).
-    for line in resp.iter_lines(decode_unicode=False):
-        if not line:
+    cua-server replies as SSE — the first data event is the result; any later
+    events are progress/keepalives we don't consume here, so we stop and return
+    as soon as the first ``data:`` line is complete.
+
+    Reads via :meth:`requests.Response.iter_content` with a large chunk into a
+    ``bytearray`` (O(n)) rather than :meth:`iter_lines` (512-byte default chunk
+    → O(n^2) on a multi-MB single line; see ``_SSE_READ_CHUNK``). The socket
+    read timeout is enforced by the originating ``requests.post(timeout=...)``;
+    ``read_timeout`` is accepted for call-site symmetry."""
+    buf = bytearray()
+    line_start = 0   # index of the current (in-progress) line's first byte
+    scan_pos = 0     # index to resume the newline search from
+    for chunk in resp.iter_content(chunk_size=_SSE_READ_CHUNK):
+        if not chunk:
             continue
-        if line.startswith(b"data:"):
-            payload = _strip_bom(line[len(b"data:"):].strip())
-            try:
-                return json.loads(payload)
-            except json.JSONDecodeError as e:
-                logger.debug("SSE parse failed: %s -- raw=%s", e, payload[:200])
-                return None
+        buf.extend(chunk)
+        while True:
+            nl = buf.find(b"\n", scan_pos)
+            if nl == -1:
+                scan_pos = len(buf)
+                break
+            line = bytes(buf[line_start:nl]).rstrip(b"\r")
+            line_start = scan_pos = nl + 1
+            if line.startswith(b"data:"):
+                payload = _strip_bom(line[len(b"data:"):].strip())
+                try:
+                    return json.loads(payload)
+                except json.JSONDecodeError as e:
+                    logger.debug("SSE parse failed: %s -- raw=%s", e, payload[:200])
+                    return None
+    # Stream ended without a newline-terminated data line — accept a trailing
+    # unterminated ``data:`` line if present (server closed right after it).
+    tail = bytes(buf[line_start:]).rstrip(b"\r\n")
+    if tail.startswith(b"data:"):
+        payload = _strip_bom(tail[len(b"data:"):].strip())
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError as e:
+            logger.debug("SSE parse failed (trailing): %s -- raw=%s", e, payload[:200])
+            return None
     return None
 
 
@@ -403,6 +443,10 @@ def _exists_sync(sandbox: SandboxHandle, path: str) -> bool:
             '"'
         )
     r = _run_remote_sync(sandbox, cmd, timeout=15)
+    if r.returncode < 0:
+        raise RuntimeError(
+            f"exists({path}) transport failure: {(r.stderr or '').strip()}"
+        )
     return r.returncode == 0
 
 
@@ -438,9 +482,20 @@ def _rm_sync(sandbox: SandboxHandle, paths: list[str]) -> None:
     _run_remote_sync(sandbox, cmd, timeout=30)
 
 
+def _windows_extended_path(path: str) -> str:
+    if not PureWindowsPath(path).is_absolute():
+        return path
+    normalized = ntpath.normpath(path)
+    if normalized.startswith(("\\\\?\\", "\\\\.\\")):
+        return normalized
+    if normalized.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + normalized[2:]
+    return "\\\\?\\" + normalized
+
+
 def _list_dir_sync(sandbox: SandboxHandle, remote_dir: str) -> list[dict[str, Any]]:
     """Recursive walk: emits {"relpath", "is_dir", "size"} per entry.
-    Returns [] on missing dir or transport error."""
+    Returns [] on a missing or empty dir; raises on command/transport failure."""
     if sandbox.is_linux:
         safe = remote_dir.replace("'", "'\\''")
         cmd = (
@@ -448,37 +503,73 @@ def _list_dir_sync(sandbox: SandboxHandle, remote_dir: str) -> list[dict[str, An
             f"cd '{safe}' && find . -mindepth 1 -printf '%P\\t%y\\t%s\\n'"
         )
     else:
-        safe = remote_dir.replace("'", "''")
-        cmd = (
-            'powershell -NoProfile -Command "'
-            f"if (-not (Test-Path -LiteralPath '{safe}' -PathType Container)) {{ '[]'; exit 0 }}; "
-            f"Get-ChildItem -LiteralPath '{safe}' -Recurse | ForEach-Object {{ "
-            f"  $type = if ($_.PSIsContainer) {{ 'd' }} else {{ 'f' }}; "
-            f"  $size = if ($_.PSIsContainer) {{ 0 }} else {{ $_.Length }}; "
-            f"  Write-Output ($_.FullName + [char]9 + $type + [char]9 + $size) "
-            f"}}"
-            '"'
+        script = rf"""import json, os, stat
+root = os.path.abspath({_windows_extended_path(remote_dir)!r})
+if not root.startswith(("\\\\?\\", "\\\\.\\")):
+    root = "\\\\?\\UNC\\" + root[2:] if root.startswith("\\\\") else "\\\\?\\" + root
+try:
+    root_stat = os.stat(root)
+except (FileNotFoundError, NotADirectoryError):
+    print("[]")
+    raise SystemExit(0)
+if not stat.S_ISDIR(root_stat.st_mode):
+    print("[]")
+    raise SystemExit(0)
+def fail(error):
+    raise error
+entries = []
+for current, directories, files in os.walk(root, onerror=fail):
+    for name in directories + files:
+        path = os.path.join(current, name)
+        item_stat = os.stat(path)
+        is_dir = stat.S_ISDIR(item_stat.st_mode)
+        entries.append({{"relpath": os.path.relpath(path, root), "is_dir": is_dir,
+                        "size": 0 if is_dir else item_stat.st_size}})
+print(json.dumps(entries, ensure_ascii=True))
+"""
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        cmd = subprocess.list2cmdline(
+            [sandbox.python, "-B", "-c", f"import base64;exec(base64.b64decode('{encoded}'))"]
         )
     result = _run_remote_sync(sandbox, cmd, timeout=30)
     if result.returncode != 0:
-        return []
+        detail = (result.stderr or "").strip()[:1000] or "no stderr"
+        raise RuntimeError(
+            f"list_dir({remote_dir}) failed rc={result.returncode}: {detail}"
+        )
     out = (result.stdout or "").strip()
     if not out or out == "[]":
         return []
-    prefix_variants: list[str] = []
     if not sandbox.is_linux:
-        norm = remote_dir.rstrip("/\\")
-        prefix_variants = [norm + "\\", norm + "/"]
+        try:
+            entries = json.loads(out)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"list_dir({remote_dir}) returned invalid JSON") from error
+        if not isinstance(entries, list):
+            raise RuntimeError(f"list_dir({remote_dir}) returned a non-list result")
+        for entry in entries:
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("relpath"), str)
+                or type(entry.get("is_dir")) is not bool
+                or type(entry.get("size")) is not int
+                or entry["size"] < 0
+            ):
+                raise RuntimeError(f"list_dir({remote_dir}) returned an invalid entry")
+            relative = ntpath.normpath(entry["relpath"])
+            if (
+                ntpath.splitdrive(relative)[0] or ntpath.isabs(relative)
+                or relative in (".", "..") or relative.startswith("..\\")
+            ):
+                raise RuntimeError(f"list_dir({remote_dir}) returned a nonrelative path")
+            entry["relpath"] = relative
+        return entries
     entries: list[dict[str, Any]] = []
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) < 3:
             continue
         rel, kind, size = parts[0], parts[1], parts[2]
-        for p in prefix_variants:
-            if rel.startswith(p):
-                rel = rel[len(p):]
-                break
         try:
             size_int = int(size)
         except ValueError:
@@ -494,47 +585,54 @@ def _upload_local_file_sync(sandbox: SandboxHandle, local_path: str, remote_path
     _write_binary_sync(sandbox, remote_path, content)
 
 
+# Per-RPC read_bytes chunk for whole-file downloads. Larger is faster here: with
+# the O(n) SSE reader (see _read_first_sse_event) throughput RISES with chunk
+# size (measured on a GCE win10 VM: 4MiB≈4.3, 8MiB≈6.9, 16MiB≈12 MB/s) because
+# the per-RPC overhead is amortized. 8 MiB halves the round-trips vs 4 MiB and
+# gives headroom for very large transcripts under the gather deadline, while
+# keeping the in-flight base64 payload (~11 MiB) modest.
+_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+
+
 def _download_to_local_sync(
     sandbox: SandboxHandle, remote_path: str, local_path: str, timeout: float,
 ) -> bool:
-    """Download to a local file path. Uses ``read_text`` cmd on linux
-    (UTF-8 round-trip OK for transcripts); base64 on windows (binary-safe)."""
-    if sandbox.is_linux:
-        try:
-            with requests.post(
-                sandbox.cmd_url,
-                json={"command": "read_text", "params": {"path": remote_path}},
-                headers={"Content-Type": "application/json"},
-                timeout=timeout,
-                stream=True,
-            ) as resp:
-                data = _read_first_sse_event(resp, read_timeout=timeout)
-            if data and data.get("success"):
-                Path(local_path).write_text(
-                    data.get("content", "") or "", encoding="utf-8",
-                )
-                return True
-        except Exception as e:
-            logger.debug("read_text failed for %s: %s", remote_path, e)
-        return False
-    # Windows: chunked native read_bytes.
-    # The old path base64-encoded the WHOLE file in one powershell call and
-    # returned it as a single giant stdout over one /cmd RPC. For large outputs
-    # (e.g. a 76 MB GeoPackage → ~101 MB base64 string) that runs far past the
-    # timeout and effectively hangs the unit until the task wall-clock fires.
-    # Use the cua-server's native ``read_bytes`` command (offset/length) and
-    # stream in 1 MB chunks — the same mechanism the cua SDK uses for files
-    # > 5 MB — so each RPC carries a bounded, fast payload.
-    _CHUNK = 1024 * 1024
+    """Chunked, binary-safe download with a hard wall-clock deadline.
+
+    Streams the file in ``_DOWNLOAD_CHUNK_BYTES`` slices via the cua-server's
+    native ``read_bytes`` command (offset/length) so each RPC carries a bounded
+    payload, for BOTH linux and windows. ``timeout`` is the TOTAL budget for the
+    file, not a per-read bound.
+
+    Previously the linux path read the WHOLE file in one ``read_text`` SSE event:
+    on large outputs (a 96 MB CSV) that ran far past the per-op timeout — which
+    only bounds a single read, not the total — and effectively hung the unit
+    until the task wall-clock fired; on binary outputs (PNG, .nc, ...) the UTF-8
+    round-trip corrupted or failed them (the source of spurious download errors).
+    Windows already streamed read_bytes; this unifies both and adds the deadline.
+    """
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
     try:
+        if not sandbox.is_linux:
+            remote_path = _windows_extended_path(remote_path)
         offset = 0
         parts: list[bytes] = []
         while True:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                logger.debug(
+                    "download_to_local timed out for %s at offset %d (budget=%.0fs)",
+                    remote_path, offset, timeout,
+                )
+                return False
             data = _post_cmd(
                 sandbox,
                 {"command": "read_bytes",
-                 "params": {"path": remote_path, "offset": offset, "length": _CHUNK}},
-                timeout=timeout,
+                 "params": {"path": remote_path, "offset": offset,
+                            "length": _DOWNLOAD_CHUNK_BYTES}},
+                timeout=max(10.0, min(timeout, remaining)),
             )
             if data is None:
                 logger.debug("read_bytes transport error for %s at offset %d", remote_path, offset)
@@ -545,12 +643,12 @@ def _download_to_local_sync(
             raw = base64.b64decode(data.get("content_b64", "") or "")
             parts.append(raw)
             offset += len(raw)
-            if len(raw) < _CHUNK:
+            if len(raw) < _DOWNLOAD_CHUNK_BYTES:
                 break
         Path(local_path).write_bytes(b"".join(parts))
         return True
     except Exception as e:
-        logger.debug("windows chunked read_bytes download failed for %s: %s", remote_path, e)
+        logger.debug("download_to_local failed for %s: %s", remote_path, e)
         return False
 
 
@@ -588,7 +686,15 @@ def _build_range_cmd_windows(remote_path: str, start: int, max_chunk_bytes: int)
         "\"SIZE=$len\";\"B64=$b64\""
         "}catch{\"SIZE=-2\";\"B64=\";\"ERR=$($_.Exception.Message)\"}"
     )
-    return f'powershell -NoProfile -Command "{ps}"'
+    # Pass via -EncodedCommand (base64 of UTF-16LE) rather than -Command "<ps>":
+    # the cua-server runs commands through cmd.exe, which mangles this script's
+    # many nested double-quotes — the quotes broke, PowerShell then tried to
+    # execute the bare "SIZE=-2" output token ("not recognized as a cmdlet"),
+    # so download_range ALWAYS failed on Windows (the incremental tail was dead;
+    # transcripts only ever arrived via the slower post-run gather). base64 is
+    # cmd-safe (only [A-Za-z0-9+/=]), so the script reaches PowerShell intact.
+    encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -EncodedCommand {encoded}"
 
 
 def _parse_range_stdout(stdout: str, *, expected_start: int) -> RangeResult:
@@ -609,6 +715,13 @@ def _parse_range_stdout(stdout: str, *, expected_start: int) -> RangeResult:
             err_text = line[4:].strip()
     if size is None:
         return RangeResult(success=False, error="missing SIZE line")
+    if size == -1:
+        # Remote file does not exist (yet). This is a valid, non-error outcome:
+        # the tail's _tick_one keys off ``new_size == -1`` to reset its offset
+        # and await creation. Collapsing it into success=False would make the
+        # reconcile (post-fix) report a spurious failure for a never-written
+        # transcript. Only the -2 (exception) sentinel is a real error.
+        return RangeResult(success=True, new_size=-1)
     if size < 0:
         return RangeResult(
             success=False, new_size=0,

@@ -1,0 +1,8 @@
+# Qwen Code via Hugging Face Inference Providers.
+# See ale_run/agents/qwen_code/README.md for configuration and validation.
+
+harness: qwen_code
+model: Qwen/Qwen3.5-9B
+config:
+  base_url: https://router.huggingface.co/v1
+  api_key: ${env:HF_INFERENCE_TOKEN}

@@ -1,6 +1,4 @@
 # codex — OpenAI Codex CLI (installed from npm), run headless on the sandbox.
-# An optional patched native binary (GitHub Release) replaces the vendor binary
-# to fix the Windows apply_patch.bat corruption bug.
 # Auth: provider=openrouter → OPENROUTER_API_KEY ; provider=direct → OPENAI_API_KEY.
 #
 # Consolidated preset; `model:` is an example, every `config:` key is the
@@ -18,6 +16,19 @@ config:
   # "direct": direct OpenAI via OPENAI_API_KEY.
   provider: openrouter
 
+  # Custom OpenAI-compatible gateway base URL for the openrouter routing path
+  # (codex speaks the Responses API wire). null = OpenRouter default
+  # (https://openrouter.ai/api/v1). e.g. Volcengine Ark:
+  # https://ark.cn-beijing.volces.com/api/v3
+  base_url: null
+
+  # Literal API key for base_url, carried via config (use `api_key: ${env:YOUR_KEY}`,
+  # resolved host-side → travels with the serialized config, no env-passthrough
+  # whitelist change, no clash with a real OPENROUTER_API_KEY). null = read
+  # OPENROUTER_API_KEY from the env. When set, written as the provider's
+  # experimental_bearer_token.
+  api_key: null
+
   # Codex sandbox policy. danger-full-access is the only meaningful option for
   # headless eval on an already-isolated VM.
   sandbox_mode: danger-full-access
@@ -25,16 +36,12 @@ config:
   # Bypass all interactive approval prompts (headless exec).
   yolo: true
 
+  # Capture complete Codex OpenTelemetry logs, including prompts, API timing,
+  # tool arguments, tool output, and per-tool duration.
+  otel_enabled: true
+
   # model_reasoning_effort → Responses-API reasoning.effort. off|low|medium|high.
   reasoning_effort: high
 
   # npm package version to install (@openai/codex@<version>).
-  codex_version: "0.114.0"
-
-  # Patched native binary (Linux musl x86-64). Downloaded and swapped over npm's
-  # bundled binary when set. "" = skip replacement, use npm's binary.
-  patched_binary_url: https://github.com/cua-verse/codex/releases/download/v0.114.0-agenthle/codex
-
-  # Patched Windows binary (codex.exe, x86_64-pc-windows-msvc) — used instead of
-  # patched_binary_url on Windows. "" = skip, use npm's bundled codex.exe.
-  patched_binary_url_windows: https://github.com/cua-verse/codex/releases/download/v0.114.0-agenthle/codex-x86_64-pc-windows-msvc.exe
+  cli_version: "0.163.0"

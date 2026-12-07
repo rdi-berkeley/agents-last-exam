@@ -33,7 +33,7 @@ class AgentSpec:
             Deployer class path (e.g. ``"my_pkg.MyDeployer"``).
         config: kwargs passed verbatim into the deployer's Config dataclass.
         executor: which substrate to run the deployer in: ``"sandbox"``
-            (in the cua-server VM), ``"local"`` (this Python process), or
+            (in the cua-server VM), ``"local"`` (supervised host worker), or
             ``"docker"`` (host docker container). Must be in
             ``DeployerCls.supported_executors`` or ``None`` (factory uses
             ``DeployerCls.default_executor``).
@@ -49,7 +49,7 @@ class AgentSpec:
 class ProviderSpec:
     """VM provider selection. ``kind`` picks the impl; ``config`` is its kwargs."""
 
-    kind: str                                    # gcloud | static | docker | (stub for tests)
+    kind: str                             # gcloud | aws | aliyun | static | docker | qemu | (stub for tests)
     config: dict[str, Any] = field(default_factory=dict)
 
 
@@ -90,19 +90,21 @@ class ArtifactsSpec:
     ``task_data_source`` selects where task data comes from:
     ``"baked_in_sandbox"`` (image already has it — the default), a
     ``"gs://<bucket>"`` prefix (rsync from GCS; public mirror is
-    ``gs://ale-data-public``), or ``"hf://<dataset>"``.
+    ``gs://ale-data-public``), an ``"oss://<bucket>"`` prefix (ossutil sync
+    from Alibaba Cloud OSS), or ``"hf://<dataset>"``.
 
     ``output_path`` controls what happens to the env's output dir after the
     agent finishes. Tri-state:
 
     * ``None`` (yaml ``null``) — skip output gather entirely. The agent's
       output files stay on the VM and are lost on VM teardown. Smallest
-      footprint; the only signal that survives is the eval score.
+      footprint; metadata, trajectories, evaluations and telemetry still survive.
     * ``"local"`` — pull files from the VM straight to
       ``<run_dir>/output/`` via cua HTTP (no GCS round-trip). Right for
       dev / smoke / small outputs.
-    * ``"gs://<bucket>[/<prefix>]"`` — push from the VM to that GCS
-      bucket via ``gsutil`` (one hop, fast on large dirs). Nothing lands
+    * ``"gs://<bucket>[/<prefix>]"`` / ``"oss://<bucket>[/<prefix>]"`` — push
+      from the VM to that GCS / Alibaba Cloud OSS bucket via ``gsutil`` /
+      ``ossutil`` (one hop, fast on large dirs). Nothing lands
       on the host run dir in this mode. Right for large-scale batches
       where you'll process outputs later out-of-band. Hard fail if GCS
       push fails — no fallback in V1.
@@ -135,6 +137,15 @@ class ExperimentSpec:
     once". Size to ``min(GCP quota, LLM rate-limit / N)``. With
     ``StaticProvider`` (one shared VM) must stay at 1 to avoid work_dir
     collisions."""
+
+    auto_resume: bool = True
+    """When enabled, skip completed/timeout units at the current task revision and automatically
+    retry newly failed units. Disable in YAML or with ``--disable-resume`` to
+    run every selected unit exactly once."""
+
+    max_attempts: int = 3
+    """Maximum total attempts per failed unit in one invocation when
+    ``auto_resume`` is enabled. Must be between 1 and 3."""
 
     cleanup_mode: str = "delete"
     """VM disposition after a unit finishes.

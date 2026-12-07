@@ -1,12 +1,17 @@
-"""CodexDeployer — drives the OpenAI ``codex`` CLI (v0.114.0).
+"""CodexDeployer drives a pinned fork or official OpenAI Codex CLI.
 
-Installed via ``npm install -g @openai/codex@<version>``.  An optional
-patched native binary (downloaded from a GitHub Release URL) replaces
-the npm-installed vendor binary to fix the Windows ``apply_patch``
-corruption bug.
+The deployer ensures the running ``codex`` is exactly the pinned fork build
+(``CodexConfig.fork_version``): it compares ``codex --version`` and overlays the
+fork native binary from a GitHub Release when missing/stale/stock (installing
+stock from NPM first if nothing is on PATH), else skips the download. The fork =
+openai/codex ``main`` + Windows ``apply_patch.exe`` fix + OpenRouter MCP
+adaptation (see CodexConfig).
+An empty ``fork_version`` selects the official npm ``cli_version`` instead.
 
 OpenRouter routing: ``OPENROUTER_API_KEY`` + ``config.toml`` with
-``model_provider = "openrouter"`` and a custom model_providers block.
+``model_provider = "openrouter"`` and a custom model_providers block. Direct
+routing: ``OPENAI_API_KEY`` → ``CODEX_API_KEY`` (non-default models via a supplied
+model catalog).
 
 MCP config at ``~/.codex/config.toml``.  Headless via
 ``--dangerously-bypass-approvals-and-sandbox`` (yolo) or
@@ -19,9 +24,9 @@ import asyncio
 import json
 import logging
 import os
-import platform
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import ClassVar
@@ -39,6 +44,7 @@ from ale_run.base_interface import (
 )
 
 from .config import CodexConfig
+from .telemetry import CodexOtelCollector, recover_telemetry_artifacts
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +63,7 @@ _VENDOR_BINARY_LINUX_NESTED = (
     "/usr/local/lib/node_modules/@openai/codex/node_modules/"
     "@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex/codex"
 )
-# Windows equivalents (not used in sandbox/docker — kept for reference).
+# Windows equivalents (used when the sandbox VM is Windows).
 _VENDOR_BINARY_WIN_TOPLEVEL = (
     r"C:\Users\User\AppData\Roaming\npm\node_modules\@openai\codex-win32-x64"
     r"\vendor\x86_64-pc-windows-msvc\codex\codex.exe"
@@ -74,13 +80,17 @@ class CodexDeployer(BaseAgentDeployer):
 
     default_executor: ClassVar[str] = "sandbox"
     supported_executors: ClassVar[frozenset[str]] = frozenset({"sandbox"})
-    hot_artifacts: ClassVar[tuple[str, ...]] = ("transcript.jsonl", "stderr.log")
-
-    _PINNED_VERSION: ClassVar[str] = "0.114.0"
+    hot_artifacts: ClassVar[tuple[str, ...]] = (
+        "transcript.jsonl",
+        "stderr.log",
+        "otel_requests.jsonl",
+    )
 
     @property
     def version(self) -> str | None:
-        return self._PINNED_VERSION
+        """Pinned fork or official release verified by ``install()``."""
+        cfg: CodexConfig = self.config  # type: ignore[assignment]
+        return cfg.fork_version or cfg.cli_version
 
     # =========================================================================
     # install
@@ -97,53 +107,49 @@ class CodexDeployer(BaseAgentDeployer):
         from ale_run.agents._bootstrap import ensure_npm
         self._npm_path = await ensure_npm()
 
-        # Skip-install policy (Option B): if a ``codex`` is already present
-        # (baked into the image) USE IT, regardless of its version string. Both
-        # the ale-ubuntu22 and ale-win10 images bake the *fork* build, which
-        # reports ``codex-cli 0.0.0`` — requiring the npm-pinned semver would
-        # force a needless reinstall + GitHub re-download on every single run.
-        # We only treat a baked binary as good enough to skip the patched-binary
-        # overlay when it IS the fork; a stock build (or anything not the fork)
-        # still gets the fork overlaid below, so the running engine is always
-        # the fork — we never silently fall back to stock.
+        expected_version = cfg.fork_version or cfg.cli_version
+        patched_url = (
+            cfg.patched_binary_url_windows if self._is_windows
+            else cfg.patched_binary_url
+        )
         codex_path = shutil.which("codex")
-        baked_is_fork = bool(codex_path) and await self._is_fork_build(codex_path)
-        if codex_path:
+        already_current = bool(codex_path) and await self._version_matches(
+            codex_path, expected_version
+        )
+        need_overlay = bool(cfg.fork_version) and not already_current
+        if not codex_path or (not cfg.fork_version and not already_current):
             logger.info(
-                "codex: using pre-installed binary %s (fork=%s), skipping npm install",
-                codex_path, baked_is_fork,
+                "codex: installing @openai/codex@%s via npm ...",
+                cfg.cli_version,
             )
-        else:
-            logger.info(
-                "codex: not found on PATH, installing @openai/codex@%s via npm ...",
-                cfg.codex_version,
-            )
-            await self._npm_install_codex(cfg.codex_version)
+            await self._npm_install_codex(cfg.cli_version)
             codex_path = shutil.which("codex")
             if not codex_path:
                 raise RuntimeError(
                     "CodexDeployer: 'codex' still not found after "
-                    f"npm install -g @openai/codex@{cfg.codex_version}"
+                    f"npm install -g @openai/codex@{cfg.cli_version}"
                 )
+        elif already_current:
+            logger.info(
+                "codex: %s already at pinned %s",
+                codex_path, expected_version,
+            )
+        else:
+            logger.info(
+                "codex: %s present but not at pinned %s — overlaying fork",
+                codex_path, cfg.fork_version,
+            )
         self._codex_path = codex_path
 
-        # 2. Overlay the patched fork native binary UNLESS we already have the
-        # fork. A baked fork build needs no overlay (this skips a per-run GitHub
-        # download — important at concurrency × 135 tasks); a freshly
-        # npm-installed stock build (or a non-fork baked one) gets the fork
-        # overlaid so the engine is always the fork. The Linux and Windows
-        # builds are distinct release assets, so pick the URL matching the OS.
-        if baked_is_fork:
-            logger.info("codex: baked fork build detected, skipping patched-binary overlay")
-        else:
-            patched_url = (
-                cfg.patched_binary_url_windows if self._is_windows
-                else cfg.patched_binary_url
-            )
-            if patched_url:
-                await self._replace_native_binary(patched_url)
+        # 2. Overlay the fork native binary when needed (missing/stale/stock).
+        if need_overlay:
+            if not patched_url:
+                raise RuntimeError(
+                    "codex: need the fork binary but patched_binary_url is empty "
+                    f"(running codex is not pinned {cfg.fork_version})"
+                )
+            await self._replace_native_binary(patched_url)
 
-        # 3. Verify codex --version
         try:
             probe = await asyncio.to_thread(
                 subprocess.run,
@@ -152,7 +158,15 @@ class CodexDeployer(BaseAgentDeployer):
             )
         except subprocess.TimeoutExpired as e:
             raise RuntimeError(f"codex --version timed out: {e}")
-        logger.info("codex: CLI ok -- %s", (probe.stdout or "").strip())
+        version_out = (probe.stdout or "").strip()
+        logger.info("codex: CLI ok -- %s", version_out)
+        if probe.returncode != 0 or version_out != f"codex-cli {expected_version}":
+            raise RuntimeError(
+                f"codex: installation did not yield pinned {expected_version!r} "
+                f"(got {version_out!r}); refusing to run a stale build"
+            )
+        self.actual_cli_version = version_out.removeprefix("codex-cli ")
+        self.cli_source = "fork" if cfg.fork_version else "official"
 
         # 4. Prepare work directory
         wd = Path(self.executor.work_dir)
@@ -166,19 +180,6 @@ class CodexDeployer(BaseAgentDeployer):
         # 5. Write MCP config (config.toml) for CUA bridge
         await self._write_codex_config(cfg)
 
-    # The cua-verse fork carries no real semver and reports ``codex-cli
-    # 0.0.0``; any stock npm release reports a normal version (e.g.
-    # ``0.114.0``). We use that sentinel to recognise a baked fork build.
-    _FORK_VERSION_MARKER: ClassVar[str] = "0.0.0"
-
-    async def _is_fork_build(self, codex_path: str) -> bool:
-        """True if the codex at ``codex_path`` is our cua-verse fork build.
-
-        Used to decide whether the patched-binary overlay can be skipped (the
-        baked binary already IS the fork) — see :meth:`install` step 2.
-        """
-        return await self._version_matches(codex_path, self._FORK_VERSION_MARKER)
-
     async def _version_matches(self, codex_path: str, version: str) -> bool:
         """True if ``codex --version`` reports the pinned version string."""
         try:
@@ -189,7 +190,7 @@ class CodexDeployer(BaseAgentDeployer):
             )
         except (subprocess.TimeoutExpired, OSError):
             return False
-        return version in (probe.stdout or "")
+        return probe.returncode == 0 and (probe.stdout or "").strip() == f"codex-cli {version}"
 
     async def _npm_install_codex(self, version: str) -> None:
         """Install Codex CLI globally via npm."""
@@ -228,15 +229,19 @@ class CodexDeployer(BaseAgentDeployer):
         vendor dirs are typically root-owned, so we stage to /tmp and
         use sudo -n mv if needed.
         """
-        is_linux = platform.system() == "Linux"
+        # Single source of OS truth: the sandbox flag set in install() (the
+        # deployer runs in-VM, so this matches the running platform).
+        is_linux = not self._is_windows
         if is_linux:
             vendor_paths = [_VENDOR_BINARY_LINUX_TOPLEVEL, _VENDOR_BINARY_LINUX_NESTED]
         else:
             vendor_paths = [_VENDOR_BINARY_WIN_TOPLEVEL, _VENDOR_BINARY_WIN_NESTED]
 
-        # Download the patched binary to a temp location
-        import tempfile
-        staged = tempfile.mktemp(prefix="codex-patched-", suffix=".bin")
+        # Download the patched binary to a temp location. mkstemp (not the
+        # deprecated mktemp) creates the file atomically with a private name; we
+        # close the fd and let curl -o overwrite the path.
+        fd, staged = tempfile.mkstemp(prefix="codex-patched-", suffix=".bin")
+        os.close(fd)
         try:
             dl = await asyncio.to_thread(
                 subprocess.run,
@@ -315,7 +320,12 @@ class CodexDeployer(BaseAgentDeployer):
             except OSError:
                 pass
 
-    async def _write_codex_config(self, cfg: CodexConfig) -> None:
+    async def _write_codex_config(
+        self,
+        cfg: CodexConfig,
+        *,
+        otel_endpoint: str | None = None,
+    ) -> None:
         """Write ~/.codex/config.toml with MCP server + provider config."""
         sandbox = self.executor.sandbox
 
@@ -335,11 +345,33 @@ class CodexDeployer(BaseAgentDeployer):
         # Build TOML content.
         # Top-level keys MUST appear before any [table] header in TOML.
         preamble = f'model_reasoning_effort = "{cfg.reasoning_effort}"\n'
+        if cfg.context_window is not None:
+            preamble += f"model_context_window = {cfg.context_window}\n"
+        if cfg.auto_compact_token_limit is not None:
+            preamble += f"model_auto_compact_token_limit = {cfg.auto_compact_token_limit}\n"
 
         # Provider-driven routing (explicit, not model-name heuristic).
         is_openrouter = (cfg.provider == "openrouter")
         if is_openrouter:
             preamble += 'model_provider = "openrouter"\n'
+
+        # Model catalog (models not in codex's bundled catalog). Write the shipped catalog
+        # content to ~/.codex/model_catalog.json and point config.toml at it via
+        # ``model_catalog_json`` (must be an absolute path — codex parses it as
+        # AbsolutePathBuf). The content travelled here in the serialized config
+        # (cfg.model_catalog_content), already sanitised host-side.
+        home = os.path.expanduser("~")
+        codex_config_dir = os.path.join(home, ".codex")
+        os.makedirs(codex_config_dir, exist_ok=True)
+        if cfg.model_catalog_content:
+            catalog_path = os.path.join(codex_config_dir, "model_catalog.json")
+            Path(catalog_path).write_text(cfg.model_catalog_content, encoding="utf-8")
+            toml_catalog_path = (
+                catalog_path.replace("\\", "/") if not sandbox.is_linux
+                else catalog_path
+            )
+            preamble += f'model_catalog_json = "{toml_catalog_path}"\n'
+            logger.info("codex: model catalog written to %s", catalog_path)
 
         config_toml = preamble + "\n"
 
@@ -348,27 +380,70 @@ class CodexDeployer(BaseAgentDeployer):
         # ale-kasm which runs on 8000). URL is host:port only — no backslashes,
         # safe in a TOML basic string.
         cua_url = self.executor.cua_bridge_url()
+        coordinate_space = cfg.coordinate_space or (
+            "normalized" if "gemini" in cfg.model.lower() else "pixel"
+        )
         config_toml += (
             "[mcp_servers.cua]\n"
             'type = "stdio"\n'
             f'command = "{node_exe}"\n'
             f'args = ["{mcp_entry}"]\n'
-            f'env = {{ CUA_SERVER_URL = "{cua_url}" }}\n'
+            f'env = {{ CUA_SERVER_URL = "{cua_url}", '
+            f'CUA_COORDINATE_SPACE = "{coordinate_space}" }}\n'
         )
 
         # OpenRouter provider block
         if is_openrouter:
+            # base_url override lets the openrouter routing path point at any
+            # OpenAI-compatible gateway that speaks the Responses API (this
+            # codex build dropped the chat wire), e.g. Volcengine Ark
+            # (https://ark.cn-beijing.volces.com/api/v3). Default = OpenRouter.
+            or_base = cfg.base_url or "https://openrouter.ai/api/v1"
             config_toml += (
                 "\n[model_providers.openrouter]\n"
                 'name = "openrouter"\n'
-                'base_url = "https://openrouter.ai/api/v1"\n'
-                'env_key = "OPENROUTER_API_KEY"\n'
+                f'base_url = "{or_base}"\n'
+            )
+            # Key source: a literal cfg.api_key (travels with the serialized
+            # config — typically `api_key: ${env:ARK_API_KEY}` in the agent
+            # yaml, so no extra env passthrough is needed) is written as the
+            # provider's experimental_bearer_token; otherwise fall back to the
+            # OPENROUTER_API_KEY env var.
+            if cfg.api_key:
+                config_toml += f'experimental_bearer_token = "{cfg.api_key}"\n'
+            else:
+                config_toml += 'env_key = "OPENROUTER_API_KEY"\n'
+
+        # Feature overrides → codex [features] map (== tool surface). Each entry
+        # force-enables (true) or force-disables (false) a codex feature; an
+        # empty map leaves codex's defaults untouched. codex's features table is
+        # a single bool map so both directions live here (e.g. enable
+        # multi_agent_v2 + disable multi_agent). Keys are validated by codex at
+        # load (unknown keys warn); see CodexConfig.feature_overrides and the
+        # codex.yaml preset for the documented headless-meaningful keys.
+        if cfg.feature_overrides:
+            config_toml += "\n[features]\n"
+            for key, val in cfg.feature_overrides.items():
+                config_toml += f"{key} = {'true' if val else 'false'}\n"
+            logger.info(
+                "codex: feature overrides -> %s",
+                ", ".join(f"{k}={'on' if v else 'off'}"
+                          for k, v in cfg.feature_overrides.items()),
             )
 
-        # Write config file
-        home = os.path.expanduser("~")
-        codex_config_dir = os.path.join(home, ".codex")
-        os.makedirs(codex_config_dir, exist_ok=True)
+        if otel_endpoint is not None:
+            config_toml += (
+                "\n[otel]\n"
+                'environment = "ale"\n'
+                "log_user_prompt = true\n"
+                'trace_exporter = "none"\n'
+                'metrics_exporter = "none"\n'
+                "exporter = { otlp-http = { "
+                f'endpoint = "{otel_endpoint}", protocol = "json"'
+                " } }\n"
+            )
+
+        # Write config file (codex_config_dir created above).
         config_path = os.path.join(codex_config_dir, "config.toml")
         Path(config_path).write_text(config_toml, encoding="utf-8")
         logger.info("codex: config written to %s", config_path)
@@ -386,6 +461,7 @@ class CodexDeployer(BaseAgentDeployer):
         transcript_file = wd / "transcript.jsonl"
         stderr_log = wd / "stderr.log"
         pid_file = wd / "codex.pid"
+        collector = CodexOtelCollector(wd) if cfg.otel_enabled else None
 
         for f in (transcript_file, stderr_log, pid_file):
             if f.exists():
@@ -408,46 +484,44 @@ class CodexDeployer(BaseAgentDeployer):
         argv = self._build_argv(cfg)
         env = self._build_env(cfg)
 
-        t0 = time.monotonic()
-        with open(prompt_file, "rb") as pin, \
-             open(transcript_file, "wb") as tout, \
-             open(stderr_log, "wb") as terr:
-            proc = await asyncio.to_thread(
-                subprocess.Popen,
-                argv,
-                stdin=pin,
-                stdout=tout,
-                stderr=terr,
-                env=env,
-                cwd=str(wd),
-                start_new_session=True if hasattr(os, "setsid") else False,
-            )
-        pid_file.write_text(str(proc.pid), encoding="ascii")
-        logger.info("codex: spawned pid=%s", proc.pid)
-
-        # The episode wall budget is orchestration-owned: the executor
-        # wraps launch() in asyncio.wait_for(timeout=timeout_s) (derived
-        # from the task), so we just wait for the child here. If that
-        # budget fires we are cancelled mid-await; reap the child before
-        # propagating so it cannot outlive the run.
         try:
-            while proc.poll() is None:
-                await asyncio.sleep(_POLL_INTERVAL_S)
-        except asyncio.CancelledError:
-            try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(proc.wait), timeout=_TERM_GRACE_S,
+            if collector is not None:
+                collector.start()
+                await self._write_codex_config(cfg, otel_endpoint=collector.endpoint)
+                logger.info("codex: OTel collector listening at %s", collector.endpoint)
+
+            t0 = time.monotonic()
+            with open(prompt_file, "rb") as pin, \
+                 open(transcript_file, "wb") as tout, \
+                 open(stderr_log, "wb") as terr:
+                proc = await asyncio.to_thread(
+                    subprocess.Popen,
+                    argv,
+                    stdin=pin,
+                    stdout=tout,
+                    stderr=terr,
+                    env=env,
+                    cwd=str(wd),
+                    start_new_session=True if hasattr(os, "setsid") else False,
                 )
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            pid_file.write_text(str(proc.pid), encoding="ascii")
+            logger.info("codex: spawned pid=%s", proc.pid)
+
+            try:
+                while proc.poll() is None:
+                    await asyncio.sleep(_POLL_INTERVAL_S)
+            except asyncio.CancelledError:
+                self._terminate_proc_group(proc, force=False)
                 try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-            raise
+                    await asyncio.wait_for(
+                        asyncio.to_thread(proc.wait), timeout=_TERM_GRACE_S,
+                    )
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    self._terminate_proc_group(proc, force=True)
+                raise
+        finally:
+            if collector is not None:
+                collector.stop()
 
         duration_s = time.monotonic() - t0
         exit_code = proc.returncode
@@ -464,6 +538,30 @@ class CodexDeployer(BaseAgentDeployer):
             duration_s=duration_s,
             error=error,
         )
+
+    @staticmethod
+    def _terminate_proc_group(proc: subprocess.Popen, *, force: bool) -> None:
+        """Signal codex and everything it spawned (sub-agents, stdio MCP servers).
+
+        launch() sets ``start_new_session=True`` on POSIX, so the child leads its
+        own process group; signalling the whole group (``killpg``) reaps codex's
+        children instead of orphaning them. Windows has no setsid, so we fall
+        back to terminating the single child. ``force`` picks SIGKILL vs SIGTERM
+        (POSIX) / ``kill`` vs ``terminate`` (Windows).
+        """
+        try:
+            if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                import signal  # POSIX-only constants; safe under killpg guard
+                os.killpg(
+                    os.getpgid(proc.pid),
+                    signal.SIGKILL if force else signal.SIGTERM,
+                )
+            elif force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except (ProcessLookupError, OSError):
+            pass
 
     # =========================================================================
     # internals
@@ -500,9 +598,11 @@ class CodexDeployer(BaseAgentDeployer):
         # Provider-driven routing (explicit, not model-name heuristic).
         if cfg.provider == "openrouter":
             # OpenRouter: needs OPENROUTER_API_KEY, clear OPENAI_API_KEY
-            # to avoid confusion
+            # to avoid confusion. When a literal cfg.api_key is supplied (e.g.
+            # for an Ark base_url override) the key travels in config.toml as
+            # experimental_bearer_token, so OPENROUTER_API_KEY is not required.
             or_key = env.get("OPENROUTER_API_KEY", "")
-            if not or_key:
+            if not or_key and not cfg.api_key:
                 raise RuntimeError(
                     "codex: provider=openrouter but OPENROUTER_API_KEY is "
                     "not set. Export it or pass it via executor env before "
@@ -551,6 +651,11 @@ class CodexDeployer(BaseAgentDeployer):
         - ``turn.completed``: usage stats
         - ``thread.started``, ``error``, etc.
         """
+        try:
+            recover_telemetry_artifacts(work_dir)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("codex: could not recover telemetry artifacts: %s", exc)
+
         transcript_file = work_dir / "transcript.jsonl"
         if not transcript_file.exists():
             builder.add_step(
@@ -622,6 +727,8 @@ class CodexDeployer(BaseAgentDeployer):
         builder.trajectory.extra.setdefault("codex", {}).update({
             "exit_code": run_result.exit_code,
             "transcript_path": str(transcript_file),
+            "telemetry_path": str(work_dir / "telemetry.jsonl"),
+            "telemetry_summary_path": str(work_dir / "telemetry_summary.json"),
         })
 
     @classmethod

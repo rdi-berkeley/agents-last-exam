@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Configure & run a benchmark | ALE Docs</title>
+  <title>Configure an experiment | ALE Docs</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -11,196 +11,313 @@
 </head>
 <body>
   <article class="article">
-    <h1>Configure &amp; run a benchmark</h1>
+    <h1>Configure an experiment</h1>
     <p class="lede">
-      With the cloud <a href="/pages/google-cloud.html">provisioned</a>, a run is
-      just three config files wired together: an experiment picks <strong>which
-      agents</strong>, <strong>which environment</strong>, and <strong>which
-      tasks</strong>. This page walks each one, the two kinds of API key, and the
-      launch command.
+      An experiment combines agent presets, one environment profile, and a task
+      list. The experiment YAML holds run-level controls; provider and agent
+      details stay in reusable config files.
     </p>
 
-    <h2>The experiment file</h2>
+    <h2 id="v1-1">Use the v1.1 release</h2>
     <p>
-      An experiment only wires things together: it references the agent and
-      environment configs by path and carries run-level knobs. Copy
-      <code>example_exp.yaml</code> and edit:
+      ALE v1.1 selects <strong>122 active tasks</strong> after 30 retirements.
+      The upgrade scope marks <strong>57 active tasks</strong> for rerun and
+      65 for retention. To preserve the original requirements, follow
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/releases/v1.md"><strong>Run original v1</strong></a>
+      with v1 code, legacy images and fresh logs, not v1.1 assets or results. Six formerly
+      licensed tasks keep their IDs and business goals using open-source Linux
+      workflows: Blender building reconstruction, FreeCAD Road alignment,
+      FreeCAD CAM with LinuxCNC and CAMotics, Kratos support analysis, MuseScore
+      transcription, and Ardour project migration. <code>engineering/mold-flow</code>
+      is removed because its full fill/pack/cool/demold workflow has no validated
+      open-source replacement at the original scope.
+      <code>education_info/homework_grading_numerical_pdes_instance_02</code>
+      is retired because feedback verification was overly tied to fixed wording.
+      The <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/releases/v1.1-task-review.md#retired-tasks">retirement list</a>
+      includes these two and 28 further tasks. Retirement narrows release scope;
+      it does not imply that every retired task is defective.
     </p>
-    <pre><code>name: ale_run                                   # output folder, and the --resume scope
+    <p>
+      Hugging Face data packages cover the 122 selected tasks.
+    </p>
+    <table>
+      <thead><tr><th>Change</th><th>Tasks</th><th>What counts</th></tr></thead>
+      <tbody>
+        <tr><td>Instruction</td><td>47</td><td>Agent-facing prompts and instructions, including input documents</td></tr>
+        <tr><td>Verification</td><td>43</td><td>Scoring logic, acceptance rules and grader execution</td></tr>
+        <tr><td>Environment</td><td>32</td><td>Task-specific software, dependencies, setup, staging, paths, resources or platform</td></tr>
+        <tr><td>Data</td><td>23</td><td>Input materials, starter/helper assets, models, media or reference answers</td></tr>
+      </tbody>
+    </table>
+    <p>
+      Categories overlap; the six conversions are included in the 57 updated
+      tasks. Classify by content, not storage location: a prompt edit in a data
+      archive counts as Instruction. These counts exclude the retired tasks,
+      unselected variants, inactive metadata, packaging-only cleanup and shared
+      framework changes. See the
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/releases/v1.1-task-review.md">task review</a>.
+    </p>
+    <p>
+      Task designs and source are frozen. Use the matching image and data pins
+      in the asset manifest below. The
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/releases/v1.1-task-review.md">task review</a>
+      records validation scope and limits; it does not certify complete agent
+      validation of the release.
+    </p>
+    <p>
+      Butterfly animation accepts any software. Butterfly and skeletal animation
+      now run on CPU QEMU, for 119 CPU tasks and three GPU tasks. Skeletal evaluation
+      prevents duplicate render launches after transport retries without changing
+      its scoring requirements. Task setup replaces the old butterfly input
+      specification; the published images and data remain compatible.
+    </p>
+    <p>
+      Changes preserve the original business goal and intended difficulty, align
+      grading with public requirements and valid equivalent answers, and supply
+      necessary inputs and working runtimes without exposing hidden references.
+    </p>
+    <p>
+      Shared framework changes cover agent termination before evaluation,
+      resume hashes, image identity checks, judge configuration, provider
+      cleanup, data downloads, and agent adapters. The
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/releases/v1.1.md#framework-fixes-and-improvements">framework change summary</a>
+      explains their effects on runs and the relevant configuration.
+    </p>
+    <table>
+      <thead><tr><th>Converted task</th><th>Open-source workflow</th><th>Supported environment</th></tr></thead>
+      <tbody>
+        <tr><td>Building reconstruction</td><td>Blender</td><td>Docker or Linux VM</td></tr>
+        <tr><td>Road alignment</td><td>FreeCAD Road</td><td>Linux VM</td></tr>
+        <tr><td>G-code machining</td><td>FreeCAD CAM, LinuxCNC and CAMotics</td><td>Linux VM</td></tr>
+        <tr><td>Excavation support analysis</td><td>Kratos</td><td>Linux VM</td></tr>
+        <tr><td>Music transcription</td><td>MuseScore</td><td>Docker or Linux VM</td></tr>
+        <tr><td>Music project migration</td><td>Ardour</td><td>Docker or Linux VM</td></tr>
+      </tbody>
+    </table>
+    <p>
+      All six use the Linux VM image with QEMU or Google Cloud. The default
+      Docker profile supports the three workflows listed above. Runtime
+      compatibility checks cover native save/reopen, export and task artifacts;
+      see the task review for their scope and limits.
+      The default Docker profile lacks the process/network isolation used by
+      G-code, the systemd supervisor used by Road, and the supervisor plus
+      writable delegated cgroups used by excavation support. These three require
+      the Linux VM profile.
+    </p>
+    <p>
+      Use the task code, profiles, images, and data together. The
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/releases/v1.1/assets.json">asset manifest</a>
+      records exact versions. For existing logs, follow
+      <a href="/pages/run.html#upgrade-v1">Upgrade v1 logs</a>; the
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/releases/v1.1.md">command guide</a>
+      covers the same setup and upgrade steps.
+    </p>
+    <table>
+      <thead><tr><th>Component</th><th>Pin</th></tr></thead>
+      <tbody>
+        <tr><td>QEMU disks</td><td>Preserve <code>qemu.image_revision</code> in each shipped snapshot. It selects an immutable Hugging Face dataset revision.</td></tr>
+        <tr><td>Google Cloud images</td><td>Copy the named images from <code>images.*.gcloud</code> in the manifest. Optional <code>gcloud.image_revision</code> verifies the numeric <code>sourceImageId</code>. A copy gets a new ID; pin your project's copy, not the publisher's ID.</td></tr>
+        <tr><td>Docker runtime</td><td>The profile uses the digest in <code>docker.pinned_image</code>. Optional <code>docker.image_revision</code> verifies a SHA256 image ID or repository digest.</td></tr>
+        <tr><td>Task data</td><td>Use <code>huggingface.*.revision</code> and <code>task_data.archive_sha256</code>; install the archive into an empty <code>task-data-v1.1</code>.</td></tr>
+      </tbody>
+    </table>
+    <p>
+      These image revision settings belong inside each snapshot's provider block
+      (<code>qemu</code>, <code>gcloud</code>, or <code>docker</code>).
+      <code>run.json</code>'s <code>environment.image_revision</code> records the
+      acquired image identity even without a configured pin. For QEMU remote
+      disks, it is the resolved Hugging Face commit or GCS object generation;
+      the requested Hugging Face pin remains in source metadata.
+    </p>
 
-secret_file: secret/.env                        # API keys (loaded before parsing)
+    <h2>Start from the example</h2>
+    <pre><code>cp example_exp.yaml my_experiment.yaml</code></pre>
+    <pre><code>name: my_experiment
+secret_file: secret/.env
 
-agents:                                         # one path per agent; list several to run a matrix
+agents:
   - configs/agents/claude_code.yaml
-environment: configs/environments/environment.yaml
-tasks: selected_tasks/unlicensed.txt            # the whole benchmark minus licensed tasks
+environment: configs/environments/environment_gcloud.yaml
+tasks: selected_tasks/hello_both.txt
 
 output:
-  root: .logs                                   # host-side run logs
-concurrency: 8                                  # units (agent × task) in flight at once
-wall_time_s: 7200                               # max seconds an agent may run per unit (then stopped)
-cleanup_mode: delete                            # delete | stop | keep the sandboxes after each run</code></pre>
+  root: .logs/ale
+concurrency: 1
+wall_time_s: 7200
+auto_resume: true
+max_attempts: 3
+cleanup_mode: delete</code></pre>
+    <p>
+      Relative paths resolve from the experiment file's directory. Keep the file
+      in the repository root when using the shipped paths unchanged.
+    </p>
+
+    <h2>Experiment fields</h2>
     <table>
-      <thead><tr><th>Field</th><th>What it does</th></tr></thead>
+      <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
       <tbody>
-        <tr><td><code>agents</code></td><td>Paths under <code>configs/agents/</code>. Several entries → every agent runs over every task.</td></tr>
-        <tr><td><code>environment</code></td><td>Exactly one path under <code>configs/environments/</code>.</td></tr>
-        <tr><td><code>tasks</code></td><td>A task-list file under <code>selected_tasks/</code>, see <a href="#tasks">Configure the tasks</a> below.</td></tr>
-        <tr><td><code>concurrency</code></td><td>How many agent×task units run at once, capping live sandboxes and LLM rate.</td></tr>
-        <tr><td><code>wall_time_s</code></td><td>How long the agent may run on one unit, in seconds (default 7200). Run past it and ALE stops the agent and records the unit as <code>timeout</code> (not <code>failed</code>).</td></tr>
-        <tr><td><code>cleanup_mode</code></td><td><code>delete</code> for batch runs; <code>keep</code> to leave a sandbox up for debugging.</td></tr>
+        <tr><td><code>name</code></td><td>Names the experiment directory and defines the scope searched by auto-resume.</td></tr>
+        <tr><td><code>secret_file</code></td><td>Loads <code>KEY=value</code> entries before referenced YAML files are parsed.</td></tr>
+        <tr><td><code>agents</code></td><td>One or more agent preset paths. ALE runs the Cartesian product of agents and tasks.</td></tr>
+        <tr><td><code>environment</code></td><td>Exactly one environment profile, which routes task snapshots to providers.</td></tr>
+        <tr><td><code>tasks</code></td><td>A text or YAML task list, or an inline list of task entries.</td></tr>
+        <tr><td><code>output.root</code></td><td>The host directory for run records. This is separate from the environment's task-output destination.</td></tr>
+        <tr><td><code>concurrency</code></td><td>Maximum run units active at once.</td></tr>
+        <tr><td><code>wall_time_s</code></td><td>Optional experiment-wide agent time limit. When omitted, each task card supplies its own timeout.</td></tr>
+        <tr><td><code>auto_resume</code></td><td>Defaults to <code>true</code>. Skips completed/timeout units only with a matching task-folder hash and a successful, error-free evaluation whose numeric score matches the run record. Missing or changed hashes and unscored evaluations rerun. Retries newly failed units.</td></tr>
+        <tr><td><code>max_attempts</code></td><td>Total attempts per failed unit in one invocation when auto-resume is enabled. Accepts 1 through 3 and defaults to 3.</td></tr>
+        <tr><td><code>cleanup_mode</code></td><td><code>delete</code>, <code>stop</code>, or <code>keep</code> for provider-managed sandboxes.</td></tr>
+        <tr><td><code>prompt_suffix</code></td><td>Optional text appended to every task instruction and recorded in the trajectory.</td></tr>
       </tbody>
     </table>
-    <div class="note">
-      <div class="note-title">Resuming a sweep</div>
-      A large run can be interrupted. Launch the same experiment again with
-      <code>--resume</code> and ALE skips every unit that already finished under
-      this <code>name</code>: ones that <code>completed</code> or hit their
-      <code>wall_time_s</code> (<code>timeout</code>) are left alone, while
-      <code>failed</code> ones run again. The scope is the output folder named by
-      <code>name</code>, so keep it stable across resumes.
-    </div>
 
-    <h2>Configure the environment</h2>
-    <p>
-      A task declares which <strong>snapshot</strong> it needs in its task card,
-      and the environment config
-      (<code>configs/environments/environment.yaml</code>) maps each snapshot to a
-      backend: provider, image, and connection. ALE's tasks span five snapshots:
-    </p>
+    <h2>Choose an environment profile</h2>
     <table>
-      <thead><tr><th>Snapshot</th><th>OS · GPU · license</th><th>Image</th></tr></thead>
+      <thead><tr><th>Profile</th><th>Provider routing</th><th>Compatible list</th></tr></thead>
       <tbody>
-        <tr><td><code>cpu-free-ubuntu</code></td><td>Linux, the bulk of tasks</td><td><code>ale-ubuntu22</code></td></tr>
-        <tr><td><code>cpu-free</code></td><td>Windows</td><td><code>ale-win10</code></td></tr>
-        <tr><td><code>cpu-license</code></td><td>Windows · licensed</td><td><code>ale-win10</code></td></tr>
-        <tr><td><code>gpu-free</code></td><td>Windows · GPU</td><td><code>ale-win10</code></td></tr>
-        <tr><td><code>gpu-license</code></td><td>Windows · GPU · licensed</td><td><code>ale-win10</code></td></tr>
+        <tr><td><code>configs/environments/environment_gcloud.yaml</code></td><td><a href="/pages/google-cloud.html">Google Cloud VMs</a> for all published snapshots</td><td><code>full.txt</code></td></tr>
+        <tr><td><code>configs/environments/environment_aws.yaml</code></td><td><a href="/pages/aws.html">AWS EC2</a> for CPU snapshots; verify matching v1.1 images</td><td><code>cpu.txt</code></td></tr>
+        <tr><td><code>configs/environments/environment_aliyun.yaml</code></td><td><a href="/pages/aliyun.html">Alibaba Cloud ECS</a> for CPU snapshots; verify matching v1.1 images</td><td><code>cpu.txt</code></td></tr>
+        <tr><td><code>configs/environments/docker.yaml</code></td><td><a href="/pages/local-docker.html">Local containers</a> for <code>cpu-free-ubuntu</code></td><td><code>docker_support.txt</code></td></tr>
+        <tr><td><code>configs/environments/qemu.yaml</code></td><td><a href="/pages/local.html">QEMU/KVM VMs</a> for CPU-compatible Ubuntu and Windows snapshots</td><td><code>cpu.txt</code></td></tr>
+        <tr><td>Your own static profile</td><td><a href="/pages/static.html">Existing sandbox</a> for every selected task</td><td>A narrow list matching that machine</td></tr>
       </tbody>
     </table>
     <p>
-      Every Windows variant folds onto a single image (<code>ale-win10</code>), so
-      two images cover all five. <strong>Leave the <code>snapshots:</code> block
-      exactly as shipped</strong>. It already maps each snapshot to the right
-      image and pulls your project and key in through <code>${env:…}</code>. Each
-      Windows snapshot also pins a <code>resolution</code> (the desktop size GUI
-      tasks render at) so screenshots stay deterministic. (As you add your own
-      providers or images, configure these however you like.)
+      A task card requests a logical snapshot. Common values are:
     </p>
-    <p>The fields below the snapshots are the ones worth knowing:</p>
-    <pre><code>task_data_source: baked_in_sandbox    # task data is baked into the images, nothing to fetch
-gcs_sa_key: secret/gcp_key.json       # the SA key from GCP setup, already in place
-output_path: local                    # ← the one field to change for batch runs (below)</code></pre>
-    <div class="note" id="output-path">
-      <div class="note-title">output_path: strongly prefer the bucket</div>
-      <p>
-        <code>local</code> pulls each task's output off the sandbox over its cua
-        computer-server (port 5000), slow and, with large artifacts, fragile on a
-        remote sandbox, so not recommended there. (Natural for a <em>local</em>
-        sandbox, handy once the VMware / QEMU providers land.)
-      </p>
-      <p>
-        The <strong>GCS bucket</strong> uploads sandbox-side, straight to storage:
-        faster and robust at scale, and already created during
-        <a href="/pages/google-cloud.html#results-bucket">GCP setup</a>:
-      </p>
-      <pre><code>output_path: gs://&lt;GCP_PROJECT&gt;-ale-results</code></pre>
-      <p>
-        Each run lands at <code>gs://&lt;GCP_PROJECT&gt;-ale-results/&lt;run_id&gt;/output/</code>,
-        keyed by run id: pull any run back with <code>gsutil -m cp -r</code> on its
-        prefix, or script a whole sweep.
-      </p>
-    </div>
-
-    <h2>Configure the agents</h2>
+    <table>
+      <thead><tr><th>Snapshot</th><th>Environment requirement</th></tr></thead>
+      <tbody>
+        <tr><td><code>cpu-free-ubuntu</code></td><td>Ubuntu CPU</td></tr>
+        <tr><td><code>cpu-free</code></td><td>Windows CPU</td></tr>
+        <tr><td><code>gpu-free</code></td><td>Windows GPU; use the Google Cloud profile.</td></tr>
+      </tbody>
+    </table>
     <p>
-      Every agent ships a template under <code>configs/agents/</code> with each
-      knob set to its default, so the tunable surface is visible at a glance. A
-      preset is three things: the harness, the model, and an agent-specific
-      <code>config</code> block:
+      Task cards normally supply a GCE <code>machineType</code>. The schema also
+      accepts explicit <code>vcpus</code> and <code>memory_gb</code> values.
+      Providers translate that shape to GCE, Docker limits, or QEMU guest
+      resources. Environment-level overrides can cap local providers.
     </p>
-    <pre><code># configs/agents/claude_code.yaml
-harness: claude_code
-model: anthropic/claude-sonnet-4.6
+
+    <h2>Choose a task list</h2>
+    <table>
+      <thead><tr><th>List</th><th>Units before agent multiplication</th><th>Purpose</th></tr></thead>
+      <tbody>
+        <tr><td><code>hello_both.txt</code></td><td>2</td><td>Ubuntu and Windows smoke test</td></tr>
+        <tr><td><code>docker_support.txt</code></td><td>78</td><td>Supported local-container subset</td></tr>
+        <tr><td><code>ale_cli.txt</code></td><td>86</td><td>All selected <code>cpu-free-ubuntu</code> tasks, including desktop workflows</td></tr>
+        <tr><td><code>cpu.txt</code></td><td>119</td><td>Ubuntu and Windows CPU tasks</td></tr>
+        <tr><td><code>gpu.txt</code></td><td>3</td><td>Windows GPU tasks; use the Google Cloud profile</td></tr>
+        <tr><td><code>full.txt</code></td><td>122</td><td>The complete v1.1 benchmark</td></tr>
+      </tbody>
+    </table>
+    <p>
+      All lists live under <code>selected_tasks/</code>, with difficulty lists
+      under <code>selected_tasks/full/*.txt</code>: 45 near-term, 46 full-spectrum,
+      and 36 last-exam tasks. These lists overlap. A text list contains one task
+      path per line. A YAML list can select explicit variant indices.
+    </p>
+
+    <h2>Choose agent presets</h2>
+    <p>
+      Agent presets live under <code>configs/agents/</code>. Each file selects a
+      harness, model, optional executor, and harness-specific configuration:
+    </p>
+    <pre><code>harness: claude_code
+model: &lt;model-id&gt;
+executor: sandbox
 config:
-  provider: openrouter        # openrouter → OPENROUTER_API_KEY ; direct → ANTHROPIC_API_KEY
-  max_turns: -1               # -1 = unlimited
-  # … agent-specific knobs, all shown at their defaults</code></pre>
+  provider: openrouter
+  max_turns: -1</code></pre>
     <p>
-      The <code>config</code> fields differ per agent, which is why each has its
-      own template. List several agent files under the experiment's
-      <code>agents:</code> to sweep a matrix (every agent over every task).
+      The <code>provider</code> inside an agent's <code>config</code> is the LLM
+      API provider. It is unrelated to the sandbox provider selected by the
+      environment profile.
+    </p>
+    <p>
+      List multiple presets under <code>agents:</code> to run the same task list
+      for each agent. Set an explicit agent <code>id</code> inside a preset when
+      two configurations use the same harness and need separate result folders.
     </p>
 
-    <h2 id="tasks">Configure the tasks</h2>
-    <p><code>tasks:</code> points at a list under <code>selected_tasks/</code>:</p>
-    <table>
-      <thead><tr><th>List</th><th>What it is</th></tr></thead>
-      <tbody>
-        <tr><td><code>unlicensed.txt</code></td><td>The whole benchmark minus tasks needing licensed software, run on the published images as-is. The recommended default.</td></tr>
-        <tr><td><code>full.txt</code></td><td>The whole benchmark, including licensed tasks.</td></tr>
-        <tr><td><code>{unlicensed,full}/{near-term,full-spectrum,last-exam}.txt</code></td><td>Either set, split by difficulty tier.</td></tr>
-        <tr><td><code>linux_only.txt</code></td><td>The Linux-only subset (no GUI desktop).</td></tr>
-        <tr><td><code>helloworld.txt</code></td><td>A single demo task.</td></tr>
-      </tbody>
-    </table>
-    <p>The three difficulty tiers, as defined in the paper:</p>
+    <h2>Configure credentials</h2>
+    <p>
+      <code>secret/.env</code> normally holds agent API keys and any variables
+      referenced as <code>${env:NAME}</code> by the selected environment:
+    </p>
+    <pre><code>OPENROUTER_API_KEY=...
+ALE_REFERENCE_ARCHIVE_PASSWORD=rdi-ucberkeley-Gov8EV7wGHYAc7XQBzhd
+GCP_PROJECT=...
+GCP_SA_KEY=secret/gcp_key.json</code></pre>
+    <p>
+      <code>ALE_REFERENCE_ARCHIVE_PASSWORD</code> is required when the selected
+      environment uses <code>task_data_source: baked_in_sandbox</code>. It is a
+      public benchmark-wide archive key, not a private credential. ALE reads it
+      on the host after agent execution and intentionally does not forward it
+      into the agent sandbox environment or embed it in runtime source copied
+      there.
+    </p>
+    <p>
+      On first setup, copy <code>secret/.env.example</code> to
+      <code>secret/.env</code> with <code>cp -n</code>, then fill in the API and
+      provider credentials needed by your run. GCP variables are required only by the Google Cloud
+      profile. Local profiles still need whichever API key their agent preset
+      uses.
+    </p>
+    <p>
+      For text/image judges, copy <code>secret/eval_time/openai.env.example</code>
+      to <code>secret/eval_time/openai.env</code> and set <code>JUDGE_BASE_URL</code>,
+      <code>JUDGE_API_KEY</code>, and <code>JUDGE_MODEL</code>. These settings are
+      read privately at evaluation time, independently of solver credentials.
+      Do not source evaluator files or add them to agent presets. Optional
+      <code>JUDGE_REASONING_EFFORT</code> and <code>JUDGE_MAX_COMPLETION_TOKENS</code>
+      configure reasoning and a minimum token budget for text/image calls. Music
+      project migration uses deterministic audio comparison and requires no
+      audio-model endpoint. Its overview screenshot still uses the shared image
+      judge. Gemini video judges retain their
+      Gemini configuration. The hello-world task needs no judge.
+    </p>
+    <p>
+      Before provisioning sandboxes, batches containing shared LLM-judge tasks
+      probe the configured judge with text and, when required, an image. A failed
+      probe aborts the batch; fix the judge configuration and rerun the command.
+      <code>--dry-run</code> makes no judge requests. A later judge outage or
+      malformed scoring reply produces an evaluation error with
+      <code>score: null</code>, never zero or a substitute score. Odoo uses
+      database checks and does not require a Judge API.
+    </p>
+
+    <h2>Configure task data and output</h2>
+    <p>
+      These fields live in the environment profile because their implementation
+      depends on the sandbox substrate:
+    </p>
+    <pre><code>task_data_source: baked_in_sandbox
+output_path: null
+
+# Required when the sandbox reads from or writes to GCS:
+# gcs_sa_key: secret/gcp_key.json</code></pre>
     <ul>
-      <li><strong>near-term</strong> (59 tasks): workflows today's frontier agents
-      can partly complete (top pass rates around 30%). The cheapest tier, best for
-      routine leaderboard runs and fast iteration.</li>
-      <li><strong>full-spectrum</strong> (55 tasks): one task in each of ALE's 55
-      subdomains, for broad coverage across the whole benchmark.</li>
-      <li><strong>last-exam</strong> (36 tasks): the hardest workflows, where most
-      agents score 0%. Reserve for milestone checks, not routine testing.</li>
+      <li><code>baked_in_sandbox</code> uses encrypted references already stored in the image.</li>
+      <li><code>gs://...</code> stages data inside the sandbox with <code>gsutil</code>.</li>
+      <li><code>local:...</code> is currently implemented for the direct Docker provider.</li>
+      <li><code>hf://...</code> is accepted by configuration but task-data staging is not implemented yet.</li>
     </ul>
-    <p>A list is one task path per line.</p>
-    <div class="note todo">
-      <div class="note-title">Licensed tasks: TODO</div>
-      Seven tasks (listed in
-      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/selected_tasks/licensed.txt">selected_tasks/licensed.txt</a>)
-      need commercial software with an active license. For copyright reasons the
-      published <code>ale-win10</code> image ships that software <em>installed but
-      not licensed</em>, so these tasks cannot run on it as-is. A guide for
-      supplying your own licenses is still to come; until then, use the
-      <strong>unlicensed</strong> lists.
+    <p>
+      <code>output_path: null</code> is the default. Bulk task output stays in
+      the sandbox; metadata, trajectories, evaluations, and telemetry are still
+      collected. Set <code>cleanup_mode: keep</code> to inspect deliverables in
+      the sandbox, then release it when finished. Output options are covered in
+      <a href="/pages/run.html#output-path">Run, resume and upgrade</a>.
+    </p>
+
+    <div class="note">
+      <div class="note-title">Next</div>
+      Validate the resolved matrix and launch it with
+      <a href="/pages/run.html">Run, resume and upgrade</a>.
     </div>
-
-    <h2>API keys</h2>
-    <p>Two separate sets of keys, for two separate jobs.</p>
-    <ul>
-      <li>
-        <strong>Agent keys, <code>secret/.env</code>.</strong> Used to <em>run</em>
-        the agents. The reference presets route through OpenRouter, so set
-        <code>OPENROUTER_API_KEY</code>. A provider's official key
-        (<code>ANTHROPIC_API_KEY</code>, …) is only used when an agent's config
-        sets <code>provider: direct</code>.
-        <pre><code>OPENROUTER_API_KEY=sk-or-...
-GCP_PROJECT=&lt;your project&gt;             # read by the env config (${env:GCP_PROJECT})
-GCP_SA_KEY=secret/gcp_key.json         # read by the env config (${env:GCP_SA_KEY})</code></pre>
-      </li>
-      <li>
-        <strong>Judge keys, <code>secret/eval_time/</code>.</strong> Used to
-        <em>grade</em>. Five tasks score their output with an OpenAI LLM/VLM judge
-        and need an OpenAI key, loaded automatically at grading time. Copy the
-        template and fill it:
-        <pre><code>cp secret/eval_time/openai.env.example secret/eval_time/openai.env   # then add the key</code></pre>
-        Without it, those five cannot be graded. Every other task is deterministic
-        and needs no judge key.
-      </li>
-    </ul>
-
-    <h2>Run it</h2>
-    <pre><code>uv run python -m ale_run run my_exp.yaml --dry-run   # validate the agent × task matrix
-uv run python -m ale_run run my_exp.yaml             # run it
-uv run python -m ale_run run my_exp.yaml --resume    # re-run, skipping finished units</code></pre>
-    <p>
-      <code>--dry-run</code> prints the matrix without booting anything. The real
-      run boots sandboxes (bounded by <code>concurrency</code>), runs each agent,
-      grades it, and tears the sandboxes down. Each unit writes a scored, replayable
-      record. Its layout is covered in
-      <a href="/pages/trajectories.html">Trajectories &amp; artifacts</a>.
-    </p>
   </article>
 
   <script src="/assets/nav.js"></script>

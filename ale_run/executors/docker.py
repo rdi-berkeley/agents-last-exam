@@ -1,6 +1,6 @@
 """DockerExecutor — deployer runs in a fresh container per unit.
 
-Per-unit ``docker run --rm`` with:
+Per-unit ``docker create --rm`` followed by ``docker start --attach``, with:
 
 * ``-v <host_work>:/work``           — work_dir is bind-mounted; reads/
                                        writes go straight to host fs
@@ -9,8 +9,8 @@ Per-unit ``docker run --rm`` with:
                                        import time (no copy needed)
 * ``--network host``                 — so the deployer can reach the
                                        sandbox VM's cua-server endpoint
-* ``--env-file <api_keys>``          — keeps api keys off the cmdline +
-                                       out of ``docker inspect``. Written
+* ``--env-file <api_keys>``          — keeps api keys off the cmdline, but
+                                       visible in ``docker inspect``. Written
                                        to a private tempdir OUTSIDE the
                                        bind mount so it never lands in the
                                        gathered host log dir; removed after
@@ -46,7 +46,12 @@ from ..base_interface import (
     RangeResult,
     SandboxHandle,
 )
-from ._secrets import SECRET_GATHER_EXCLUDES, SECRETS_FILE, write_secrets
+from ._secrets import (
+    SECRET_GATHER_EXCLUDES,
+    SECRETS_FILE,
+    config_to_kwargs_and_secrets,
+    write_secrets,
+)
 
 if TYPE_CHECKING:
     from ..base_interface import AgentRunResult, BaseAgentDeployer
@@ -58,7 +63,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_IMAGE_TAG = "ale/native-base:0.1.0"
 
 # How much wall-clock slack we give the container over the agent budget
-# (covers ``uv sync`` / dep install + container teardown).
+# (covers container transport and teardown; installation uses the agent budget).
 _DOCKER_SLACK_S = 180.0
 
 
@@ -75,9 +80,14 @@ _ENV_PASSTHROUGH_KEYS = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
+    "AZURE_CODE_API_KEY",
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "BRAVE_API_KEY",
+    "GLM_API_KEY",
+    "MOONSHOT_API_KEY",
+    "ZAI_API_KEY",
+    "Z_AI_API_KEY",
 )
 
 
@@ -94,6 +104,10 @@ class DockerExecutor(BaseExecutor):
     extra_run_args: list[str] = field(default_factory=list)
     """Extra args spliced into the ``docker run`` command (memory limits,
     GPU pass-through, etc.). Free-form — operator's responsibility."""
+    _container_name: str | None = field(default=None, init=False)
+    _create_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    _start_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    _stop_task: asyncio.Task | None = field(default=None, init=False, repr=False)
 
     async def run_deployer(
         self,
@@ -103,6 +117,11 @@ class DockerExecutor(BaseExecutor):
         timeout_s: float,
     ) -> "AgentRunResult":
         from ..base_interface import AgentRunResult
+
+        host_work = Path(self.work_dir)
+        host_work.mkdir(parents=True, exist_ok=True)
+        (host_work / "_cli_identity.json").unlink(missing_ok=True)
+        (host_work / "_agent_started").unlink(missing_ok=True)
 
         if not _docker_available():
             return AgentRunResult(
@@ -116,35 +135,38 @@ class DockerExecutor(BaseExecutor):
                       f"on host. Pull or build it first.",
             )
 
-        host_work = Path(self.work_dir)
-        host_work.mkdir(parents=True, exist_ok=True)
-
         # 1. Write spec.json into the bind mount.
         #    Secrets (api keys etc.) are deliberately KEPT OUT of the spec —
         #    work_dir IS the host log dir for docker runs, so _spec.json is a
         #    host log file and must stay keyless. The env goes in a separate
         #    _secrets.json that the entry reads once and deletes.
+        config_kwargs, config_secrets = config_to_kwargs_and_secrets(self.config)
         spec = {
             "ale_src_root": "/ale_src",  # container view
             "deployer_module": deployer_cls.__module__,
             "deployer_class": deployer_cls.__name__,
             "config_module": self.config.__class__.__module__,
             "config_class": self.config.__class__.__name__,
-            "config_kwargs": _config_to_kwargs(self.config),
+            "config_kwargs": config_kwargs,
             "sandbox_kwargs": _sandbox_to_kwargs(self.sandbox),
             "work_dir": "/work",
             "secrets_file": SECRETS_FILE,
             "prompt": prompt,
             "timeout_s": float(timeout_s),
+            "run_token": uuid.uuid4().hex,
+            "sandbox_local": False,
         }
         (host_work / "_spec.json").write_text(json.dumps(spec, indent=2))
 
         # 1b. Write the read-once secrets sidecar into the bind mount. The
         #     in-container entry reads it then deletes it, so it does not
         #     persist in the host log dir. chmod 600 while it lives.
-        write_secrets(host_work, dict(self.env or {}))
+        write_secrets(
+            host_work,
+            {**dict(self.env or {}), **config_secrets},
+        )
 
-        # 2. Write env-file (keeps api keys off cmdline + docker inspect).
+        # 2. Write env-file (keeps api keys off cmdline, not docker inspect).
         #    Lives in a private tempdir OUTSIDE the bind-mounted work_dir so
         #    it is never part of the host log dir; removed after the run.
         env_lines = []
@@ -168,14 +190,11 @@ class DockerExecutor(BaseExecutor):
                 timeout_s=timeout_s,
             )
         finally:
-            # Remove the env-file tempdir and, defensively, the bind-mounted
-            # secrets sidecar in case the container died before the entry
-            # could read+delete it (so no key reaches the host log dir).
-            shutil.rmtree(env_tmp_dir, ignore_errors=True)
             try:
-                (host_work / SECRETS_FILE).unlink()
-            except OSError:
-                pass
+                await self.stop_deployer()
+            finally:
+                shutil.rmtree(env_tmp_dir, ignore_errors=True)
+                (host_work / SECRETS_FILE).unlink(missing_ok=True)
 
     async def _run_container(
         self,
@@ -189,9 +208,10 @@ class DockerExecutor(BaseExecutor):
 
         # 3. docker run argv
         container_name = f"ale-{deployer_cls.__name__.lower()}-{uuid.uuid4().hex[:8]}"
+        self._container_name = container_name
         host_repo = _host_repo_root()
         docker_argv = [
-            "docker", "run", "--rm",
+            "docker", "create", "--rm",
             "--name", container_name,
             "--network", "host",
             "-v", f"{host_work}:/work:rw",
@@ -211,32 +231,28 @@ class DockerExecutor(BaseExecutor):
         t0 = time.monotonic()
         wall = timeout_s + _DOCKER_SLACK_S
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *docker_argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            self._create_task = asyncio.create_task(asyncio.to_thread(
+                subprocess.run, docker_argv, capture_output=True, text=True, timeout=60,
+            ))
+            created = await asyncio.shield(self._create_task)
+            if created.returncode != 0:
+                raise RuntimeError(f"docker create failed: {created.stderr}")
+            self._start_task = asyncio.create_task(asyncio.create_subprocess_exec(
+                "docker", "start", "--attach", container_name,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            ))
+            proc = await asyncio.shield(self._start_task)
             try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=wall,
-                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=wall)
             except asyncio.TimeoutError:
-                logger.warning("docker: %s wall budget %.0fs exceeded — killing",
-                               container_name, wall)
-                await asyncio.to_thread(
-                    subprocess.run,
-                    ["docker", "rm", "-f", container_name],
-                    capture_output=True,
-                )
+                await self.stop_deployer()
                 return AgentRunResult(
-                    status="timeout",
-                    duration_s=time.monotonic() - t0,
+                    status="timeout", duration_s=time.monotonic() - t0,
                     error=f"docker wall budget {wall:.0f}s exceeded",
                 )
         except Exception as e:                                     # noqa: BLE001
             return AgentRunResult(
-                status="failed",
-                duration_s=time.monotonic() - t0,
+                status="failed", duration_s=time.monotonic() - t0,
                 error=f"docker run transport: {type(e).__name__}: {e}",
             )
 
@@ -282,6 +298,58 @@ class DockerExecutor(BaseExecutor):
             exit_code=out.get("exit_code"),
             duration_s=out.get("duration_s") or duration_s,
         )
+
+    async def stop_deployer(self) -> None:
+        if self._container_name is None:
+            return
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(
+                asyncio.wait_for(self._stop_and_verify(), timeout=90),
+            )
+        cancelled = False
+        while not self._stop_task.done():
+            try:
+                await asyncio.shield(self._stop_task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        try:
+            self._stop_task.result()
+        except Exception as exc:
+            raise RuntimeError("docker solver termination unconfirmed; reference blocked") from exc
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _stop_and_verify(self) -> None:
+        creation_error = None
+        if self._create_task is not None:
+            try:
+                await asyncio.shield(self._create_task)
+            except Exception as exc:
+                creation_error = exc
+        process = None
+        if self._start_task is not None:
+            try:
+                process = await asyncio.shield(self._start_task)
+            except Exception:
+                logger.exception("docker attach did not start; removing created container")
+        await asyncio.to_thread(
+            subprocess.run, ["docker", "rm", "-f", self._container_name],
+            capture_output=True, text=True, timeout=20,
+        )
+        inspected = await asyncio.to_thread(
+            subprocess.run,
+            ["docker", "container", "ls", "--all", "--quiet", "--no-trunc",
+             "--filter", f"name=^/{self._container_name}$"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if inspected.returncode != 0 or inspected.stdout.strip():
+            raise RuntimeError(f"container removal unconfirmed: {inspected.stdout} {inspected.stderr}")
+        if process is not None:
+            await process.communicate()
+        if creation_error is not None:
+            raise RuntimeError("docker creation outcome unknown after removal attempt") from creation_error
 
     async def gather_dir(
         self, *, src: str, dst: Path,
@@ -359,17 +427,6 @@ def _image_present(tag: str) -> bool:
         return r.returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
-
-
-def _config_to_kwargs(cfg) -> dict:
-    import dataclasses
-
-    out = {}
-    for f in dataclasses.fields(cfg):
-        val = getattr(cfg, f.name)
-        if isinstance(val, (str, int, float, bool, type(None), list, dict, tuple)):
-            out[f.name] = val
-    return out
 
 
 def _sandbox_to_kwargs(sb: SandboxHandle) -> dict:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import Any, Awaitable, Callable, Dict
 
 from cua_bench.computers.remote import RemoteDesktopSession
@@ -108,9 +109,12 @@ async def _detached_run_command(
         mkdir = f'cmd /c if not exist "{jdir}" mkdir "{jdir}"'
         wrap = (
             "@echo off\r\n"
+            "setlocal EnableExtensions EnableDelayedExpansion\r\n"
             f'call "{cmd_f}" > "{out_f}" 2> "{err_f}"\r\n'
-            f'echo %ERRORLEVEL%> "{rc_f}"\r\n'
+            'set "ALE_RC=!ERRORLEVEL!"\r\n'
+            f'> "{rc_f}" echo !ALE_RC!\r\n'
             f'echo done> "{done_f}"\r\n'
+            "endlocal\r\n"
         )
         launch = f'cmd /c start "" /b cmd /c "{wrap_f}"'
         done_check = f'cmd /c if exist "{done_f}" (echo __DONE__) else (echo __WAIT__)'
@@ -160,15 +164,20 @@ async def _detached_run_command(
     out = (await interface.read_bytes(out_f)).decode("utf-8", errors="replace")
     err = (await interface.read_bytes(err_f)).decode("utf-8", errors="replace")
     rc_txt = (await interface.read_bytes(rc_f)).decode("utf-8", errors="replace").strip()
+    parse_error: ValueError | TypeError | None = None
     try:
         rc = int(rc_txt)
-    except (ValueError, TypeError):
-        logger.warning("detached run_command: unparseable exit code %r; defaulting 0", rc_txt)
-        rc = 0
+    except (ValueError, TypeError) as exc:
+        parse_error = exc
+        rc = None
     try:
         await raw_run_command(cleanup)
     except Exception:  # noqa: BLE001 -- cleanup is best-effort
         pass
+    if rc is None:
+        raise RuntimeError(
+            f"detached run_command returned invalid exit code {rc_txt!r}"
+        ) from parse_error
     return CommandResult(stdout=out, stderr=err, returncode=rc)
 
 
@@ -232,7 +241,7 @@ def install_resilient_cua_commands(interface: Any, *, os_type: str = "linux") ->
 
     async def resilient_run_command(command: str):
         try:
-            return await _detached_run_command(
+            result = await _detached_run_command(
                 interface, raw_run_command, command, os_type=os_type,
             )
         except _DetachedSetupError as e:
@@ -241,10 +250,12 @@ def install_resilient_cua_commands(interface: Any, *, os_type: str = "linux") ->
             logger.warning(
                 "detached run_command setup failed (%s); falling back to direct run", e,
             )
-            return await raw_run_command(command)
+            result = await raw_run_command(command)
         # Any other error (poll timeout, result-read failure, cancellation)
         # propagates: the command has already run on the VM, so re-running it
         # would be wrong (and could re-run a multi-minute eval).
+        result.return_code = result.returncode
+        return result
 
     interface.run_command = resilient_run_command
     interface._ale_resilient_commands = True
@@ -312,6 +323,23 @@ class TaskDriver:
     @property
     def task_metadata(self) -> dict:
         return self._task_info["metadata"]
+
+    @property
+    def evaluation_timeout_s(self) -> float | None:
+        """Optional task-declared evaluator wall budget, in seconds."""
+        value = self.task_metadata.get("evaluation_timeout_s")
+        if value is None:
+            return None
+        message = "evaluation_timeout_s must be a finite positive number"
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(message)
+        try:
+            timeout = float(value)
+        except OverflowError as exc:
+            raise ValueError(message) from exc
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(message)
+        return timeout
 
     @property
     def task_info(self) -> dict:

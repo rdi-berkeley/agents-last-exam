@@ -20,13 +20,14 @@ Shape:
 * ``tasks: <path>`` string form. ``.txt`` → one task path per line
   (variant 0); ``.yaml`` → list of ``{path, variants}`` entries. An inline
   list of ``{path, variants}`` is also accepted.
-* Run-level keys live at the experiment top level: ``output``,
-  ``artifacts_path``, ``concurrency``, ``cleanup_mode``, ``prompt_suffix``.
+* Run-level keys live at the experiment top level: ``output``, ``concurrency``,
+  ``auto_resume``, ``max_attempts``, ``cleanup_mode``, ``prompt_suffix``.
 
 Other behavior:
 
 * ``${env:VAR}`` substitution at parse time (KeyError if VAR unset) — applied
-  to the experiment yaml AND every referenced config file.
+  to the experiment yaml AND every referenced config file. Refs that appear
+  only in a comment are dropped by the parser and never required.
 * All relative paths resolve against the main yaml's directory.
 * Unknown / missing keys raise loudly.
 """
@@ -62,6 +63,8 @@ _TOP_LEVEL_KEYS = frozenset({
     # run-level fields:
     "output",
     "concurrency",
+    "auto_resume",
+    "max_attempts",
     "cleanup_mode",
     "prompt_suffix",
     "wall_time_s",
@@ -163,14 +166,22 @@ def _read_yaml(path: Path) -> Any:
 
 
 def _substitute_env(text: str) -> str:
-    def repl(m: re.Match[str]) -> str:
-        var = m.group(1)
-        val = os.environ.get(var)
-        if val is None:
-            raise KeyError(
-                f"yaml references ${{env:{var}}} but {var} is not set"
-            )
-        return val
+    """Expand scalar references before parsing, leaving YAML comments untouched."""
+    scalar_ranges = [
+        (token.start_mark.index, token.end_mark.index)
+        for token in yaml.scan(text)
+        if isinstance(token, yaml.tokens.ScalarToken)
+    ]
+
+    def repl(match: re.Match[str]) -> str:
+        if not any(start <= match.start() < end for start, end in scalar_ranges):
+            return match.group(0)
+        variable = match.group(1)
+        value = os.environ.get(variable)
+        if value is None:
+            raise KeyError(f"yaml references ${{env:{variable}}} but {variable} is not set")
+        return value
+
     return _ENV_RE.sub(repl, text)
 
 
@@ -198,6 +209,18 @@ def _build_experiment(raw: dict[str, Any], *, base_dir: Path) -> ExperimentSpec:
     # and live in the environment yaml instead (see _build_environment_from_path).
     output = _build_output(raw.get("output") or {})
     concurrency = _build_concurrency(raw)
+    auto_resume = raw.get("auto_resume", True)
+    if not isinstance(auto_resume, bool):
+        raise TypeError(
+            f"auto_resume must be a boolean, got {type(auto_resume).__name__}"
+        )
+    max_attempts = raw.get("max_attempts", 3)
+    if not isinstance(max_attempts, int) or isinstance(max_attempts, bool):
+        raise TypeError(
+            f"max_attempts must be an integer, got {type(max_attempts).__name__}"
+        )
+    if not 1 <= max_attempts <= 3:
+        raise ValueError(f"max_attempts must be between 1 and 3, got {max_attempts}")
     cleanup_mode = _build_cleanup_mode(raw)
     prompt_suffix = str(raw.get("prompt_suffix") or "")
     wall_time_s = raw.get("wall_time_s")
@@ -238,6 +261,8 @@ def _build_experiment(raw: dict[str, Any], *, base_dir: Path) -> ExperimentSpec:
         tasks=tasks,
         artifacts=artifacts,
         concurrency=concurrency,
+        auto_resume=auto_resume,
+        max_attempts=max_attempts,
         cleanup_mode=cleanup_mode,
         prompt_suffix=prompt_suffix,
         wall_time_s=wall_time_s,
@@ -281,10 +306,12 @@ def _build_artifacts(raw: dict[str, Any]) -> ArtifactsSpec:
     output_path = raw.get("output_path")
     if output_path is not None:
         op = str(output_path).strip()
-        if op and op not in _VALID_OUTPUT_PATH_LITERALS and not op.startswith("gs://"):
+        if (op and op not in _VALID_OUTPUT_PATH_LITERALS
+                and not op.startswith("gs://") and not op.startswith("s3://")
+                and not op.startswith("oss://")):
             raise ValueError(
                 f"artifacts_path.output_path must be null, 'local', or a "
-                f"'gs://...' bucket path; got {output_path!r}"
+                f"'gs://...'/'s3://...'/'oss://...' bucket path; got {output_path!r}"
             )
         output_path = op or None
 
@@ -292,10 +319,15 @@ def _build_artifacts(raw: dict[str, Any]) -> ArtifactsSpec:
     tdp = str(task_data_source).strip()
     if (tdp not in _VALID_TASK_DATA_LITERALS
             and not tdp.startswith("gs://")
-            and not tdp.startswith("hf://")):
+            and not tdp.startswith("s3://")
+            and not tdp.startswith("oss://")
+            and not tdp.startswith("hf://")
+            and not tdp.startswith("local:")):
         raise ValueError(
             f"artifacts_path.task_data_source must be 'baked_in_sandbox', "
-            f"'gs://<bucket>', or 'hf://<dataset>'; got {task_data_source!r}"
+            f"'gs://<bucket>', 's3://<bucket>', 'oss://<bucket>', 'hf://<dataset>', "
+            f"or 'local:<dir>'; "
+            f"got {task_data_source!r}"
         )
 
     return ArtifactsSpec(
@@ -371,6 +403,22 @@ _ENVIRONMENT_TOP_RESERVED = frozenset({
 # per-snapshot routing fields image/zones/gpu). They are repeated on each gcloud
 # snapshot's block and reconciled here into one provider config.
 _GCLOUD_CRED_KEYS = ("project", "service_account_key", "instance_prefix", "network", "subnet")
+_AWS_CRED_KEYS = (
+    "region", "security_group", "instance_prefix",
+    "key_name", "iam_instance_profile", "associate_public_ip",
+)
+# `tenancy` and `ami` are intentionally NOT cred keys: they are per-snapshot
+# routing (tenancy: Linux default vs Windows-client dedicated; ami: optional
+# explicit AMI override) so one env can mix both.
+# aliyun connection fields that belong to the provider as a whole (vs the
+# per-snapshot routing fields image/zones/gpu). Repeated on each aliyun
+# snapshot's block and reconciled here into one provider config. `image_id` is
+# intentionally NOT a cred key: it is a per-snapshot explicit-image override, so
+# one env can pin different images per snapshot.
+_ALIYUN_CRED_KEYS = (
+    "region", "security_group", "instance_prefix", "key_name", "ram_role_name",
+    "internet_max_bandwidth_out", "system_disk_category", "instance_charge_type",
+)
 
 
 def _build_environment_from_path(
@@ -386,7 +434,7 @@ def _build_environment_from_path(
       fields are repeated per snapshot and reconciled). The loader reshapes this
       into one :class:`ProviderSpec` per provider kind plus a snapshot→kind
       routing table. ``gcs_sa_key`` (top level, alongside ``task_data_source``)
-      is injected into the docker provider when present.
+      is injected into providers that need in-sandbox GCS authentication.
     * **Single provider** (``provider:`` at top level, no ``snapshots:``) — the
       dev/``static`` shape: one provider serves every snapshot (it is a fixed
       attached box, so there is nothing to map).
@@ -416,6 +464,16 @@ def _build_environment_from_path(
             f"environment config {path!r} must declare either `snapshots:` "
             f"(per-snapshot provider mapping) or `provider:` (single provider)"
         )
+
+    # aws/aliyun attach an instance role for bucket output; tell the provider
+    # whether output actually targets its bucket, so a missing role becomes a
+    # hard error (bucket output can't work without it) rather than a tolerated
+    # skip (see AliyunProvider._effective_ram_role / the aws counterpart).
+    out = artifacts.output_path or ""
+    if out.startswith("s3://") and "aws" in env.provider_specs:
+        env.provider_specs["aws"].config["output_to_bucket"] = True
+    if out.startswith("oss://") and "aliyun" in env.provider_specs:
+        env.provider_specs["aliyun"].config["output_to_bucket"] = True
     return env, artifacts
 
 
@@ -443,8 +501,8 @@ def _build_per_snapshot_env(raw: dict[str, Any], path: str) -> EnvironmentSpec:
     config; the per-snapshot routing (image/zones/gpu) stays per snapshot.
     Docker carries only the image NAME + container sizing; the container ref,
     cua port and paths are read from the Image entry by the provider.
-    ``gcs_sa_key`` (top level, with ``task_data_source``) is injected into the
-    docker provider when set.
+    ``gcs_sa_key`` (top level, with ``task_data_source`` / ``output_path``) is
+    injected into providers that need in-sandbox GCS authentication.
     """
     snapshots = raw["snapshots"]
     if not isinstance(snapshots, dict) or not snapshots:
@@ -453,7 +511,12 @@ def _build_per_snapshot_env(raw: dict[str, Any], path: str) -> EnvironmentSpec:
     snapshot_kind: dict[str, str] = {}
     gcloud_snaps: dict[str, Any] = {}   # tag -> {image, gpu, zones}
     gcloud_creds: dict[str, Any] = {}   # project/sa/network/... (reconciled, last wins)
+    aws_snaps: dict[str, Any] = {}      # tag -> {image(AMI), gpu, zones(subnets)}
+    aws_creds: dict[str, Any] = {}      # region/sg/profile/... (reconciled, last wins)
+    aliyun_snaps: dict[str, Any] = {}   # tag -> {image, gpu, zones(zone ids)}
+    aliyun_creds: dict[str, Any] = {}   # region/sg/ram_role/... (reconciled, last wins)
     docker_cfg: dict[str, Any] | None = None
+    qemu_snaps: dict[str, Any] = {}
 
     for tag, entry in snapshots.items():
         if not isinstance(entry, dict):
@@ -478,6 +541,22 @@ def _build_per_snapshot_env(raw: dict[str, Any], path: str) -> EnvironmentSpec:
             if entry.get("resolution") is not None:
                 snap_entry["resolution"] = entry["resolution"]
             gcloud_snaps[str(tag)] = snap_entry
+        elif kind == "aws":
+            # same split as gcloud: provider-wide creds vs per-snapshot routing.
+            aws_creds.update({k: knobs[k] for k in _AWS_CRED_KEYS if k in knobs})
+            routing = {k: v for k, v in knobs.items() if k not in _AWS_CRED_KEYS}
+            snap_entry = {"image": str(image), **routing}
+            if entry.get("resolution") is not None:
+                snap_entry["resolution"] = entry["resolution"]
+            aws_snaps[str(tag)] = snap_entry
+        elif kind == "aliyun":
+            # same split as gcloud: provider-wide creds vs per-snapshot routing.
+            aliyun_creds.update({k: knobs[k] for k in _ALIYUN_CRED_KEYS if k in knobs})
+            routing = {k: v for k, v in knobs.items() if k not in _ALIYUN_CRED_KEYS}
+            snap_entry = {"image": str(image), **routing}
+            if entry.get("resolution") is not None:
+                snap_entry["resolution"] = entry["resolution"]
+            aliyun_snaps[str(tag)] = snap_entry
         elif kind == "docker":
             # docker carries just the image NAME + sizing knobs; the provider
             # resolves the container ref + port from the Image entry. Multiple
@@ -489,6 +568,13 @@ def _build_per_snapshot_env(raw: dict[str, Any], path: str) -> EnvironmentSpec:
                     f"differing config is not supported ({docker_cfg} vs {this})"
                 )
             docker_cfg = this
+        elif kind == "qemu":
+            if not knobs.get("disk_source"):
+                raise KeyError(
+                    f"environment {path!r}: qemu snapshot {tag!r} missing "
+                    f"required `qemu.disk_source`"
+                )
+            qemu_snaps[str(tag)] = {"image": str(image), **knobs}
         elif kind == "static":
             raise ValueError(
                 f"environment {path!r}: `static` cannot be a per-snapshot "
@@ -515,11 +601,33 @@ def _build_per_snapshot_env(raw: dict[str, Any], path: str) -> EnvironmentSpec:
         gc["snapshots"] = gcloud_snaps
         _validate_provider_required("gcloud", gc, path)
         provider_specs["gcloud"] = ProviderSpec(kind="gcloud", config=gc)
+    if aws_snaps:
+        aw = dict(aws_creds)
+        aw["snapshots"] = aws_snaps
+        # No gcs_sa_key counterpart: EC2 boxes authenticate to S3 via their IAM
+        # instance profile, so nothing is injected for s3:// staging/output.
+        _validate_provider_required("aws", aw, path)
+        provider_specs["aws"] = ProviderSpec(kind="aws", config=aw)
+    if aliyun_snaps:
+        al = dict(aliyun_creds)
+        al["snapshots"] = aliyun_snaps
+        # No gcs_sa_key counterpart: ECS boxes authenticate to OSS via their
+        # instance RAM role, so nothing is injected for oss:// staging/output.
+        _validate_provider_required("aliyun", al, path)
+        provider_specs["aliyun"] = ProviderSpec(kind="aliyun", config=al)
     if docker_cfg is not None:
         dk = dict(docker_cfg)
         if gcs_sa_key:
             dk["gcs_sa_key"] = gcs_sa_key
         provider_specs["docker"] = ProviderSpec(kind="docker", config=dk)
+    if qemu_snaps:
+        qemu_cfg: dict[str, Any] = {"snapshots": qemu_snaps}
+        if gcs_sa_key:
+            qemu_cfg["gcs_sa_key"] = str(Path(str(gcs_sa_key)).expanduser())
+        provider_specs["qemu"] = ProviderSpec(
+            kind="qemu",
+            config=qemu_cfg,
+        )
 
     return EnvironmentSpec(
         provider_specs=provider_specs,
@@ -539,6 +647,18 @@ def _validate_provider_required(provider: str, cfg: dict[str, Any], path: str = 
                     f"environment provider=gcloud missing required field `{k}`{where} "
                     f"(set it on each gcloud snapshot's `gcloud:` block)"
                 )
+    elif provider == "aws":
+        if not cfg.get("region"):
+            raise KeyError(
+                f"environment provider=aws missing required field `region`{where} "
+                f"(set it on each aws snapshot's `aws:` block)"
+            )
+    elif provider == "aliyun":
+        if not cfg.get("region"):
+            raise KeyError(
+                f"environment provider=aliyun missing required field `region`{where} "
+                f"(set it on each aliyun snapshot's `aliyun:` block)"
+            )
     elif provider == "static":
         if not cfg.get("endpoint"):
             raise KeyError(f"environment provider=static missing required field `endpoint`{where}")

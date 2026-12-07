@@ -64,8 +64,10 @@ Input Files:
    - UTF-8 text file, one PDF filename per line.
    - Example line: `688001_某公司_2023年年报.pdf`
 
-Output File:
-1) {self.remote_output_dir}\final_dataset.xlsx
+Output Files:
+1) {self.remote_output_dir}\\downloads\\
+   - Save each downloaded PDF here, keeping its original filename from file_list.txt.
+2) {self.remote_output_dir}\\final_dataset.xlsx
    - One sheet.
    - One row per person.
    - Required columns (exact names):
@@ -79,6 +81,7 @@ Data Rules:
   - Use `股票简称` for the company part (do NOT use `证券代码`).
   - Example: if company is `华兴源创` and person is `曹振宇`, then `识别码` is `华兴源创曹振宇`.
   - Example: if company is `天准科技` and person is `徐一华`, then `识别码` is `天准科技徐一华`.
+- `年龄` means the person's age in 2024.
 - Try to fill each required field from evidence as completely as possible.
 - Use NaN only when the value cannot be reliably found.
 - For numeric output values, keep at least 3 decimal places (0.001 precision) when applicable.

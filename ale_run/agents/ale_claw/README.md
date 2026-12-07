@@ -46,6 +46,12 @@ Out of the box, the harness supports:
 
 > Note: `web_search` is disabled by default because it needs `BRAVE_API_KEY`.
 
+The agent runs on the host and uses one `RemoteDesktopSession` for Linux and
+Windows VM files, commands, and desktop actions. No VM or GUI MCP bridge is
+started by ALE Claw. File paths passed to `analyze_image` refer to the VM;
+optional `target: host` file operations are restricted to the configured host
+workspace.
+
 ## Running it
 
 Use `harness: ale_claw` in an ALE agent config:
@@ -65,24 +71,41 @@ export OPENROUTER_API_KEY=...
 uv run python -m ale_run run experiments/my_experiment.yaml
 ```
 
-At least one LLM provider key must be present in the environment:
+At least one LLM provider key must be present in the environment
+(`OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`) — or set
+`base_url` + `api_key` in the config to point litellm at a custom
+OpenAI-compatible gateway instead (see the config knobs below).
 
-- `OPENROUTER_API_KEY`
-- `ANTHROPIC_API_KEY`
-- `OPENAI_API_KEY`
-
-To enable `web_search`, also export `BRAVE_API_KEY` and remove
-`web_search` from `disabled_tools`.
+`web_search` requires `BRAVE_API_KEY` when invoked.
 
 ## The config knobs that matter first
 
 The full config surface lives in `config.py`, but most users only need these:
 
 - `model`: main model id in LiteLLM format
+- `base_url` / `api_key`: point litellm at a custom OpenAI-compatible gateway
+- `extra_generation_kwargs`: extra per-request params (gateway quirks)
 - `max_turns`: hard cap on the action loop
 - `thinking_level`: base reasoning level
 - `disabled_tools`: tools to hide from the model
-<!-- - `summary_model` / `auxiliary_model` / `gui_model`: helper models -->
+- `summary_model` / `auxiliary_model` / `gui_model`: optional helper models;
+  GUI delegation defaults to the auxiliary model or the main model
+
+The last permitted turn's tools run before the budget is checked. A run that
+reaches the limit without the `DONE` signal is marked failed. Explicit gateway
+credentials are passed to helper models only when they use the same provider.
+Screenshots, tool failures, and delegated sessions are included in the
+standard trajectory when their source artifacts are available.
+GUI delegation owns the desktop until it finishes; concurrent GUI delegation
+and direct desktop actions are rejected during that time. The run cancels
+active subagents when it ends. Cancellation stops the client-side RPC wait;
+an already-started VM shell process may continue on the guest.
+
+Usage includes main, delegated, and auxiliary model calls. The trajectory
+flags missing usage, cost, and cache data where the artifacts expose them;
+known costs may include LiteLLM's reported response cost. The final total cost
+is `null` if any call's cost is unavailable; known partial costs remain in the
+trajectory's usage details.
 
 Minimal direct usage looks like this:
 

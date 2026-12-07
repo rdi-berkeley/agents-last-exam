@@ -32,7 +32,11 @@ _AGENT_FQNS: dict[str, str] = {
     "claude_code": "ale_run.agents.claude_code.deployer.ClaudeCodeDeployer",
     "ale_claw": "ale_run.agents.ale_claw.deployer.AleClawDeployer",
     "gemini_cli": "ale_run.agents.gemini_cli.deployer.GeminiCliDeployer",
+    "antigravity_cli": "ale_run.agents.antigravity_cli.deployer.AntigravityCliDeployer",
+    "grok_build": "ale_run.agents.grok_build.deployer.GrokBuildDeployer",
     "grok_cli": "ale_run.agents.grok_cli.deployer.GrokCliDeployer",
+    "kimi_code": "ale_run.agents.kimi_code.deployer.KimiCodeDeployer",
+    "muse_code": "ale_run.agents.muse_code.deployer.MuseCodeDeployer",
     "cursor_cli": "ale_run.agents.cursor_cli.deployer.CursorCliDeployer",
     "droid": "ale_run.agents.droid.deployer.DroidDeployer",
     "openclaw_cli": "ale_run.agents.openclaw_cli.deployer.OpenClawCliDeployer",
@@ -41,6 +45,10 @@ _AGENT_FQNS: dict[str, str] = {
     "openhands_cli": "ale_run.agents.openhands_cli.deployer.OpenHandsCliDeployer",
     "hermes": "ale_run.agents.hermes.deployer.HermesDeployer",
     "terminus_2": "ale_run.agents.terminus_2.deployer.Terminus2Deployer",
+    "octavus_cli": "ale_run.agents.octavus_cli.deployer.OctavusCliDeployer",
+    "pi_cli": "ale_run.agents.pi_cli.deployer.PiCliDeployer",
+    "qwen_code": "ale_run.agents.qwen_code.deployer.QwenCodeDeployer",
+    "zcode": "ale_run.agents.zcode.deployer.ZCodeDeployer",
     "dummy": "ale_run.agents.dummy.deployer.DummyDeployer",
     "car": "ale_run.agents.car.deployer.CarDeployer",
 }
@@ -171,12 +179,21 @@ def build_provider(spec: "ProviderSpec") -> "Provider":
     if kind == "gcloud":
         from ..environments.providers.gcloud import GcloudProvider
         return GcloudProvider(spec.config)
+    if kind == "aws":
+        from ..environments.providers.aws import AwsProvider
+        return AwsProvider(spec.config)
+    if kind == "aliyun":
+        from ..environments.providers.aliyun import AliyunProvider
+        return AliyunProvider(spec.config)
     if kind == "static":
         from ..environments.providers.static import StaticProvider
         return StaticProvider(spec.config)
     if kind == "docker":
         from ..environments.providers.docker import DockerProvider
         return DockerProvider(spec.config)
+    if kind == "qemu":
+        from ..environments.providers.qemu import QemuProvider
+        return QemuProvider(spec.config)
     raise NotImplementedError(f"provider kind {kind!r} is not implemented")
 
 

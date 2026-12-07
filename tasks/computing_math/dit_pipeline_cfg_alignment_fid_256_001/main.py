@@ -42,11 +42,10 @@ if str(REPO_ROOT) not in sys.path:
 from tasks.common_setup import BaseTaskSetup  # noqa: E402
 from tasks.linux_runtime import LinuxTaskConfig  # noqa: E402
 
-SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-
-from score_outputs import ScoreResult, score_submission_text  # noqa: E402
+from tasks.computing_math.dit_pipeline_cfg_alignment_fid_256_001.scripts.score_outputs import (  # noqa: E402
+    ScoreResult,
+    score_submission_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -134,8 +133,14 @@ Your task:
 4. Save exactly one final file to:
    `{self.output_file}`
 
+Required pipeline behavior:
+- `DiTPipeline.__call__` must expose `cfg_on_3_channels: bool = False`.
+- With classifier-free guidance active, `True` applies guidance only to the first three predicted channels; `False` applies it to all latent channels. Preserve all remaining predicted channels.
+- Support schedulers with or without `scale_model_input`.
+- Preserve learned/learned-range variance outputs, and pass only the denoising half when a fixed-variance scheduler receives a prediction with twice the latent-channel count.
+- Keep the submitted module standalone; it must import successfully outside the original Diffusers package tree.
+
 Do not modify files under `input/`.
-Do not rely on hidden evaluator files while solving.
 """
 
     def to_metadata(self) -> dict[str, Any]:
@@ -183,7 +188,10 @@ async def start(task_cfg, session: cb.DesktopSession):
 @cb.evaluate_task(split="train")
 async def evaluate(task_cfg, session: cb.DesktopSession) -> list[float]:
     meta = task_cfg.metadata
-    if not (await session.file_exists(meta["output_file"]) or await session.directory_exists(meta["output_file"])):
+    if not (
+        await session.file_exists(meta["output_file"])
+        or await session.directory_exists(meta["output_file"])
+    ):
         logger.info("missing output file: %s", meta["output_file"])
         return [0.0]
 

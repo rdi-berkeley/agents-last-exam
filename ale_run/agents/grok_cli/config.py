@@ -51,40 +51,6 @@ _NATIVE_TO_OPENROUTER: dict[str, str] = {
     "grok-3-mini-fast": "x-ai/grok-3-mini",
 }
 
-# 12 computer_* tools — require unpublished agent-desktop binary.
-_DISABLED_TOOLS_BASE = (
-    "computer_snapshot",
-    "computer_screenshot",
-    "computer_click",
-    "computer_mouse_move",
-    "computer_type",
-    "computer_press",
-    "computer_scroll",
-    "computer_launch",
-    "computer_list_windows",
-    "computer_focus_window",
-    "computer_wait",
-    "computer_get",
-)
-
-# 21 tools total — base 12 + 9 xAI/payment/lsp tools unavailable via
-# OpenRouter.  Matches the canonical list in grok_cli_openrouter.yaml.
-_DISABLED_TOOLS_OPENROUTER = _DISABLED_TOOLS_BASE + (
-    # xAI Responses API (web/X search, image/video generation)
-    "search_web",
-    "search_x",
-    "generate_image",
-    "generate_video",
-    # xAI payment / wallet (no wallet on benchmark VMs)
-    "wallet_info",
-    "wallet_history",
-    "fetch_payment_info",
-    "paid_request",
-    # LSP (no language server running on VMs)
-    "lsp",
-)
-
-
 def native_to_openrouter_model(model: str) -> str:
     # Already a provider-qualified OpenRouter id ("anthropic/claude-...",
     # "openai/gpt-...", "x-ai/grok-...", "google/..."): pass through unchanged.
@@ -123,11 +89,23 @@ class GrokCliConfig:
         GROK_API_KEY. Requires GROK_API_KEY.
     Missing the required key for the chosen provider is a hard error."""
 
+    base_url: str | None = None
+    """Custom OpenAI-compatible base URL (``GROK_BASE_URL``). ``None`` ⇒
+    OpenRouter default for ``openrouter``, or xAI's native endpoint for
+    ``direct``. Set to point grok-cli at any OpenAI-compatible gateway."""
+
+    api_key: str | None = None
+    """Literal API key, used in place of the provider's env-var key (becomes
+    ``GROK_API_KEY``). ``None`` ⇒ read OPENROUTER_API_KEY (openrouter) or
+    GROK_API_KEY (direct) from the env. When set (``api_key: ${env:...}`` in the
+    agent yaml), it travels with the serialized config — no env passthrough
+    whitelist change and no collision with a real shell key."""
+
     # agenthle grok_cli_openrouter.yaml: max_tool_rounds: -1 (≡ unlimited;
     # the deployer maps -1 → 100_000 because grok-cli's loop has no native
     # "no cap" mode). Direct grok_cli.yaml uses 400.
     max_tool_rounds: int = -1
-    disabled_tools: tuple[str, ...] = _DISABLED_TOOLS_OPENROUTER
+    disabled_tools: tuple[str, ...] = ()
 
     bundle_url: str = _DEFAULT_BUNDLE_URL
     """URL to download the pre-built fork bundle (grok-bundle.js) from a

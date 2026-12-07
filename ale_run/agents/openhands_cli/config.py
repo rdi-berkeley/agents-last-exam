@@ -1,6 +1,6 @@
 """OpenHandsCliConfig: per-episode knobs for the OpenHands CLI deployer.
 
-OpenHands CLI is the official ``openhands-cli`` pip package.  It uses
+OpenHands CLI is the official ``openhands`` pip package. It uses
 LiteLLM internally, so model strings follow LiteLLM conventions:
 
   - OpenRouter:  ``openrouter/anthropic/claude-sonnet-4.6``
@@ -44,6 +44,18 @@ class OpenHandsCliConfig:
         LLM_API_KEY=ANTHROPIC_API_KEY, no base URL. Requires
         ANTHROPIC_API_KEY.
     Missing the required key for the chosen provider is a hard error."""
+
+    base_url: str | None = None
+    """Custom OpenAI-compatible base URL (``LLM_BASE_URL``). ``None`` ⇒
+    OpenRouter default for ``openrouter``, none for ``direct``. Set to point
+    LiteLLM at any OpenAI-compatible gateway."""
+
+    api_key: str | None = None
+    """Literal API key (``LLM_API_KEY``), used in place of the provider's
+    env-var key. ``None`` ⇒ read OPENROUTER_API_KEY (openrouter) or
+    ANTHROPIC_API_KEY (direct) from the env. When set (``api_key: ${env:...}``
+    in the agent yaml), it travels with the serialized config — no env
+    passthrough whitelist change and no collision with a real shell key."""
 
     cli_version: str = "1.16.0"
     """Version of the ``openhands`` pip package to install."""

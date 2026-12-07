@@ -10,7 +10,7 @@ Playwright Chromium, write ``~/.hermes/config.yaml`` with model config,
 compression settings, and MCP server config (CUA bridge).
 
 Launch: ``hermes chat -q "<prompt>" -Q --provider openrouter --model <m>
---toolsets <csv> --yolo --accept-hooks --ignore-rules --max-turns N
+--yolo --accept-hooks --ignore-rules --max-turns N
 --pass-session-id``.
 
 Transcript recovery: Hermes persists sessions in SQLite at
@@ -215,10 +215,13 @@ class HermesDeployer(BaseAgentDeployer):
         for k, v in (self.executor.env or {}).items():
             if k == "OPENROUTER_API_KEY":
                 or_key = v
+        # A literal cfg.api_key (travels with the serialized config) takes
+        # precedence and avoids env collisions.
+        or_key = cfg.api_key or or_key
         if not or_key and cfg.provider == "openrouter":
             raise RuntimeError(
-                "HermesDeployer: OPENROUTER_API_KEY is not set. "
-                "Export it or pass it via executor env before install()."
+                "HermesDeployer: neither config api_key nor OPENROUTER_API_KEY "
+                "is set. Set one before install()."
             )
 
         env_lines = [
@@ -232,7 +235,9 @@ class HermesDeployer(BaseAgentDeployer):
         ]
         if or_key:
             env_lines.append(f"OPENROUTER_API_KEY={or_key}")
-        env_lines.append("OPENROUTER_BASE_URL=https://openrouter.ai/api/v1")
+        env_lines.append(
+            f"OPENROUTER_BASE_URL={cfg.base_url or 'https://openrouter.ai/api/v1'}"
+        )
         env_content = "\n".join(env_lines) + "\n"
 
         env_path = Path(hermes_home) / ".env"
@@ -354,12 +359,6 @@ class HermesDeployer(BaseAgentDeployer):
                 "timeout": 300,
                 "max_tool_calls": 50,
             },
-            "platform_toolsets": {
-                "cli": [
-                    t for t in cfg.toolsets_enabled
-                    if mcp_available or t != "mcp-cua"
-                ],
-            },
             "display": {
                 "compact": True,
                 "tool_progress": "off",
@@ -383,8 +382,17 @@ class HermesDeployer(BaseAgentDeployer):
             ),
             "hooks_auto_accept": True,
         }
+        if cfg.toolsets_enabled:
+            config["platform_toolsets"] = {
+                "cli": [
+                    tool for tool in cfg.toolsets_enabled
+                    if mcp_available or tool != "mcp-cua"
+                ],
+            }
 
-        if cfg.provider == "openrouter":
+        if cfg.base_url:
+            config["model"]["base_url"] = cfg.base_url
+        elif cfg.provider == "openrouter":
             config["model"]["base_url"] = "https://openrouter.ai/api/v1"
 
         return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
@@ -455,7 +463,7 @@ class HermesDeployer(BaseAgentDeployer):
         mcp_available = self._cua_bridge_available(self.executor.sandbox)
         mcp_index = self._cua_bridge_index(self.executor.sandbox)
         enabled_toolsets = [
-            t for t in cfg.toolsets_enabled
+            t for t in (cfg.toolsets_enabled or ())
             if mcp_available or t != "mcp-cua"
         ]
         toolsets_csv = ",".join(enabled_toolsets) if enabled_toolsets else ""

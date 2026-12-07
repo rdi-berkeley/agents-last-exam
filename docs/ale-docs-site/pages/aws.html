@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Set up AWS | ALE Docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <article class="article">
+    <h1>Set up AWS</h1>
+    <p class="lede">
+      One-time setup to run ALE on AWS: sign in, create a network, and copy the
+      sandbox images into your account. Then point an experiment at the AWS
+      environment and run. Credentials live in your AWS CLI profile; everything
+      else is created once below.
+    </p>
+
+    <div class="note">
+      <div class="note-title">v1.1 image compatibility</div>
+      The existing AMIs below are not verified for the six converted workflows.
+      Verify matching v1.1 software and data before running
+      <code>selected_tasks/cpu.txt</code>, or use the published
+      <a href="/pages/local.html">QEMU</a> or
+      <a href="/pages/google-cloud.html">Google Cloud</a> release images.
+    </div>
+
+    <h2>Sign in</h2>
+    <p>
+      Create an <a href="https://aws.amazon.com/">AWS account</a> if you don't
+      have one, install the
+      <a href="https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html">AWS CLI</a>,
+      and sign in. In the console make an IAM user with
+      <code>AdministratorAccess</code>, create an access key for it, then:
+    </p>
+    <pre><code>aws configure                 # paste the access key, region us-east-1, output json
+export AWS_REGION=us-east-1
+export ACCOUNT=$(aws sts get-caller-identity --query Account --output text)</code></pre>
+
+    <h2>① Create the network</h2>
+    <p>
+      An <code>ale-vpc</code> network with a public subnet in three Availability
+      Zones (tried in order if one is short on capacity), and a security group
+      <code>ale-sandbox</code> opening the port ALE needs (<code>5000</code>;
+      <code>3389</code> to view a Windows desktop).
+    </p>
+    <pre><code>VPC=$(aws ec2 create-vpc --cidr-block 10.0.0.0/16 \
+  --tag-specifications 'ResourceType=vpc,Tags=[{Key=project,Value=ale},{Key=Name,Value=ale-vpc}]' \
+  --query Vpc.VpcId --output text)
+aws ec2 modify-vpc-attribute --vpc-id $VPC --enable-dns-hostnames
+
+IGW=$(aws ec2 create-internet-gateway --query InternetGateway.InternetGatewayId --output text)
+aws ec2 attach-internet-gateway --internet-gateway-id $IGW --vpc-id $VPC
+RT=$(aws ec2 describe-route-tables --filters "Name=vpc-id,Values=$VPC" \
+  "Name=association.main,Values=true" --query 'RouteTables[0].RouteTableId' --output text)
+aws ec2 create-route --route-table-id $RT --destination-cidr-block 0.0.0.0/0 --gateway-id $IGW
+
+i=1; for az in us-east-1a us-east-1b us-east-1c; do
+  SN=$(aws ec2 create-subnet --vpc-id $VPC --availability-zone $az --cidr-block 10.0.$i.0/24 \
+    --tag-specifications 'ResourceType=subnet,Tags=[{Key=project,Value=ale}]' \
+    --query Subnet.SubnetId --output text)
+  aws ec2 modify-subnet-attribute --subnet-id $SN --map-public-ip-on-launch
+  aws ec2 associate-route-table --route-table-id $RT --subnet-id $SN; i=$((i+1))
+done
+
+SG=$(aws ec2 create-security-group --group-name ale-sandbox \
+  --description "ALE sandbox ingress" --vpc-id $VPC --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --group-id $SG --protocol tcp --port 5000 --cidr 0.0.0.0/0
+aws ec2 authorize-security-group-ingress --group-id $SG --protocol tcp --port 3389 --cidr 0.0.0.0/0</code></pre>
+
+    <h2>② Copy the sandbox images</h2>
+    <p>
+      A task boots from a prebaked image (the OS, the professional software, and
+      the task data, ready to go). ALE publishes the following images publicly
+      from account <code>435756742641</code> in <code>us-east-1</code>. Copy the
+      one(s) you need into your account once.
+    </p>
+    <table>
+      <thead><tr><th>Image family</th><th>Public AMI</th><th>Platform</th><th>Disk</th></tr></thead>
+      <tbody>
+        <tr><td><code>ale-ubuntu22</code></td><td><code>ami-0dbf407fb3a0b4568</code></td><td>Ubuntu 22.04</td><td>185 GiB</td></tr>
+        <tr><td><code>ale-win10</code></td><td><code>ami-093d4af6e17e73d7e</code></td><td>Windows 10 BYOL</td><td>180 GiB</td></tr>
+        <tr><td><code>ale-win-server</code></td><td><code>ami-06321a4af826d9f17</code></td><td>Windows Server</td><td>135 GiB</td></tr>
+      </tbody>
+    </table>
+    <p>
+      The AMIs have public launch permission and their backing EBS snapshots
+      have public create-volume permission. A cross-account copy creates an
+      independent AMI and snapshot owned by your account. The copies are private
+      by default.
+    </p>
+    <pre><code># copy an image into your account (repeat per image you need)
+fam=ale-ubuntu22                       # or ale-win10 / ale-win-server
+src=$(aws ec2 describe-images --region us-east-1 --owners 435756742641 \
+  --filters "Name=description,Values=$fam" "Name=state,Values=available" \
+  --query 'sort_by(Images,&amp;CreationDate)[-1].ImageId' --output text)
+test "$src" != None
+new=$(aws ec2 copy-image --region us-east-1 --source-region us-east-1 --source-image-id $src \
+  --name $fam --description $fam --query ImageId --output text)
+aws ec2 create-tags --region us-east-1 --resources $new \
+  --tags Key=Name,Value=$fam Key=ale:image-family,Value=$fam
+aws ec2 wait image-available --region us-east-1 --image-ids $new</code></pre>
+    <p>
+      The environment config refers to images by these family names, so once
+      copied they're picked up automatically. AMI tags are not copied across
+      accounts, which is why the command adds both tags explicitly. Copying a
+      Windows image can take a while because it has a large backing disk.
+    </p>
+
+    <div class="note">
+      <div class="note-title">Windows licensing</div>
+      <code>ale-win10</code> uses a bring-your-own-license (BYOL) Windows image.
+      Use it only when your organization has the required Microsoft license.
+      Otherwise use <code>ale-win-server</code>.
+    </div>
+
+    <h2>③ Optional S3 output</h2>
+    <p>
+      Keep the default <code>output_path: null</code> to leave bulk task output
+      in the sandbox; metadata, trajectories, evaluations, and telemetry are
+      still collected. Use <code>cleanup_mode: keep</code> to inspect files,
+      then release the instance. To enable output uploads, create a bucket and
+      a role that lets the sandbox write to it:
+    </p>
+    <pre><code>aws s3api create-bucket --bucket ale-run-results-$ACCOUNT --region us-east-1
+
+aws iam create-role --role-name ale-sandbox --assume-role-policy-document '{"Version":"2012-10-17",
+  "Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+aws iam put-role-policy --role-name ale-sandbox --policy-name s3 --policy-document '{"Version":"2012-10-17",
+  "Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:ListBucket"],
+    "Resource":["arn:aws:s3:::ale-run-results-'$ACCOUNT'","arn:aws:s3:::ale-run-results-'$ACCOUNT'/*"]}]}'
+aws iam create-instance-profile --instance-profile-name ale-sandbox
+aws iam add-role-to-instance-profile --instance-profile-name ale-sandbox --role-name ale-sandbox</code></pre>
+    <p>
+      The snapshots already reference the <code>ale-sandbox</code> instance
+      profile, so once it exists the sandbox is launched with it attached (that's
+      what lets the in-box aws CLI write to the bucket). All you do to switch on
+      S3 output is set
+      <code>output_path: s3://ale-run-results-&lt;account&gt;</code> in
+      <code>configs/environments/environment_aws.yaml</code>. (If the profile
+      doesn't exist it's skipped for local runs, so you only need it for S3
+      output — and if <code>output_path</code> is a bucket but the profile is
+      missing, the run fails fast with a clear message.)
+    </p>
+
+    <h2>④ Run</h2>
+    <p>
+      Point your experiment at the AWS environment
+      (<code>environment: configs/environments/environment_aws.yaml</code>) and run:
+    </p>
+    <pre><code>uv run python -m ale_run run my_experiment.yaml</code></pre>
+
+    <div class="note">
+      <div class="note-title">GPU tasks: not supported</div>
+      GPU tasks are not supported in this profile. Use the CPU snapshots.
+    </div>
+
+    <div class="note">
+      <div class="note-title">Next</div>
+      Provisioning done. Wire an experiment — agents, keys, and the run command:
+      <a href="/pages/configure.html">Configure &amp; run a benchmark →</a>
+    </div>
+  </article>
+
+  <script src="/assets/nav.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Run, resume and upgrade | ALE Docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <article class="article">
+    <h1>Run, resume and upgrade</h1>
+    <p class="lede">
+      Validate the matrix before provisioning anything, launch the experiment,
+      resume interrupted sweeps, and choose how produced files leave the
+      sandbox.
+    </p>
+
+    <h2>Validate before launch</h2>
+    <pre><code>uv run python -m ale_run run my_experiment.yaml --dry-run</code></pre>
+    <p>
+      The dry run resolves the experiment, agent presets, environment routing,
+      and task list. It prints every agent × task × variant unit without creating
+      a sandbox.
+    </p>
+
+    <h2>Launch and filter</h2>
+    <p>
+      A real run first checks host evaluator package versions, imports, native
+      tools, and selected task entry points, then probes any required Judge
+      interfaces. Failures abort before sandbox creation. Use
+      <code>bash env/verify_host_env.sh</code> to check all 122 active task entry
+      points after <a href="/pages/providers.html">installing ALE</a>.
+      A dry run does not perform these checks.
+    </p>
+    <pre><code>uv run python -m ale_run run my_experiment.yaml
+
+# Run only selected entries from the matrix:
+uv run python -m ale_run run my_experiment.yaml \
+  --agent claude_code \
+  --task demo/hello</code></pre>
+    <p>
+      <code>concurrency</code> limits units in flight. Each active unit owns one
+      sandbox while ALE provisions it, stages data, runs the agent, collects
+      artifacts, and evaluates the result. Provider quotas, host memory, disk
+      latency, and LLM rate limits can all become the practical bound.
+    </p>
+
+    <p>
+      When the agent's main session exits, supervised background tools may
+      finish within the remaining agent time budget. Timeout or cancellation
+      stops the supervised process tree. ALE confirms process exit before
+      staging or decrypting reference data and starting evaluation.
+    </p>
+    <p>
+      On Linux with systemd, the solver and its supervisor run in a separate
+      service from CUA, so a worker OOM does not trigger CUA's service-wide
+      shutdown. Only the supervisor receives OOM protection; workers retain
+      normal priority. Agent results are recorded before cleanup, and failed
+      termination confirmation still blocks reference access. The sandbox
+      needs root or noninteractive <code>sudo</code> access to
+      <code>systemd-run</code> and <code>systemctl</code>. Without systemd, ALE
+      retains detached process supervision; Windows uses Job Objects.
+    </p>
+
+    <h2>Resume and retry failed units</h2>
+    <pre><code>auto_resume: true
+max_attempts: 3</code></pre>
+    <p>
+      Auto-resume is enabled by default. It scans prior <code>run.json</code>
+      files under the same experiment name and output root, skips units with
+      status <code>completed</code> or <code>timeout</code> only when
+      <code>task.revision</code> matches the current task-folder SHA256 and
+      <code>eval_result.json</code> confirms a successful, error-free evaluation
+      with the same numeric score. Unscored evaluation timeouts are not complete. Missing
+      or mismatched hashes rerun. The hash is recorded before setup and covers
+      file names, contents, executable bits, and link targets, ignoring runtime
+      caches.
+      Newly failed units are requeued. <code>max_attempts</code> accepts 1 through 3
+      and counts the initial run within that invocation. Every attempt keeps
+      its own run directory.
+    </p>
+    <p>
+      Excavation-support and UV-reproduction evaluation use separate sandbox
+      directories for each invocation. Model snapshots, renders and diagnostic
+      receipts stay in the sandbox; host-side scoring uses memory without
+      writing to task folders or changing their hashes. Use
+      <code>cleanup_mode: keep</code> to inspect sandbox evidence before releasing it.
+    </p>
+    <h3>Disable resume for one invocation</h3>
+    <pre><code>uv run python -m ale_run run my_experiment.yaml --disable-resume</code></pre>
+    <p>
+      This command-line override runs every selected unit exactly once. It does
+      not scan prior results or retry failures. Set <code>auto_resume: false</code>
+      in the experiment YAML to make that behavior persistent.
+    </p>
+
+    <h2 id="upgrade-v1">Upgrade v1 logs</h2>
+    <p>
+      First select the matching <a href="/pages/configure.html#v1-1">v1.1 code,
+      images, data, and task list</a>. In custom QEMU profiles, rename
+      <code>hf_revision</code> to <code>image_revision</code>, keeping the same
+      pin. Set <code>tasks: selected_tasks/v1.1_modified.txt</code> and use a
+      fresh <code>output.root</code> to run the 57 tasks modified at release.
+      The other 65 active tasks were unchanged at release. Reuse valid v1
+      results only when the task, data, environment and agent configuration
+      match, and exclude the 30 retired tasks. Later task changes may require
+      another run. Keep original records intact; resume reruns records without
+      a matching task hash rather than importing them automatically.
+    </p>
+    <p>
+      To run v1 instead, follow
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/releases/v1.md">Run original v1</a>.
+      Use the tagged code, legacy images and fresh logs; do not reuse v1.1
+      results for that run.
+    </p>
+
+    <h2 id="output-path">Choose where task output goes</h2>
+    <p>
+      <code>output.root</code> in the experiment controls the host directory for
+      run records. <code>output_path</code> in the environment controls what
+      happens to files produced inside the task's sandbox:
+    </p>
+    <table>
+      <thead><tr><th>Value</th><th>Behavior</th><th>Use</th></tr></thead>
+      <tbody>
+        <tr><td><code>null</code> (default)</td><td>Leave bulk task output in the sandbox; collect metadata, trajectories, evaluations, and telemetry.</td><td>Benchmark runs; use <code>cleanup_mode: keep</code> to inspect deliverables in the sandbox.</td></tr>
+        <tr><td><code>local</code></td><td>Copy into the run's <code>output/</code> directory.</td><td>Local development and outputs you want beside the run record.</td></tr>
+        <tr><td><code>gs://&lt;bucket&gt;</code></td><td>Upload from the sandbox to <code>&lt;bucket&gt;/&lt;run_id&gt;/output/</code>.</td><td>Large batch artifacts and centralized storage.</td></tr>
+      </tbody>
+    </table>
+    <p>
+      With <code>cleanup_mode: delete</code>, sandbox files are removed at
+      cleanup. Retained sandboxes still consume resources; preserve needed
+      evidence, then stop or delete them after inspection. Include running and
+      paused retained VMs in the host memory budget.
+    </p>
+    <p>
+      Local collection uses the fastest available provider transport: Docker
+      uses <code>docker cp</code>, the QEMU provider uses a per-run guest share,
+      and other providers use the CUA file API. GCS output uses
+      sandbox-side <code>gsutil</code>. Managed providers use
+      <code>gcs_sa_key</code> to inject a service-account key; a static sandbox
+      must already have working Cloud Storage credentials.
+    </p>
+    <div class="note">
+      <div class="note-title">Output collection is best-effort</div>
+      An output transfer failure is recorded in <code>events.jsonl</code> but
+      does not prevent evaluation while the sandbox is still alive. Check
+      <code>output_gather_done</code> or <code>output_gather_failed</code> when
+      artifacts are required.
+    </div>
+
+    <h2>Choose cleanup behavior</h2>
+    <table>
+      <thead><tr><th>Mode</th><th>Managed providers</th></tr></thead>
+      <tbody>
+        <tr><td><code>delete</code></td><td>Remove the GCE VM, Docker container, or QEMU container and disposable overlay.</td></tr>
+        <tr><td><code>stop</code></td><td>Stop the sandbox but preserve its provider-managed state for inspection.</td></tr>
+        <tr><td><code>keep</code></td><td>Leave it running.</td></tr>
+      </tbody>
+    </table>
+    <p>
+      The static provider never owns the attached machine. Its optional cleanup
+      script is the only release action it performs.
+    </p>
+
+    <h2>Read the result</h2>
+    <p>
+      Each unit writes a timestamped run directory containing
+      <code>events.jsonl</code>, <code>run.json</code>,
+      <code>eval_result.json</code>, the normalized trajectory, native agent
+      logs, screenshots, and any locally collected output.
+      <code>run.json</code> records the task hash in <code>task.revision</code>
+      and provider image provenance in <code>environment.image_revision</code>.
+      See <a href="/pages/trajectories.html">Trajectories &amp; artifacts</a> for the
+      complete layout.
+    </p>
+  </article>
+
+  <script src="/assets/nav.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
