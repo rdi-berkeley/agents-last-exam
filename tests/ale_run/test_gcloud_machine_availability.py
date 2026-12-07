@@ -132,6 +132,8 @@ async def test_capacity_exhaustion_preserves_machine_then_zone_fallback(monkeypa
     assert attempts == [
         ("c4-standard-8", "zone-a"),
         ("c4-standard-8", "zone-b"),
+        ("e2-standard-8", "zone-a"),
+        ("e2-standard-8", "zone-b"),
         ("n2-standard-8", "zone-a"),
         ("n2-standard-8", "zone-b"),
     ]
