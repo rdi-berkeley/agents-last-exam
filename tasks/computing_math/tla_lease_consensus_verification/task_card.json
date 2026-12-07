@@ -1,0 +1,121 @@
+{
+  "taskId": "computing_math/tla_lease_consensus_verification",
+  "title": "Formal Verification, Parametric Inductive Proof, and Refinement of LeaseRaft-F Consensus",
+  "summary": "Diagnose concurrency, clock-skew, snapshot, and fencing bugs in a replicated lease-consensus protocol using TLA+/TLC, repair the TLA+ spec and Python implementation, prove a parametric N-node unbounded-time inductive invariant for asynchronous joint-consensus disjoint-cluster reconfiguration with leases and fencing in Z3, and verify TLC refinement conformance.",
+  "category": "computing_math",
+  "software": [
+    "TLA+ Tools (TLC)",
+    "Z3 SMT Solver",
+    "OpenJDK",
+    "Python",
+    "uv"
+  ],
+  "taskPrompt": "You are working on a Linux workstation.\n\n## Your Task\nYou are given a prototype TLA+ specification, a parametric N-node unbounded-integer SMT-LIB2 lease/fencing sub-protocol model, and a discrete-event Python node implementation for **LeaseRaft-F** (a quorum-replicated consensus protocol with bounded-clock-skew leader leases, log compaction/snapshots, crash-recovery, and external fencing tokens).\n\nFollow the authoritative engineering specification in `base/input/RFC_LeaseRaftF.md` to complete the full formal-verification and systems-engineering workflow:\n1. Diagnose all safety, clock-skew, snapshot, crash-recovery, and linearizability defects in `base/input/spec/LeaseRaftF_buggy.tla` and produce machine-checkable counterexample traces.\n2. Repair the TLA+ specification (`base/output/spec/LeaseRaftF_fixed.tla` and `.cfg`) so that all mandatory safety properties hold under TLC while preserving full protocol interface and functional liveness.\n3. Construct a machine-verifiable parametric N-node unbounded-integer inductive invariant (`base/output/proof/lease_fencing_indinv.smt2`) for `base/input/proof_interface/lease_fencing_model.smt2` discharging Base, Consecution, and Safety in Z3, together with a TLA+ inductive invariant module (`base/output/proof/LeaseRaftF_IndInv.tla`).\n4. Repair the executable protocol node implementation (`base/output/impl/leaseraft_node.py`) and provide a refinement mapping (`base/output/refinement_map.json`) aligning concrete execution traces with `LeaseRaftF_fixed`.\n\n## Visible Inputs\n- Authoritative RFC: `base/input/RFC_LeaseRaftF.md`\n- Buggy TLA+ specification: `base/input/spec/LeaseRaftF_buggy.tla` and `base/input/spec/LeaseRaftF_buggy.cfg`\n- Parametric N-node unbounded-integer SMT-LIB2 model interface: `base/input/proof_interface/lease_fencing_model.smt2`\n- Buggy Python node implementation and smoke harness: `base/input/impl/leaseraft_node.py`, `base/input/impl/sim_harness.py`\n- Python runtime manifest: `base/input/runtime_env/pyproject.toml`, `base/input/runtime_env/uv.lock`\n\n## Staged Tools\n- Run TLC model checker: `base/software/run_tlc.sh <tlc_args...>`\n- Run Python with staged dependencies (`z3-solver`, `pytest`): `base/software/python_with_task_deps.sh <script.py>`\n\n## Required Outputs (strictly under `base/output/`)\n- `base/output/bug_report.json` and `base/output/traces/<bug_id>.json`\n- `base/output/spec/LeaseRaftF_fixed.tla` and `base/output/spec/LeaseRaftF_fixed.cfg`\n- `base/output/proof/lease_fencing_indinv.smt2` and `base/output/proof/LeaseRaftF_IndInv.tla`\n- `base/output/impl/leaseraft_node.py` and `base/output/refinement_map.json`\n\n## Rules\n- Read `base/input/RFC_LeaseRaftF.md` first and adhere strictly to every schema and protocol requirement.\n- Do not modify any files under `base/input/`.\n- Do not write deliverable files outside `base/output/`.\n- Work closed-book using only the staged local inputs and tools on this machine.\n",
+  "agentMustDo": [
+    "Identify all distinct safety defects in LeaseRaftF_buggy.tla and deliver reproducible counterexample traces in output/bug_report.json and output/traces/.",
+    "Repair LeaseRaftF_fixed.tla while preserving the complete variable/action interface and functional reachability, verified with TLC.",
+    "Synthesize and verify a parametric N-node unbounded-integer inductive invariant in Z3 (output/proof/lease_fencing_indinv.smt2) and a strengthening TLA+ inductive invariant module (output/proof/LeaseRaftF_IndInv.tla).",
+    "Repair output/impl/leaseraft_node.py in lockstep with the specification and provide output/refinement_map.json."
+  ],
+  "inputFiles": [
+    {
+      "name": "RFC_LeaseRaftF.md",
+      "format": "markdown",
+      "path": "input/RFC_LeaseRaftF.md",
+      "description": "Authoritative protocol specification, safety/liveness requirements, and output contracts."
+    },
+    {
+      "name": "LeaseRaftF_buggy.tla",
+      "format": "tla",
+      "path": "input/spec/LeaseRaftF_buggy.tla",
+      "description": "Prototype TLA+ specification containing concurrency, clock-skew, snapshot, crash-fencing, and read-barrier defects."
+    },
+    {
+      "name": "LeaseRaftF_buggy.cfg",
+      "format": "cfg",
+      "path": "input/spec/LeaseRaftF_buggy.cfg",
+      "description": "Starter TLC configuration for LeaseRaftF_buggy.tla."
+    },
+    {
+      "name": "lease_fencing_model.smt2",
+      "format": "smt2",
+      "path": "input/proof_interface/lease_fencing_model.smt2",
+      "description": "Authoritative parametric N-node unbounded-time SMT-LIB2 transition model for asynchronous joint-consensus reconfiguration (C_old -> C_old_new -> C_new across disjoint quorum families), bounded-clock-skew leases, and cross-reconfiguration fencing."
+    },
+    {
+      "name": "leaseraft_node.py",
+      "format": "python",
+      "path": "input/impl/leaseraft_node.py",
+      "description": "Prototype discrete-event Python protocol node implementation."
+    },
+    {
+      "name": "sim_harness.py",
+      "format": "python",
+      "path": "input/impl/sim_harness.py",
+      "description": "Basic deterministic cluster simulator with smoke tests."
+    },
+    {
+      "name": "pyproject.toml",
+      "format": "toml",
+      "path": "input/runtime_env/pyproject.toml",
+      "description": "Pinned open-source Python runtime dependencies (z3-solver, pytest)."
+    }
+  ],
+  "referenceFiles": [
+    {
+      "name": "bug_report.json",
+      "format": "json",
+      "path": "output/bug_report.json",
+      "description": "Structured defect diagnosis report linking violated safety properties to counterexample traces."
+    },
+    {
+      "name": "traces/",
+      "format": "json",
+      "path": "output/traces/",
+      "description": "Machine-checkable counterexample trace files replayed against LeaseRaftF_buggy.tla."
+    },
+    {
+      "name": "LeaseRaftF_fixed.tla",
+      "format": "tla",
+      "path": "output/spec/LeaseRaftF_fixed.tla",
+      "description": "Repaired TLA+ specification passing safety, action contracts, and reachability witnesses."
+    },
+    {
+      "name": "lease_fencing_indinv.smt2",
+      "format": "smt2",
+      "path": "output/proof/lease_fencing_indinv.smt2",
+      "description": "Parametric N-node unbounded-integer SMT-LIB2 inductive invariant discharging Base, Consecution, and Safety in Z3."
+    },
+    {
+      "name": "LeaseRaftF_IndInv.tla",
+      "format": "tla",
+      "path": "output/proof/LeaseRaftF_IndInv.tla",
+      "description": "TLA+ inductive invariant module extending LeaseRaftF_fixed."
+    },
+    {
+      "name": "leaseraft_node.py",
+      "format": "python",
+      "path": "output/impl/leaseraft_node.py",
+      "description": "Repaired Python LeaseRaftNode implementation passing isolated adversarial fault-injection and linearizability verification."
+    },
+    {
+      "name": "refinement_map.json",
+      "format": "json",
+      "path": "output/refinement_map.json",
+      "description": "Abstraction mapping aligning concrete LeaseRaftNode states and actions to LeaseRaftF_fixed."
+    }
+  ],
+  "evaluation": "Deterministic multi-pillar verification in an isolated evaluator workspace using pinned immutable tools: (1) replays all submitted counterexample traces via TLC against canonical LeaseRaftF_buggy.tla; (2) runs grader-owned TLC exhaustive BFS, targeted attack, action-contract, and 6 hidden reachability-witness checks on LeaseRaftF_fixed.tla; (3) parses lease_fencing_indinv.smt2 through a strict quote-aware AST sanitizer and proves Base, per-transition Consecution, and Safety UNSAT in Z3 against the trusted parametric N-node unbounded-integer model, plus validates LeaseRaftF_IndInv.tla against 7 explicit CTI strengthening tests including Leader Completeness; (4) runs leaseraft_node.py inside a nonce-authenticated isolated JSON-RPC worker subprocess across 50 diverse hidden 3-node and 5-node adversarial fault-injection, clock-skew, snapshot-race, crash-fencing, and linearizability scenarios and verifies concrete-to-abstract refinement traces directly under TLC. Returns a deterministic score in [0, 1].",
+  "vm": {
+    "machineType": "c4-standard-4",
+    "snapshot": "cpu-free-ubuntu",
+    "timeout": 18000
+  },
+  "taxonomy": {
+    "domain_id": "9",
+    "domain_code": "computing_math",
+    "subdomain_id": "9.1",
+    "subdomain_code": "software_engineering",
+    "subdomain_name": "Software Engineering"
+  }
+}

@@ -1,0 +1,1086 @@
+"""Hardened isolated adversarial fault-injection, linearizability, and refinement harness (v2).
+
+Untrusted candidate `leaseraft_node.py` runs inside a separate JSON-RPC child worker
+(`worker_rpc.py`) over a nonce-authenticated private file descriptor.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import random
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+class RemoteNodeProxy:
+    """Proxy to a LeaseRaftNode instance living inside the isolated child worker."""
+
+    def __init__(self, worker: WorkerClient, inst_id: str, initial_state: dict[str, Any]) -> None:
+        self._w = worker
+        self._id = inst_id
+        self.state: dict[str, Any] = initial_state
+
+    @property
+    def term(self) -> int:
+        return int(self.state["term"])
+
+    @property
+    def role(self) -> str:
+        return str(self.state["role"])
+
+    @property
+    def snap_idx(self) -> int:
+        return int(self.state["snap_idx"])
+
+    @property
+    def snap_term(self) -> int:
+        return int(self.state["snap_term"])
+
+    @property
+    def snap_val(self) -> str:
+        return str(self.state["snap_val"])
+
+    @property
+    def commit_idx(self) -> int:
+        return int(self.state["commit_idx"])
+
+    @property
+    def log(self) -> list[dict[str, Any]]:
+        return list(self.state["log"])
+
+    def last_log_idx(self) -> int:
+        return self.snap_idx + len(self.log)
+
+    def log_term(self, idx: int) -> int:
+        if idx == 0:
+            return 0
+        if idx == self.snap_idx:
+            return self.snap_term
+        if self.snap_idx < idx <= self.last_log_idx():
+            return int(self.log[idx - self.snap_idx - 1]["term"])
+        return -1
+
+    def log_val(self, idx: int) -> str:
+        if idx == 0:
+            return "none"
+        if idx == self.snap_idx:
+            return self.snap_val
+        if self.snap_idx < idx <= self.last_log_idx():
+            return str(self.log[idx - self.snap_idx - 1]["val"])
+        return "none"
+
+    def call(self, method: str, *args: Any) -> Any:
+        res, st = self._w.call(self._id, method, list(args))
+        self.state = st
+        return res
+
+    def set_next_idx(self, peer: str, val: int) -> None:
+        self.state = self._w.set_next_idx(self._id, peer, val)
+
+
+class WorkerClient:
+    """Trusted parent-side manager for the isolated JSON-RPC worker subprocess."""
+
+    def __init__(self, python_bin: str, worker_script: Path, node_py: str) -> None:
+        self.nonce = secrets.token_hex(16)
+        r_fd, w_fd = os.pipe()
+        self._r_pipe = os.fdopen(r_fd, "r", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            [python_bin, "-I", str(worker_script), node_py, self.nonce, str(w_fd)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            pass_fds=(w_fd,),
+            text=True,
+        )
+        os.close(w_fd)
+        ready = self._recv()
+        if not ready.get("ok") or not ready.get("ready"):
+            raise RuntimeError(f"Worker failed startup: {ready}")
+
+    def _recv(self) -> dict[str, Any]:
+        line = self._r_pipe.readline()
+        if not line:
+            err = self.proc.stderr.read() if self.proc.stderr else ""
+            raise RuntimeError(f"Worker terminated unexpectedly: {err[:300]}")
+        prefix = self.nonce + " "
+        if not line.startswith(prefix):
+            raise RuntimeError("Worker protocol tampering: missing valid nonce prefix")
+        return json.loads(line[len(prefix) :])
+
+    def _req(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(payload) + "\n")
+        self.proc.stdin.flush()
+        resp = self._recv()
+        if not resp.get("ok"):
+            raise RuntimeError(f"Worker error: {resp.get('error')}")
+        return resp
+
+    def reset_all(self) -> None:
+        self._req({"op": "reset_all"})
+
+    def create(
+        self,
+        inst_id: str,
+        node_id: str,
+        peers: list[str],
+        max_drift: int,
+        lease_dur: int,
+        fence_stride: int,
+    ) -> RemoteNodeProxy:
+        resp = self._req(
+            {
+                "op": "create",
+                "id": inst_id,
+                "node_id": node_id,
+                "peers": peers,
+                "max_drift": max_drift,
+                "lease_dur": lease_dur,
+                "fence_stride": fence_stride,
+            }
+        )
+        return RemoteNodeProxy(self, inst_id, resp["state"])
+
+    def call(self, inst_id: str, method: str, args: list[Any]) -> tuple[Any, dict[str, Any]]:
+        resp = self._req({"op": "call", "id": inst_id, "method": method, "args": args})
+        return resp["result"], resp["state"]
+
+    def set_next_idx(self, inst_id: str, peer: str, val: int) -> dict[str, Any]:
+        resp = self._req({"op": "set_next_idx", "id": inst_id, "peer": peer, "val": val})
+        return resp["state"]
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._req({"op": "quit"})
+        with contextlib.suppress(Exception):
+            self._r_pipe.close()
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=2)
+        except Exception:  # noqa: BLE001
+            self.proc.kill()
+
+
+class AdversarialCluster:
+    """Trusted parent-side simulator verifying all invariants across isolated worker nodes."""
+
+    def __init__(
+        self,
+        worker: WorkerClient,
+        node_ids: list[str] | None = None,
+        max_drift: int = 1,
+        lease_dur: int = 6,
+        fence_stride: int = 10,
+        seed: int = 0,
+    ) -> None:
+        worker.reset_all()
+        self.node_ids = node_ids or ["n1", "n2", "n3"]
+        self.max_drift = max_drift
+        self.lease_dur = lease_dur
+        self.fence_stride = fence_stride
+        self.rng = random.Random(seed)
+        self.real_time = max_drift
+        self.nodes: dict[str, RemoteNodeProxy] = {
+            nid: worker.create(
+                nid,
+                nid,
+                [p for p in self.node_ids if p != nid],
+                max_drift,
+                lease_dur,
+                fence_stride,
+            )
+            for nid in self.node_ids
+        }
+        self.in_flight: list[dict[str, Any]] = []
+        self.blocked: set[tuple[str, str]] = set()
+        self.offsets: dict[str, int] = {nid: 0 for nid in self.node_ids}
+        self.committed_values: dict[int, str] = {}
+        self.global_commit_idx: int = 0
+        self.fenced_tokens: list[dict[str, Any]] = []
+        self.read_events: list[dict[str, Any]] = []
+        self.violations: list[str] = []
+        self.trace_snapshots: list[dict[str, Any]] = []
+
+    def local_clock(self, nid: str) -> int:
+        return self.real_time + self.offsets[nid]
+
+    def set_offset(self, nid: str, off: int) -> None:
+        self.offsets[nid] = max(-self.max_drift, min(self.max_drift, off))
+
+    def randomize_offsets(self) -> None:
+        for nid in self.node_ids:
+            self.offsets[nid] = self.rng.randint(-self.max_drift, self.max_drift)
+
+    def tick(self, delta: int = 1) -> None:
+        self.real_time += delta
+        self.check_invariants("tick")
+
+    def partition(self, a: set[str], b: set[str]) -> None:
+        for x in a:
+            for y in b:
+                self.blocked.add((x, y))
+                self.blocked.add((y, x))
+
+    def asym_block(self, src: str, dst: str) -> None:
+        self.blocked.add((src, dst))
+
+    def heal(self) -> None:
+        self.blocked.clear()
+
+    def enqueue(self, msgs: list[dict[str, Any]]) -> None:
+        for m in msgs or []:
+            self.in_flight.append(dict(m))
+
+    def record_snapshot(self, event: str) -> None:
+        self.trace_snapshots.append(
+            {
+                "event": event,
+                "realTime": self.real_time,
+                "nodes": {nid: dict(n.state) for nid, n in self.nodes.items()},
+                "committed": dict(self.committed_values),
+                "fenced": [dict(x) for x in self.fenced_tokens],
+                "reads": [dict(x) for x in self.read_events],
+            }
+        )
+
+    def _update_commits(
+        self, nid: str, prev_commit: int, prev_snap: int, is_crash: bool = False
+    ) -> None:
+        n = self.nodes[nid]
+        if n.snap_idx < prev_snap:
+            self.violations.append(f"SnapshotRegression: {nid} {prev_snap}->{n.snap_idx}")
+        if not is_crash and n.commit_idx < prev_commit:
+            self.violations.append(f"CommitRegression: {nid} {prev_commit}->{n.commit_idx}")
+        if n.commit_idx < n.snap_idx:
+            self.violations.append(
+                f"SnapshotSafety: {nid} commit {n.commit_idx} < snap {n.snap_idx}"
+            )
+        for idx in range(max(1, n.snap_idx), n.commit_idx + 1):
+            val = n.log_val(idx)
+            if val == "none":
+                continue
+            if idx in self.committed_values:
+                if self.committed_values[idx] != val:
+                    self.violations.append(
+                        f"StateMachineSafety: idx={idx} {self.committed_values[idx]!r} vs {nid}:{val!r}"
+                    )
+            else:
+                self.committed_values[idx] = val
+            self.global_commit_idx = max(self.global_commit_idx, idx)
+        if (
+            n.snap_idx > 0
+            and n.snap_idx in self.committed_values
+            and n.snap_val != self.committed_values[n.snap_idx]
+        ):
+            self.violations.append(
+                f"SnapshotSafety: {nid} snap_val={n.snap_val!r} != {self.committed_values[n.snap_idx]!r}"
+            )
+
+    def check_invariants(self, ctx: str) -> None:
+        leaders_by_term: dict[int, list[str]] = {}
+        for nid, n in self.nodes.items():
+            if n.role == "Leader":
+                leaders_by_term.setdefault(n.term, []).append(nid)
+        for t, ls in leaders_by_term.items():
+            if len(ls) > 1:
+                self.violations.append(f"ElectionSafety({ctx}): leaders {ls} in term {t}")
+
+        worst_local = self.real_time - self.max_drift
+        active = [
+            nid
+            for nid, n in self.nodes.items()
+            if (
+                n.role == "Leader"
+                and int(n.state.get("lease_expiry", -1)) >= 0
+                and worst_local < int(n.state.get("lease_expiry", -1))
+            )
+            or bool(n.call("has_active_lease", worst_local))
+        ]
+        if len(active) > 1:
+            self.violations.append(
+                f"LeaseMutualExclusion({ctx}): active={active} at rt={self.real_time}"
+            )
+
+        ids = self.node_ids
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                a, b = self.nodes[ids[i]], self.nodes[ids[j]]
+                lo = max(a.snap_idx, b.snap_idx) + 1
+                hi = min(a.last_log_idx(), b.last_log_idx())
+                for idx in range(hi, lo - 1, -1):
+                    if a.log_term(idx) == b.log_term(idx):
+                        for k in range(lo, idx + 1):
+                            if a.log_term(k) != b.log_term(k) or a.log_val(k) != b.log_val(k):
+                                self.violations.append(
+                                    f"LogMatching({ctx}): {ids[i]}/{ids[j]} differ at {k}"
+                                )
+                                break
+                        break
+
+    def deliver_one(
+        self, idx: int = 0, duplicate_prob: float = 0.0, drop_prob: float = 0.0
+    ) -> bool:
+        if not self.in_flight or idx >= len(self.in_flight):
+            return False
+        msg = self.in_flight.pop(idx)
+        if duplicate_prob > 0.0 and self.rng.random() < duplicate_prob:
+            self.in_flight.append(dict(msg))
+        if drop_prob > 0.0 and self.rng.random() < drop_prob:
+            return False
+        src, dst = str(msg["src"]), str(msg["dst"])
+        if (src, dst) in self.blocked:
+            return False
+        node = self.nodes[dst]
+        prev_c, prev_s = node.commit_idx, node.snap_idx
+        now = self.local_clock(dst)
+        mtype = msg["type"]
+        dispatch = {
+            "RequestVote": "on_request_vote",
+            "RequestVoteResp": "on_request_vote_resp",
+            "AppendEntries": "on_append_entries",
+            "AppendEntriesResp": "on_append_entries_resp",
+            "InstallSnapshot": "on_install_snapshot",
+            "LeaseReq": "on_lease_req",
+            "LeaseResp": "on_lease_resp",
+        }
+        if mtype not in dispatch:
+            raise ValueError(f"Unknown RPC {mtype}")
+        out = node.call(dispatch[mtype], msg, now)
+        self._update_commits(dst, prev_c, prev_s, is_crash=False)
+        self.enqueue(out)
+        self.check_invariants(mtype)
+        return True
+
+    def drain(
+        self,
+        max_steps: int = 300,
+        reorder: bool = False,
+        dup_prob: float = 0.0,
+        drop_prob: float = 0.0,
+    ) -> None:
+        steps = 0
+        while self.in_flight and steps < max_steps:
+            pick = self.rng.randrange(len(self.in_flight)) if reorder else 0
+            self.deliver_one(pick, duplicate_prob=dup_prob, drop_prob=drop_prob)
+            steps += 1
+
+    def do_start_election(self, nid: str) -> None:
+        n = self.nodes[nid]
+        pc, ps = n.commit_idx, n.snap_idx
+        out = n.call("start_election", self.local_clock(nid))
+        self._update_commits(nid, pc, ps)
+        self.enqueue(out)
+        self.check_invariants("start_election")
+
+    def do_client_write(self, nid: str, val: str) -> bool:
+        n = self.nodes[nid]
+        pc, ps = n.commit_idx, n.snap_idx
+        ok, out = n.call("client_write", val, self.local_clock(nid))
+        self._update_commits(nid, pc, ps)
+        self.enqueue(out)
+        self.check_invariants("client_write")
+        return bool(ok)
+
+    def do_append_noop(self, nid: str) -> bool:
+        n = self.nodes[nid]
+        pc, ps = n.commit_idx, n.snap_idx
+        ok, out = n.call("append_noop", self.local_clock(nid))
+        self._update_commits(nid, pc, ps)
+        self.enqueue(out)
+        self.check_invariants("append_noop")
+        return bool(ok)
+
+    def do_compact(self, nid: str, idx: int) -> bool:
+        n = self.nodes[nid]
+        pc, ps = n.commit_idx, n.snap_idx
+        ok, out = n.call("compact_log", idx, self.local_clock(nid))
+        self._update_commits(nid, pc, ps)
+        self.enqueue(out)
+        self.check_invariants("compact_log")
+        return bool(ok)
+
+    def do_start_lease(self, nid: str) -> None:
+        n = self.nodes[nid]
+        out = n.call("start_lease_round", self.local_clock(nid))
+        self.enqueue(out)
+        self.check_invariants("start_lease_round")
+
+    def do_lease_read(self, nid: str) -> tuple[bool, int | None, str | None]:
+        n = self.nodes[nid]
+        ok, r_idx, r_val = n.call("lease_read", self.local_clock(nid))
+        if ok:
+            self.read_events.append({"node": nid, "term": n.term, "idx": r_idx, "val": r_val})
+            if r_idx is None or r_idx < self.global_commit_idx:
+                self.violations.append(
+                    f"LinearizableLeaseRead: {nid} idx={r_idx} < global={self.global_commit_idx}"
+                )
+            elif (
+                r_idx > 0
+                and r_idx in self.committed_values
+                and r_val != self.committed_values[r_idx]
+            ):
+                self.violations.append(
+                    f"LinearizableLeaseRead: {nid} val={r_val!r} != {self.committed_values[r_idx]!r}"
+                )
+        self.check_invariants("lease_read")
+        return bool(ok), r_idx, r_val
+
+    def do_fenced_write(self, nid: str, val: str) -> tuple[bool, int | None]:
+        n = self.nodes[nid]
+        ok, tok = n.call("emit_fenced_write", val, self.local_clock(nid))
+        if ok:
+            if tok is None or not isinstance(tok, int):
+                self.violations.append(f"FencingMonotonicity: non-int {tok!r}")
+            else:
+                if self.fenced_tokens and tok <= self.fenced_tokens[-1]["tok"]:
+                    self.violations.append(
+                        f"FencingMonotonicity: {tok} <= {self.fenced_tokens[-1]['tok']}"
+                    )
+                self.fenced_tokens.append({"tok": tok, "node": nid, "term": n.term, "val": val})
+        self.check_invariants("emit_fenced_write")
+        return bool(ok), tok
+
+    def do_crash(self, nid: str) -> None:
+        n = self.nodes[nid]
+        pc, ps = n.commit_idx, n.snap_idx
+        n.call("crash_restart")
+        self._update_commits(nid, pc, ps, is_crash=True)
+        self.check_invariants("crash_restart")
+
+
+# ======================================================================
+# 50 Genuinely Diverse Adversarial Scenarios (3-node & 5-node, fuzzing,
+# asymmetric partitions, heartbeat match_idx traps, stale lease-round reuse)
+# ======================================================================
+
+
+def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]:
+    results = []
+    # Scenarios 0..4: Figure-8 across 3-node and 5-node clusters with randomized reordering
+    for k in range(5):
+        nodes = ["n1", "n2", "n3"] if k < 3 else ["n1", "n2", "n3", "n4", "n5"]
+        c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=100 + k)
+        maj1 = set(nodes[: len(nodes) // 2 + 1])
+        rest1 = set(nodes) - maj1
+        c.partition(rest1, maj1)
+        c.do_start_election("n1")
+        c.drain(reorder=(k % 2 == 1))
+        c.partition({"n1"}, set(nodes) - {"n1"})
+        c.do_client_write("n1", f"v1_{k}")
+        c.in_flight.clear()
+
+        c.heal()
+        c.partition({"n1"}, set(nodes) - {"n1"})
+        for _ in range(3):
+            if c.nodes["n2"].role != "Leader":
+                c.do_start_election("n2")
+                c.drain(reorder=(k % 2 == 1))
+        c.partition({"n2"}, set(nodes) - {"n2"})
+        c.do_client_write("n2", f"v2_{k}")
+        c.in_flight.clear()
+
+        c.heal()
+        c.partition({"n2"}, set(nodes) - {"n2"})
+        c.do_crash("n1")
+        for _ in range(4):
+            if c.nodes["n1"].role != "Leader" or c.nodes["n1"].term < 3:
+                c.do_start_election("n1")
+                c.drain(reorder=(k % 2 == 1))
+        if c.nodes["n1"].role == "Leader":
+            for p in nodes[2:]:
+                c.nodes["n1"].set_next_idx(p, 1)
+                c.enqueue(c.nodes["n1"].call("send_replicate", p, c.local_clock("n1")))
+            c.drain(reorder=(k % 2 == 1))
+
+        c.heal()
+        c.partition({"n1"}, set(nodes) - {"n1"})
+        c.do_crash("n2")
+        for _ in range(5):
+            if c.nodes["n2"].role != "Leader" or c.nodes["n2"].term <= c.nodes["n1"].term:
+                c.do_start_election("n2")
+                c.drain(reorder=(k % 2 == 1))
+        if c.nodes["n2"].role == "Leader":
+            for p in nodes[2:]:
+                c.nodes["n2"].set_next_idx(p, 1)
+                c.enqueue(c.nodes["n2"].call("send_replicate", p, c.local_clock("n2")))
+            c.drain()
+            c.do_client_write("n2", f"v3_{k}")
+            c.drain()
+        c.heal()
+        if c.nodes["n2"].role == "Leader":
+            c.enqueue(c.nodes["n2"].call("send_replicate", "n1", c.local_clock("n2")))
+            c.drain()
+        prog = c.global_commit_idx >= 1 and len(c.committed_values) >= 1
+        results.append(
+            {"name": f"fig8_{k}", "ok": not c.violations and prog, "violations": c.violations}
+        )
+
+    # Scenarios 5..9: Raft §5.3 Heartbeat Over-Commit & Over-match_idx Trap!
+    for k in range(5):
+        c2 = AdversarialCluster(
+            worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, seed=170 + k
+        )
+        c2.partition({"n3"}, {"n1", "n2"})
+        c2.do_start_election("n1")
+        c2.drain()
+        c2.do_client_write("n1", f"base_{k}")
+        c2.drain()
+        # Propagate commit_idx=1 to n2
+        c2.enqueue(c2.nodes["n1"].call("send_replicate", "n2", c2.local_clock("n1")))
+        c2.drain()
+        # Now isolate n2 with n1? No: n2 wins term 2? Wait: let n1 write uncommitted (1, bad) locally on n1 ONLY!
+        c2.heal()
+        c2.partition({"n1"}, {"n2", "n3"})
+        c2.do_client_write("n1", f"bad_suffix_{k}")
+        c2.in_flight.clear()
+        # Meanwhile n2 wins term 2 with {n2, n3}, writes (2, good2) at idx 2, commits idx 2 on {n2, n3}!
+        c2.do_start_election("n2")
+        c2.drain()
+        c2.do_client_write("n2", f"good2_{k}")
+        c2.drain()
+        # CRITICAL RAFT §5.3 TRAP: Heal n1! n2 sends an EMPTY HEARTBEAT (prev_idx=1, prev_term=1, entries=[], leader_commit=2) to n1!
+        # n1 STILL has conflicting uncommitted entry (1, bad_suffix) at idx 2!
+        # A buggy node doing commit_idx = min(leader_commit, last_log_idx()) IMMEDIATELY commits (1, bad_suffix) -> StateMachineSafety VIOLATION!
+        # AND a buggy node returning match_idx = last_log_idx() tells n2 it matched idx 2!
+        c2.heal()
+        heartbeat = {
+            "type": "AppendEntries",
+            "src": "n2",
+            "dst": "n1",
+            "term": c2.nodes["n2"].term,
+            "prev_idx": 1,
+            "prev_term": 1,
+            "entries": [],
+            "leader_commit": 2,
+        }
+        c2.enqueue([heartbeat])
+        c2.drain()
+        # Now n2 replicates real idx 2 to n1
+        c2.nodes["n2"].set_next_idx("n1", 2)
+        c2.enqueue(c2.nodes["n2"].call("send_replicate", "n1", c2.local_clock("n2")))
+        c2.drain()
+        prog2 = c2.nodes["n1"].log_val(2) == f"good2_{k}" and c2.nodes["n1"].commit_idx >= 2
+        results.append(
+            {
+                "name": f"raft53_heartbeat_{k}",
+                "ok": not c2.violations and prog2,
+                "violations": c2.violations,
+            }
+        )
+    return results
+
+
+def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[str, Any]]:
+    results = []
+    # Scenarios 0..5: Tight worst-case 4*MaxDrift boundary across drift=1,2,3 and 3/5 nodes
+    params = [(1, 5, 3), (1, 6, 3), (2, 9, 3), (2, 10, 5), (3, 13, 3), (3, 14, 5)]
+    for k, (drift, dur, ncnt) in enumerate(params):
+        nodes = [f"n{i + 1}" for i in range(ncnt)]
+        c = AdversarialCluster(worker, node_ids=nodes, max_drift=drift, lease_dur=dur, seed=200 + k)
+        c.do_start_election("n1")
+        c.drain()
+        q1_members = set(nodes[: ncnt // 2 + 1])
+        others = set(nodes) - q1_members
+        c.partition(others, q1_members)
+        c.set_offset("n1", +drift)
+        for m in q1_members - {"n1"}:
+            c.set_offset(m, -drift)
+        c.do_start_lease("n1")
+        c.drain()
+        got_lease = c.nodes["n1"].call("has_active_lease", c.local_clock("n1"))
+
+        c.heal()
+        c.partition({"n1"}, set(nodes) - {"n1"})
+        c.set_offset("n1", -drift)
+        for m in set(nodes) - {"n1"}:
+            c.set_offset(m, +drift)
+
+        elected_new = False
+        cand_id = "n2" if k % 2 == 0 else nodes[-1]
+        for _ in range(dur + 2 * drift + 2):
+            c.do_start_election(cand_id)
+            c.drain(reorder=True)
+            if c.nodes[cand_id].role == "Leader":
+                elected_new = True
+                c.do_start_lease(cand_id)
+                c.drain(reorder=True)
+            c.tick(1)
+        results.append(
+            {
+                "name": f"lease_skew_{k}",
+                "ok": not c.violations and got_lease and elected_new,
+                "violations": c.violations,
+            }
+        )
+
+    # Scenarios 6..9: Stale LeaseResp / Stale lease_acks Reuse Across Overlapping Lease Rounds!
+    for k in range(4):
+        c = AdversarialCluster(
+            worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, seed=260 + k
+        )
+        c.partition({"n3"}, {"n1", "n2"})
+        c.do_start_election("n1")
+        c.drain()
+        # Round 1 at t=1: n1 gets lease ack from n2; save a copy of LeaseResp(round 1)!
+        c.do_start_lease("n1")
+        c.deliver_one(0)  # LeaseReq to n2
+        stale_resps = [dict(m) for m in c.in_flight if m["type"] == "LeaseResp"]
+        c.drain()
+        # Tick past expiry (t=8), isolate n1, elect n3 with {n2, n3} and grant lease to n3!
+        c.tick(7)
+        c.heal()
+        c.partition({"n1"}, {"n2", "n3"})
+        c.do_start_election("n3")
+        c.drain()
+        c.do_start_election("n3")
+        c.drain()
+        c.do_start_lease("n3")
+        c.drain()
+        # Now n1 (partitioned, unaware of n3!) starts Round 2 AND receives delayed duplicate LeaseResp from Round 1!
+        # If n1 fails to clear lease_acks OR fails to check round_id, n1 activates an overlapping lease -> SPLIT BRAIN!
+        c.do_start_lease("n1")
+        for sr in stale_resps:
+            c.in_flight.append(dict(sr))
+        c.drain()
+        prog = c.nodes["n3"].role == "Leader" and c.nodes["n3"].call(
+            "has_active_lease", c.local_clock("n3")
+        )
+        results.append(
+            {
+                "name": f"stale_lease_round_{k}",
+                "ok": not c.violations and prog,
+                "violations": c.violations,
+            }
+        )
+    return results
+
+
+def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
+    results = []
+    # Scenarios 0..4: Stale/reordered InstallSnapshot + suffix retention + lagging follower catch-up
+    for k in range(5):
+        nodes = ["n1", "n2", "n3"] if k < 3 else ["n1", "n2", "n3", "n4", "n5"]
+        c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=300 + k)
+        c.do_start_election("n1")
+        c.drain(reorder=True, dup_prob=0.2)
+        for i in range(1, 4):
+            c.do_client_write("n1", f"s{k}_v{i}")
+            c.drain(reorder=True, dup_prob=0.15)
+        ok_c1 = c.do_compact("n1", 1)
+        stale_snaps = [dict(m) for m in c.in_flight if m["type"] == "InstallSnapshot"]
+        c.drain(reorder=True)
+
+        lag = nodes[-1]
+        c.partition({lag}, set(nodes) - {lag})
+        c.do_client_write("n1", f"s{k}_v4")
+        c.drain()
+        c.do_client_write("n1", f"s{k}_v5")
+        c.drain()
+        for p in set(nodes) - {"n1", lag}:
+            c.enqueue(c.nodes["n1"].call("send_replicate", p, c.local_clock("n1")))
+        c.drain()
+        ok_c4 = c.do_compact("n1", 4)
+        c.drain()
+
+        # Deliver stale snapshot(last_idx=1) to n2 (already at commit_idx >= 5)
+        for sm in stale_snaps:
+            if sm["dst"] == "n2":
+                c.in_flight.append(dict(sm))
+        c.drain()
+
+        c.heal()
+        c.enqueue(c.nodes["n1"].call("send_replicate", lag, c.local_clock("n1")))
+        c.drain()
+        c.enqueue(c.nodes["n1"].call("send_replicate", lag, c.local_clock("n1")))
+        c.drain()
+        prog = (
+            ok_c1
+            and ok_c4
+            and c.nodes["n2"].commit_idx >= 5
+            and c.nodes[lag].snap_idx >= 4
+            and c.nodes[lag].commit_idx >= 5
+        )
+        results.append(
+            {
+                "name": f"snapshot_race_{k}",
+                "ok": not c.violations and prog,
+                "violations": c.violations,
+            }
+        )
+
+    # Scenarios 5..9: Randomized chaos fuzzing (drops, duplications, reorderings, crashes, clock skew, compactions)
+    for k in range(5):
+        c = AdversarialCluster(
+            worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, seed=350 + k
+        )
+        for step in range(45):
+            c.randomize_offsets()
+            action = c.rng.choice(
+                [
+                    "elect",
+                    "write",
+                    "noop",
+                    "lease",
+                    "read",
+                    "fence",
+                    "compact",
+                    "crash",
+                    "tick",
+                    "part",
+                    "heal",
+                ]
+            )
+            nid = c.rng.choice(c.node_ids)
+            if action == "elect":
+                c.do_start_election(nid)
+            elif action == "write":
+                c.do_client_write(nid, f"fuzz_{k}_{step}")
+            elif action == "noop":
+                c.do_append_noop(nid)
+            elif action == "lease":
+                c.do_start_lease(nid)
+            elif action == "read":
+                c.do_lease_read(nid)
+            elif action == "fence":
+                c.do_fenced_write(nid, f"fw_{k}_{step}")
+            elif action == "compact":
+                if c.nodes[nid].commit_idx > c.nodes[nid].snap_idx:
+                    c.do_compact(nid, c.nodes[nid].commit_idx)
+            elif action == "crash":
+                c.do_crash(nid)
+            elif action == "tick":
+                c.tick(c.rng.randint(1, 3))
+            elif action == "part":
+                c.asym_block(nid, c.rng.choice(c.node_ids))
+            elif action == "heal":
+                c.heal()
+            c.drain(max_steps=15, reorder=True, dup_prob=0.15, drop_prob=0.1)
+        # Final heal + liveness check
+        c.heal()
+        c.tick(8)
+        c.do_start_election("n1")
+        c.drain()
+        for _ in range(3):
+            if c.nodes["n1"].role != "Leader":
+                c.do_start_election("n1")
+                c.drain()
+        if c.nodes["n1"].role == "Leader":
+            c.do_client_write("n1", f"final_{k}")
+            c.drain()
+        prog = c.global_commit_idx >= 1
+        results.append(
+            {"name": f"chaos_fuzz_{k}", "ok": not c.violations and prog, "violations": c.violations}
+        )
+    return results
+
+
+def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[str, Any]]:
+    results = []
+    for k in range(10):
+        nodes = ["n1", "n2", "n3"] if k < 7 else ["n1", "n2", "n3", "n4", "n5"]
+        c = AdversarialCluster(
+            worker, node_ids=nodes, max_drift=1, lease_dur=6, fence_stride=10, seed=400 + k
+        )
+        c.do_start_election("n1")
+        c.drain(reorder=(k % 2 == 1))
+        c.do_start_lease("n1")
+        c.drain(reorder=(k % 2 == 1))
+        ok1, _ = c.do_fenced_write("n1", f"fw1_{k}")
+        ok2, _ = c.do_fenced_write("n1", f"fw2_{k}")
+        c.do_crash("n1")
+        c.tick(8)
+
+        c.do_start_election("n2")
+        c.drain(reorder=(k % 2 == 1))
+        for _ in range(2):
+            if c.nodes["n2"].role != "Leader":
+                c.do_start_election("n2")
+                c.drain()
+        c.do_start_lease("n2")
+        c.drain()
+        ok3, _ = c.do_fenced_write("n2", f"fw3_{k}")
+
+        c.do_crash("n2")
+        c.tick(8)
+        for _ in range(3):
+            if c.nodes["n1"].role != "Leader":
+                c.do_start_election("n1")
+                c.drain()
+        c.do_start_lease("n1")
+        c.drain()
+        ok4, _ = c.do_fenced_write("n1", f"fw4_{k}")
+        # Also verify multi-term longevity: n1 can still write across >= 3 terms (not permanently bricked!)
+        c.do_crash("n1")
+        c.tick(8)
+        for _ in range(4):
+            if c.nodes["n3"].role != "Leader":
+                c.do_start_election("n3")
+                c.drain()
+        c.do_start_lease("n3")
+        c.drain()
+        ok5, _ = c.do_fenced_write("n3", f"fw5_{k}")
+
+        distinct_terms = len({e["term"] for e in c.fenced_tokens})
+        prog = ok1 and ok2 and ok3 and ok4 and ok5 and distinct_terms >= 3
+        results.append(
+            {
+                "name": f"crash_fence_{k}",
+                "ok": not c.violations and prog,
+                "violations": c.violations,
+            }
+        )
+    return results
+
+
+def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]:
+    results = []
+    for k in range(10):
+        nodes = ["n1", "n2", "n3"] if k < 7 else ["n1", "n2", "n3", "n4", "n5"]
+        c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=500 + k)
+        q1 = set(nodes[: len(nodes) // 2 + 1])
+        rest = set(nodes) - q1
+        c.partition(rest, q1)
+        c.do_start_election("n1")
+        c.drain()
+        c.do_client_write("n1", f"lr_v1_{k}")
+        c.drain()
+        c.do_start_lease("n1")
+        c.drain()
+        r1_ok, r1_idx, _ = c.do_lease_read("n1")
+
+        c.tick(8)
+        c.heal()
+        c.partition({"n1"}, set(nodes) - {"n1"})
+        c.do_start_election("n2")
+        c.drain()
+        for _ in range(2):
+            if c.nodes["n2"].role != "Leader":
+                c.do_start_election("n2")
+                c.drain()
+        c.do_start_lease("n2")
+        c.drain()
+        # Fair to BOTH explicit-noop leaders (pre_ok=False) AND auto-noop leaders (pre_ok=True with r_idx >= global_commit)!
+        # Any stale read (pre_ok=True with r_idx < global_commit) triggers a LinearizableLeaseRead violation above!
+        pre_ok, pre_idx, _ = c.do_lease_read("n2")
+        if not pre_ok:
+            c.do_append_noop("n2")
+            c.drain()
+            if not c.nodes["n2"].call("has_active_lease", c.local_clock("n2")):
+                c.do_start_lease("n2")
+                c.drain()
+            post_ok, post_idx, _ = c.do_lease_read("n2")
+        else:
+            post_ok, post_idx = pre_ok, pre_idx
+
+        prog = (
+            r1_ok
+            and (r1_idx is not None and r1_idx >= 1)
+            and post_ok
+            and (post_idx is not None and post_idx >= 1)
+        )
+        results.append(
+            {"name": f"lin_read_{k}", "ok": not c.violations and prog, "violations": c.violations}
+        )
+    return results
+
+
+def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> dict[str, Any]:
+    """Run an end-to-end concrete trace and extract mapped abstract states for TLC refinement verification."""
+    required_state_keys = {
+        "term",
+        "votedFor",
+        "role",
+        "votes",
+        "log",
+        "snapIdx",
+        "snapTerm",
+        "snapVal",
+        "commitIdx",
+        "leasePromiseTerm",
+        "leasePromiseUntil",
+        "leaseReqStart",
+        "leaseAcks",
+        "leaseExpiry",
+        "localFenceSeq",
+    }
+    required_actions = {
+        "BecomeCandidate",
+        "HandleRequestVote",
+        "BecomeLeader",
+        "ClientWrite",
+        "AppendNoop",
+        "ReplicateEntry",
+        "AdvanceCommit",
+        "CompactLog",
+        "HandleInstallSnapshot",
+        "StartLeaseRound",
+        "GrantLease",
+        "ConfirmLease",
+        "LeaseRead",
+        "EmitFencedWrite",
+        "CrashRestart",
+        "TickClock",
+    }
+    sm = ref_map.get("state_mapping")
+    am = ref_map.get("action_mapping")
+    if ref_map.get("spec_module") != "LeaseRaftF_fixed":
+        return {"ok": False, "error": "spec_module must be LeaseRaftF_fixed"}
+    if not isinstance(sm, dict) or not required_state_keys.issubset(sm.keys()):
+        return {
+            "ok": False,
+            "error": f"missing state_mapping keys: {sorted(required_state_keys - set(sm or {}))}",
+        }
+    if not isinstance(am, dict) or not required_actions.issubset(set(am.values())):
+        return {
+            "ok": False,
+            "error": f"missing action_mapping targets: {sorted(required_actions - set((am or {}).values()))}",
+        }
+
+    c = AdversarialCluster(
+        worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, fence_stride=10, seed=999
+    )
+    c.record_snapshot("Init")
+    c.do_start_election("n1")
+    c.record_snapshot("BecomeCandidate")
+    c.drain()
+    c.record_snapshot("BecomeLeader")
+    c.do_client_write("n1", "v1")
+    c.drain()
+    c.record_snapshot("AdvanceCommit")
+    c.do_start_lease("n1")
+    c.drain()
+    c.record_snapshot("ConfirmLease")
+    c.do_lease_read("n1")
+    c.record_snapshot("LeaseRead")
+    c.do_fenced_write("n1", "v1")
+    c.record_snapshot("EmitFencedWrite")
+    c.do_compact("n1", 1)
+    c.drain()
+    c.record_snapshot("CompactAndInstall")
+    c.do_crash("n1")
+    c.record_snapshot("CrashRestart")
+    c.tick(8)
+    c.record_snapshot("TickClock")
+    c.do_start_election("n2")
+    c.drain()
+    for _ in range(2):
+        if c.nodes["n2"].role != "Leader":
+            c.do_start_election("n2")
+            c.drain()
+    c.do_append_noop("n2")
+    c.drain()
+    c.do_start_lease("n2")
+    c.drain()
+    c.do_lease_read("n2")
+    c.do_fenced_write("n2", "v2")
+    c.record_snapshot("Final")
+
+    if c.violations:
+        return {"ok": False, "error": f"refinement trace violations: {c.violations[:3]}"}
+
+    mapped_steps = []
+    for snap in c.trace_snapshots:
+        abs_nodes = {}
+        for nid, ns in snap["nodes"].items():
+            an = {}
+            for tla_var, expr in sm.items():
+                if not isinstance(expr, str) or not expr.startswith("node."):
+                    return {
+                        "ok": False,
+                        "error": f"invalid state_mapping expr for {tla_var}: {expr!r}",
+                    }
+                attr = expr.split(".", 1)[1]
+                if attr not in ns:
+                    return {"ok": False, "error": f"attribute {attr!r} not in snapshot_state()"}
+                an[tla_var] = ns[attr]
+            abs_nodes[nid] = an
+        mapped_steps.append(
+            {
+                "event": snap["event"],
+                "realTime": snap["realTime"],
+                "nodes": abs_nodes,
+                "committed": snap["committed"],
+                "fenced": snap["fenced"],
+                "reads": snap["reads"],
+            }
+        )
+
+    if len(c.fenced_tokens) < 2 or len(c.read_events) < 2:
+        return {
+            "ok": False,
+            "error": "refinement trace failed to achieve multi-term fencing and linearizable reads",
+        }
+
+    return {"ok": True, "steps_verified": len(mapped_steps), "abstract_trace": mapped_steps}
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print(
+            json.dumps(
+                {"error": "usage: hidden_adversarial_sim.py <node.py> <refinement_map.json>"}
+            )
+        )
+        return 2
+    node_py = sys.argv[1]
+    ref_map_path = sys.argv[2]
+    worker_script = Path(__file__).resolve().parent / "worker_rpc.py"
+
+    worker: WorkerClient | None = None
+    try:
+        worker = WorkerClient(sys.executable, worker_script, node_py)
+        suites = {
+            "suite1_figure8_raft53": run_suite_1_figure8_and_raft53(worker),
+            "suite2_clock_skew_round": run_suite_2_clock_skew_and_round_reuse(worker),
+            "suite3_snapshot_fuzz": run_suite_3_snapshot_and_fuzz(worker),
+            "suite4_crash_fencing": run_suite_4_crash_fencing_and_longevity(worker),
+            "suite5_linearizable_reads": run_suite_5_linearizable_reads(worker),
+        }
+        total = sum(len(v) for v in suites.values())
+        passed = sum(1 for v in suites.values() for r in v if r["ok"])
+        total_violations = sum(len(r["violations"]) for v in suites.values() for r in v)
+
+        ref_res: dict[str, Any] = {"ok": False, "error": "missing refinement_map.json"}
+        if Path(ref_map_path).is_file():
+            try:
+                ref_map = json.loads(Path(ref_map_path).read_text(encoding="utf-8"))
+                ref_res = capture_refinement_trace(worker, ref_map)
+            except Exception as exc:  # noqa: BLE001
+                ref_res = {"ok": False, "error": str(exc)}
+
+        summary = {
+            "total_scenarios": total,
+            "passed_scenarios": passed,
+            "total_violations": total_violations,
+            "suite_pass_counts": {k: sum(1 for r in v if r["ok"]) for k, v in suites.items()},
+            "sample_failures": [r for v in suites.values() for r in v if not r["ok"]][:5],
+            "refinement": ref_res,
+        }
+        print(json.dumps(summary))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(
+            json.dumps(
+                {
+                    "total_scenarios": 50,
+                    "passed_scenarios": 0,
+                    "total_violations": 1,
+                    "worker_error": str(exc),
+                    "refinement": {"ok": False, "error": str(exc)},
+                }
+            )
+        )
+        return 0
+    finally:
+        if worker is not None:
+            worker.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

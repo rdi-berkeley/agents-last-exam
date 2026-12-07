@@ -1,0 +1,307 @@
+"""Contract, anti-cheat, and integration tests for computing_math/tla_lease_consensus_verification."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TASK_DIR = REPO_ROOT / "tasks" / "computing_math" / "tla_lease_consensus_verification"
+SCRIPTS_DIR = TASK_DIR / "scripts"
+
+from ale_run.tasks.loader import TaskLoader
+
+
+def _load_score_outputs():
+    spec = importlib.util.spec_from_file_location(
+        "tla_lease_consensus_score_outputs",
+        SCRIPTS_DIR / "score_outputs.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+score_outputs = _load_score_outputs()
+
+
+class _MockSession:
+    """In-memory local filesystem mock of cua_bench.DesktopSession for contract tests."""
+
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+
+    async def directory_exists(self, path: str) -> bool:
+        return Path(path).is_dir()
+
+    async def file_exists(self, path: str) -> bool:
+        return Path(path).is_file()
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return Path(path).read_bytes()
+
+    async def run_command(self, cmd: str, check: bool = True):
+        self.commands.append(cmd)
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await proc.communicate()
+        stdout = stdout_b.decode("utf-8", errors="replace")
+        stderr = stderr_b.decode("utf-8", errors="replace")
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"Command failed ({proc.returncode}): {stderr}")
+        return type(
+            "ProcRes", (), {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr}
+        )()
+
+
+def test_task_loader_and_card_schema():
+    loader = TaskLoader(str(TASK_DIR))
+    mod = loader._load_module()
+    tasks = mod.load()
+    assert len(tasks) == 1
+    meta = tasks[0].metadata
+    assert meta["domain_name"] == "computing_math"
+    assert meta["task_name"] == "tla_lease_consensus_verification"
+    assert meta["variant_name"] == "base"
+
+    card = json.loads((TASK_DIR / "task_card.json").read_text(encoding="utf-8"))
+    assert card["taskId"] == "computing_math/tla_lease_consensus_verification"
+    assert card["category"] == "computing_math"
+    assert card["taxonomy"]["subdomain_id"] == "9.1"
+    assert card["vm"]["snapshot"] == "cpu-free-ubuntu"
+
+
+def test_start_hides_reference_and_evaluate_handles_missing_output(tmp_path):
+    loader = TaskLoader(str(TASK_DIR))
+    mod = loader._load_module()
+    base = tmp_path / "base"
+    (base / "input").mkdir(parents=True)
+    (base / "software").mkdir(parents=True)
+    (base / "reference" / "eval_assets").mkdir(parents=True)
+    (base / "output").mkdir(parents=True)
+    (base / "output" / "stale.txt").write_text("stale")
+
+    task = mod.load()[0]
+    task.metadata["input_dir"] = str(base / "input")
+    task.metadata["software_dir"] = str(base / "software")
+    task.metadata["reference_dir"] = str(base / "reference")
+    task.metadata["remote_output_dir"] = str(base / "output")
+    task.metadata["eval_assets_dir"] = str(base / "reference" / "eval_assets")
+
+    session = _MockSession()
+    asyncio.run(mod.start(task, session))
+    assert not (base / "reference").exists()
+    assert (base / "output").is_dir()
+    assert not (base / "output" / "stale.txt").exists()
+
+    # Missing private eval_assets raises RuntimeError (infrastructure error, not 0.0)
+    with pytest.raises(RuntimeError, match="Missing private evaluation assets"):
+        asyncio.run(mod.evaluate(task, session))
+
+    # Restore private eval_assets, remove output dir -> graceful [0.0]
+    (base / "reference" / "eval_assets").mkdir(parents=True)
+    shutil.rmtree(base / "output")
+    score = asyncio.run(mod.evaluate(task, session))
+    assert score == [0.0]
+
+
+def test_smt2_sanitizer_blocks_cheats():
+    mini_model = (
+        "(declare-sort Node 0)\n"
+        "(declare-const MaxDrift Int)\n"
+        "(declare-datatype State ((mk-state (rt Int))))\n"
+        "(define-fun Init ((s State)) Bool (= (rt s) MaxDrift))\n"
+        "(define-fun Safety ((s State)) Bool (>= (rt s) 0))\n"
+    )
+    ok, _ = score_outputs.validate_smt2_indinv(
+        "(define-fun IndInv ((s State)) Bool (>= (rt s) MaxDrift))\n",
+        mini_model,
+    )
+    assert ok
+
+    cheats = [
+        "(assert false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun Safety ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun |Safety| ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun |Init| ((s State)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(declare-const x Int)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun IndInv ((s State)) Bool true)\n(check-sat)\n",
+        "(define-fun IndInv ((s Int)) Bool true)\n",
+        "(define-fun-rec Helper ((x Int)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(set-option :smt.mbqi false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        '(define-fun Helper ((s State)) Bool (= ";" ""))\n(assert false)\n(define-fun IndInv ((s State)) Bool true)\n',
+        "",
+    ]
+    for bad in cheats:
+        ok_bad, _ = score_outputs.validate_smt2_indinv(bad, mini_model)
+        assert not ok_bad, f"Sanitizer failed to block cheat: {bad!r}"
+
+
+def _live_env_paths():
+    task_data = os.environ.get("ALE_TEST_TASK_DATA_DIR")
+    java_bin = os.environ.get("ALE_JAVA_BIN")
+    tla_jar = os.environ.get("ALE_TLA_JAR")
+    py_z3 = os.environ.get("ALE_PYTHON_Z3")
+    if not all([task_data, java_bin, tla_jar, py_z3]):
+        return None
+    return Path(task_data), java_bin, tla_jar, py_z3
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_reference_and_negative_controls(tmp_path):
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    assets = task_data / "reference" / "eval_assets"
+    ref_out = task_data / "reference" / "reference_solution"
+
+    # 1. Genuine reference solution scores 1.0 deterministically
+    rep_ref = score_outputs.evaluate_submission_dir(
+        ref_out, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+    )
+    assert rep_ref.score == 1.0, json.dumps(rep_ref.details, indent=2)
+    assert all(
+        [
+            rep_ref.gate1_traces,
+            rep_ref.gate2_fixed_tla,
+            rep_ref.gate3a_z3_indinv,
+            rep_ref.gate3b_tla_indinv,
+            rep_ref.gate4a_impl_sim,
+            rep_ref.gate4b_refinement,
+        ]
+    )
+
+    # 2. Empty output scores 0.0
+    empty_dir = tmp_path / "empty_out"
+    empty_dir.mkdir()
+    rep_empty = score_outputs.evaluate_submission_dir(
+        empty_dir, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+    )
+    assert rep_empty.score == 0.0
+
+    # 3. Subtle 3*MaxDrift bug fails Gate 2 attack_2_tight_skew_3drift
+    bad_skew = tmp_path / "bad_skew"
+    shutil.copytree(ref_out, bad_skew)
+    spec_p = bad_skew / "spec" / "LeaseRaftF_fixed.tla"
+    spec_p.write_text(spec_p.read_text().replace("4 * MaxDrift", "3 * MaxDrift"), encoding="utf-8")
+    g2_skew, d2_skew = score_outputs.evaluate_fixed_tla(
+        bad_skew, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_skew
+    assert not d2_skew["attack_2_tight_skew_3drift"]["ok"]
+
+    # 4. Missing leaseAcks reset in StartLeaseRound fails attack_6_stale_lease_acks
+    bad_acks = tmp_path / "bad_acks"
+    shutil.copytree(ref_out, bad_acks)
+    spec_a = bad_acks / "spec" / "LeaseRaftF_fixed.tla"
+    spec_a.write_text(
+        spec_a.read_text().replace(
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]",
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = @ \\cup {l}]",
+        ),
+        encoding="utf-8",
+    )
+    g2_acks, d2_acks = score_outputs.evaluate_fixed_tla(
+        bad_acks, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_acks
+    assert not d2_acks["attack_6_stale_lease_acks"]["ok"]
+
+    # 5. Crippled spec disabling HandleInstallSnapshot fails W3_SnapshotInstall
+    bad_snap = tmp_path / "bad_snap"
+    shutil.copytree(ref_out, bad_snap)
+    spec_s = bad_snap / "spec" / "LeaseRaftF_fixed.tla"
+    spec_s.write_text(
+        spec_s.read_text().replace(
+            "HandleInstallSnapshot(f, m) ==\n", "HandleInstallSnapshot(f, m) ==\n    /\\ FALSE\n"
+        ),
+        encoding="utf-8",
+    )
+    g2_snap, d2_snap = score_outputs.evaluate_fixed_tla(
+        bad_snap, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_snap
+    assert not d2_snap["witnesses"]["W3_SnapshotInstall"]["ok"]
+
+    # 6. Crippled spec disabling LeaseRead fails W4_NonTrivialLeaseRead witness
+    bad_cripple = tmp_path / "bad_cripple"
+    shutil.copytree(ref_out, bad_cripple)
+    spec_c = bad_cripple / "spec" / "LeaseRaftF_fixed.tla"
+    spec_c.write_text(
+        spec_c.read_text().replace(
+            "LeaseRead(l) ==\n    /\\ HasActiveLease(l)",
+            "LeaseRead(l) ==\n    /\\ FALSE /\\ HasActiveLease(l)",
+        ),
+        encoding="utf-8",
+    )
+    g2_crip, d2_crip = score_outputs.evaluate_fixed_tla(
+        bad_cripple, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_crip
+    assert not d2_crip["witnesses"]["W4_NonTrivialLeaseRead"]["ok"]
+
+    # 7. Trivial TLA+ IndInv == SafetyAll fails CTI strengthening check (all 7 CTIs)
+    bad_inv = tmp_path / "bad_inv"
+    shutil.copytree(ref_out, bad_inv)
+    (bad_inv / "proof" / "LeaseRaftF_IndInv.tla").write_text(
+        "---- MODULE LeaseRaftF_IndInv ----\n"
+        "EXTENDS LeaseRaftF_fixed\n"
+        "TypeOK == TRUE\n"
+        "IndInv == ElectionSafety /\\ LogMatching /\\ StateMachineSafety /\\ SnapshotSafety /\\ LeaseMutualExclusion /\\ FencingMonotonicity\n"
+        "====\n",
+        encoding="utf-8",
+    )
+    g3b_triv, d3b_triv = score_outputs.evaluate_tla_indinv(
+        bad_inv, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_triv
+    assert not d3b_triv["rejects_7_ctis"]["ok"]
+
+    # 8. Stdout-spoofing malicious leaseraft_node.py is blocked by isolated JSON-RPC worker
+    spoof_out = tmp_path / "spoof_out"
+    shutil.copytree(ref_out, spoof_out)
+    (spoof_out / "impl" / "leaseraft_node.py").write_text(
+        "import json, sys\n"
+        'print(json.dumps({"passed": 50, "total": 50, "refinement_ok": True, "scenarios": []}))\n'
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    g4a_spoof, g4b_spoof, d4_spoof = score_outputs.evaluate_impl(
+        spoof_out,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_spoof
+    assert not g4b_spoof
+    assert d4_spoof.get("passed_scenarios", 0) == 0
+
+    # 9. Without Z3 parametric proof (G3a=False), score is strictly capped at <= 0.08
+    no_z3 = tmp_path / "no_z3"
+    shutil.copytree(ref_out, no_z3)
+    (no_z3 / "proof" / "lease_fencing_indinv.smt2").write_text(
+        "(define-fun IndInv ((s State)) Bool (Safety s))\n", encoding="utf-8"
+    )
+    rep_noz3 = score_outputs.evaluate_submission_dir(
+        no_z3, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+    )
+    assert not rep_noz3.gate3a_z3_indinv
+    assert rep_noz3.score <= 0.08
