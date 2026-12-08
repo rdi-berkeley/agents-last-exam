@@ -404,7 +404,7 @@ class AdversarialCluster:
         pc, ps = n.commit_idx, n.snap_idx
         ok, out = n.call("compact_log", idx, self.local_clock(nid))
         self._update_commits(nid, pc, ps)
-        if ok:
+        if ok and n.role == "Leader":
             sm = {
                 "term": n.term,
                 "lastIdx": n.snap_idx,

@@ -401,3 +401,56 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g1_bad
     assert not d1_bad["per_bug"]["bug_6_stale_lease_acks"]["ok"]
+
+    # 15. Non-leader Candidate publishing snapMsgs in CompactLog fails Gate 3b indinv_lease_snap_regression
+    bad_snap_pub = tmp_path / "bad_snap_pub"
+    shutil.copytree(ref_out, bad_snap_pub)
+    sp_tla = bad_snap_pub / "spec" / "LeaseRaftF_fixed.tla"
+    sp_tla.write_text(
+        sp_tla.read_text().replace(
+            '    /\\ snapMsgs\' = IF role[n] = "Leader"\n'
+            "                   THEN snapMsgs \\cup {[term |-> term[n], lastIdx |-> idx,\n"
+            "                                        lastTerm |-> LogTerm(n, idx), lastVal |-> LogVal(n, idx)]}\n"
+            "                   ELSE snapMsgs",
+            "    /\\ snapMsgs' = snapMsgs \\cup {[term |-> term[n], lastIdx |-> idx,\n"
+            "                                   lastTerm |-> LogTerm(n, idx), lastVal |-> LogVal(n, idx)]}",
+        ),
+        encoding="utf-8",
+    )
+    g3b_sp, d3b_sp = score_outputs.evaluate_tla_indinv(
+        bad_snap_pub, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_sp
+    assert not d3b_sp["indinv_lease_snap_regression"]["ok"]
+
+    # 16. Gate 1 causal stale-ack check rejects a 2-round trace that obtained a fresh quorum
+    assert (
+        score_outputs._classify_lme_trace(
+            [
+                {"action": "StartLeaseRound", "args": {"l": "n1", "now": 1}},
+                {"action": "GrantLease", "args": {"f": "n2", "l": "n1", "now": 1}},
+                {"action": "StartLeaseRound", "args": {"l": "n1", "now": 2}},
+                {"action": "GrantLease", "args": {"f": "n2", "l": "n1", "now": 2}},
+                {"action": "ConfirmLease", "args": {"l": "n1"}},
+            ],
+            ["n1", "n2", "n3"],
+        )
+        == "skew_or_vote"
+    )
+
+    # 17. RFC-compliant spec requiring a current-term commit barrier before EmitFencedWrite STILL passes W6
+    barrier_spec = tmp_path / "barrier_spec"
+    shutil.copytree(ref_out, barrier_spec)
+    bs_tla = barrier_spec / "spec" / "LeaseRaftF_fixed.tla"
+    bs_tla.write_text(
+        bs_tla.read_text().replace(
+            "EmitFencedWrite(l) ==\n    /\\ HasActiveLease(l)",
+            "EmitFencedWrite(l) ==\n    /\\ HasActiveLease(l)\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]",
+        ),
+        encoding="utf-8",
+    )
+    g2_bar, d2_bar = score_outputs.evaluate_fixed_tla(
+        barrier_spec, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_bar, json.dumps(d2_bar, indent=2)
+    assert d2_bar["witnesses"]["W6_MultiTermFencingWrites"]["ok"]

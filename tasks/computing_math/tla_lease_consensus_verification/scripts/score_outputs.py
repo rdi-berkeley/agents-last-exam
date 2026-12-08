@@ -514,19 +514,42 @@ def _verify_single_trace(
     return True, "verified"
 
 
-def _is_stale_lease_acks_trace(steps: list[dict[str, Any]]) -> bool:
-    """Detect whether a LeaseMutualExclusion trace demonstrates stale leaseAcks reuse across StartLeaseRound."""
-    started_leaders: dict[str, int] = {}
-    for st in steps:
-        act = st.get("action")
-        args = st.get("args") or {}
-        if act == "StartLeaseRound":
-            ldr = str(args.get("l", ""))
-            started_leaders[ldr] = started_leaders.get(ldr, 0) + 1
+def _classify_lme_trace(steps: list[dict[str, Any]], nodes: list[Any]) -> str:
+    """Causally classify a verified, final-step-exact LeaseMutualExclusion trace:
+    - 'stale_acks': final step is ConfirmLease(l) whose latest StartLeaseRound(l) received
+      strictly fewer than quorum_size fresh GrantLease acks (proving causal dependence on
+      stale leaseAcks retained from an earlier round).
+    - 'skew_or_vote': final step is ConfirmLease(l) with a fresh quorum in its current round
+      (demonstrating clock-skew margin or election vote-promise split-brain).
+    - 'other': any other LeaseMutualExclusion violation."""
     if not steps or steps[-1].get("action") != "ConfirmLease":
-        return False
+        return "other"
     final_ldr = str((steps[-1].get("args") or {}).get("l", ""))
-    return started_leaders.get(final_ldr, 0) >= 2
+    quorum_size = len(nodes) // 2 + 1
+
+    start_indices = [
+        i
+        for i, st in enumerate(steps[:-1])
+        if st.get("action") == "StartLeaseRound"
+        and str((st.get("args") or {}).get("l", "")) == final_ldr
+    ]
+    if not start_indices:
+        return "other"
+    last_start = start_indices[-1]
+
+    fresh_followers = {
+        str((st.get("args") or {}).get("f", ""))
+        for st in steps[last_start + 1 : -1]
+        if st.get("action") == "GrantLease"
+        and str((st.get("args") or {}).get("l", "")) == final_ldr
+        and str((st.get("args") or {}).get("f", "")) != final_ldr
+    }
+    fresh_acks = 1 + len(fresh_followers)
+    if fresh_acks < quorum_size and len(start_indices) >= 2:
+        return "stale_acks"
+    if fresh_acks >= quorum_size:
+        return "skew_or_vote"
+    return "other"
 
 
 def evaluate_bug_traces(
@@ -552,6 +575,7 @@ def evaluate_bug_traces(
     verified_sigs: set[str] = set()
     verified_lme_sigs: set[str] = set()
     has_stale_acks_trace = False
+    has_skew_or_vote_trace = False
     seen_ids: set[str] = set()
     seen_files: set[str] = set()
     per_bug: dict[str, Any] = {}
@@ -604,8 +628,13 @@ def evaluate_bug_traces(
                 verified_sigs.add(sig)
                 if vprop == "LeaseMutualExclusion":
                     verified_lme_sigs.add(sig)
-                    if _is_stale_lease_acks_trace(tdata.get("steps") or []):
+                    nodes = (tdata.get("constants") or {}).get("Nodes") or []
+                    lme_kind = _classify_lme_trace(tdata.get("steps") or [], nodes)
+                    per_bug[bid]["lme_cause"] = lme_kind
+                    if lme_kind == "stale_acks":
                         has_stale_acks_trace = True
+                    elif lme_kind == "skew_or_vote":
+                        has_skew_or_vote_trace = True
 
     all_entries_ok = bool(per_bug) and all(v.get("ok") for v in per_bug.values())
     all_covered = (
@@ -614,6 +643,7 @@ def evaluate_bug_traces(
         and len(verified_sigs) >= 6
         and len(verified_lme_sigs) >= 2
         and has_stale_acks_trace
+        and has_skew_or_vote_trace
     )
     return all_covered, {
         "verified_properties": sorted(verified_props),
@@ -621,6 +651,7 @@ def evaluate_bug_traces(
         "distinct_verified_traces": len(verified_sigs),
         "distinct_lme_traces": len(verified_lme_sigs),
         "has_stale_lease_acks_trace": has_stale_acks_trace,
+        "has_skew_or_vote_lease_trace": has_skew_or_vote_trace,
         "all_entries_ok": all_entries_ok,
         "per_bug": per_bug,
     }
@@ -805,6 +836,47 @@ NotW5_CrashRecoveryViewChange ==
 ========================================================================
 """
 
+EVAL_FENCE_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalFenceWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE fwPc
+fwVars == <<evalVars, fwPc>>
+
+FWInit == EvalInit /\ fwPc = 0
+
+\* General RFC-compliant 2-term, 2-leader fencing witness with current-term commits
+\* in BOTH terms (accepts specs with or without a commit barrier on EmitFencedWrite
+\* or StartLeaseRound, and does not require the same leader to restart).
+FWNext ==
+    \/ (fwPc = 0  /\ fwPc' = 1  /\ BecomeCandidate("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 1  /\ fwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 2  /\ fwPc' = 3  /\ BecomeLeader("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 3  /\ fwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 4  /\ fwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 5  /\ fwPc' = 6  /\ AdvanceCommit("n1", 1) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 6  /\ fwPc' = 7  /\ StartLeaseRound("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 7  /\ fwPc' = 8  /\ GrantLease("n2", "n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 8  /\ fwPc' = 9  /\ ConfirmLease("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 9  /\ fwPc' = 10 /\ EmitFencedWrite("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc \in 10..17 /\ fwPc' = fwPc + 1 /\ TickClock /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 18 /\ fwPc' = 19 /\ BecomeCandidate("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 19 /\ fwPc' = 20 /\ HandleRequestVote("n3", "n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 20 /\ fwPc' = 21 /\ BecomeLeader("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 21 /\ fwPc' = 22 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 22 /\ fwPc' = 23 /\ ReplicateEntry("n2", "n3") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 23 /\ fwPc' = 24 /\ ReplicateEntry("n2", "n3") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 24 /\ fwPc' = 25 /\ AdvanceCommit("n2", 2) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 25 /\ fwPc' = 26 /\ StartLeaseRound("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 26 /\ fwPc' = 27 /\ GrantLease("n3", "n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 27 /\ fwPc' = 28 /\ ConfirmLease("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 28 /\ fwPc' = 29 /\ EmitFencedWrite("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+FWSpec == FWInit /\ [][FWNext]_fwVars
+
+========================================================================
+"""
+
 
 def evaluate_fixed_tla(
     output_dir: Path,
@@ -833,6 +905,7 @@ def evaluate_fixed_tla(
         (wdir / "EvalFixed.tla").write_text(EVAL_FIXED_WRAPPER, encoding="utf-8")
         (wdir / "EvalSnapWitness.tla").write_text(EVAL_SNAP_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalCrashWitness.tla").write_text(EVAL_CRASH_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalFenceWitness.tla").write_text(EVAL_FENCE_WITNESS_WRAPPER, encoding="utf-8")
 
         safety_invs = (
             "INVARIANT EvalElectionSafety\n"
@@ -1214,12 +1287,12 @@ def evaluate_fixed_tla(
             ),
             (
                 "W6_MultiTermFencingWrites",
-                "Atk_attack_4_crash_fencing.tla",
+                "EvalFenceWitness.tla",
                 "NotW6_MultiTermFencingWrites",
-                "MaxTerm = 4\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n  LeaseDur = 6\n  MaxFenceWrites = 2\n  MaxReads = 2\n",
+                "MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n  MaxFenceWrites = 2\n  MaxReads = 0\n",
                 "",
                 [],
-                True,
+                False,
             ),
         ]
 
@@ -1236,6 +1309,8 @@ def evaluate_fixed_tla(
                 spec_kw = "SPECIFICATION CWSpec\n"
             elif mod_file == "EvalSnapWitness.tla":
                 spec_kw = "SPECIFICATION SWSpec\n"
+            elif mod_file == "EvalFenceWitness.tla":
+                spec_kw = "SPECIFICATION FWSpec\n"
             elif mod_file.startswith("Atk_"):
                 spec_kw = "SPECIFICATION AtkSpec\n"
             elif extra_flags and "-simulate" in extra_flags:
@@ -1244,7 +1319,8 @@ def evaluate_fixed_tla(
                 spec_kw = "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\n"
             use_strings = (
                 ("-simulate" in extra_flags)
-                or mod_file in ("EvalCrashWitness.tla", "EvalSnapWitness.tla")
+                or mod_file
+                in ("EvalCrashWitness.tla", "EvalSnapWitness.tla", "EvalFenceWitness.tla")
                 or mod_file.startswith("Atk_")
             )
             if use_strings:
@@ -1694,7 +1770,56 @@ def evaluate_tla_indinv(
         ok_cti = rc3 == 0 and "Model checking completed. No error has been found." in out3
         res["rejects_7_ctis"] = {"ok": ok_cti, "rc": rc3, "tail": out3.splitlines()[-4:]}
 
-    return bool(ok_init and ok_bfs and ok_sim and ok_cti), res
+        # Deterministic Gate 3b regression: Candidate n3 compacts committed idx 1 while n1 holds an active term-1 lease;
+        # installing any resulting snapMsg on n2 must NOT violate IndInv (LeasePromiseSoundness)!
+        reg_tla = (
+            "---- MODULE EvalIndInvSnapReg ----\n"
+            "EXTENDS EvalIndInv\n"
+            "VARIABLE regPc\n"
+            "regVars == <<vars, regPc>>\n"
+            "RegInit == Init /\\ regPc = 0\n"
+            "RegNext ==\n"
+            '    \\/ (regPc = 0  /\\ regPc\' = 1  /\\ BecomeCandidate("n1"))\n'
+            '    \\/ (regPc = 1  /\\ regPc\' = 2  /\\ HandleRequestVote("n2", "n1"))\n'
+            '    \\/ (regPc = 2  /\\ regPc\' = 3  /\\ BecomeLeader("n1"))\n'
+            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ ClientWrite("n1", "v1"))\n'
+            '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2"))\n'
+            '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1))\n'
+            '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3"))\n'
+            '    \\/ (regPc = 7  /\\ regPc\' = 8  /\\ StartLeaseRound("n1"))\n'
+            '    \\/ (regPc = 8  /\\ regPc\' = 9  /\\ GrantLease("n2", "n1"))\n'
+            '    \\/ (regPc = 9  /\\ regPc\' = 10 /\\ ConfirmLease("n1"))\n'
+            '    \\/ (regPc = 10 /\\ regPc\' = 11 /\\ BecomeCandidate("n3"))\n'
+            '    \\/ (regPc = 11 /\\ regPc\' = 12 /\\ CompactLog("n3", 1))\n'
+            '    \\/ (regPc = 12 /\\ regPc\' = 13 /\\ (\\E m \\in snapMsgs : HandleInstallSnapshot("n2", m)))\n'
+            "RegSpec == RegInit /\\ [][RegNext]_regVars\n"
+            "====\n"
+        )
+        (wdir / "EvalIndInvSnapReg.tla").write_text(reg_tla, encoding="utf-8")
+        cfg_reg = (
+            "SPECIFICATION RegSpec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1"}\n'
+            "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 6\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "reg.cfg").write_text(cfg_reg, encoding="utf-8")
+        rc_reg, out_reg = _run_tlc(
+            wdir,
+            "EvalIndInvSnapReg.tla",
+            "reg.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg = rc_reg == 0 and "Error:" not in out_reg
+        res["indinv_lease_snap_regression"] = {
+            "ok": ok_reg,
+            "rc": rc_reg,
+            "tail": out_reg.splitlines()[-4:],
+        }
+
+    return bool(ok_init and ok_bfs and ok_sim and ok_cti and ok_reg), res
 
 
 # ---------------------------------------------------------------------------
