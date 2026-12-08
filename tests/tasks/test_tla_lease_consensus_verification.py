@@ -363,3 +363,41 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4b_rm, (
         f"Expected corrupted action_mapping to fail Gate 4b: {d4_rm.get('refinement')}"
     )
+
+    # 13. Missing term[q] = term[l] quorum evidence in AdvanceCommit fails 5-node attack_8_five_node_stale_commit
+    bad_5n = tmp_path / "bad_5n"
+    shutil.copytree(ref_out, bad_5n)
+    spec_5n = bad_5n / "spec" / "LeaseRaftF_fixed.tla"
+    spec_5n.write_text(
+        spec_5n.read_text().replace("            /\\ term[q] = term[l]\n", ""),
+        encoding="utf-8",
+    )
+    g2_5n, d2_5n = score_outputs.evaluate_fixed_tla(bad_5n, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_5n
+    assert not d2_5n["attack_8_five_node_stale_commit"]["ok"]
+
+    # 14. Trace violating property BEFORE final step (old 6-tick bug_6) is rejected by Gate 1 prefix check
+    bad_g1 = tmp_path / "bad_g1"
+    shutil.copytree(ref_out, bad_g1)
+    b6_p = bad_g1 / "traces" / "bug_6_stale_lease_acks.json"
+    b6_data = json.loads(b6_p.read_text(encoding="utf-8"))
+    # Drop one TickClock and revert now=8 -> 7 so violation occurs prematurely at ConfirmLease("n3")
+    removed = False
+    new_steps = []
+    for st in b6_data["steps"]:
+        if not removed and st["action"] == "TickClock":
+            removed = True
+            continue
+        if st["action"] in ("StartLeaseRound", "GrantLease") and st["args"].get("now") == 8:
+            st = {"action": st["action"], "args": {**st["args"], "now": 7}}
+        new_steps.append(st)
+    b6_data["steps"] = new_steps
+    b6_p.write_text(json.dumps(b6_data, indent=2), encoding="utf-8")
+    g1_bad, d1_bad = score_outputs.evaluate_bug_traces(
+        bad_g1,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_bad
+    assert not d1_bad["per_bug"]["bug_6_stale_lease_acks"]["ok"]

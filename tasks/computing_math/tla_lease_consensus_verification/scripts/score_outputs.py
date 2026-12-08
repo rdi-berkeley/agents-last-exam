@@ -445,6 +445,7 @@ def _verify_single_trace(
         return False, f"invalid step syntax: {exc}"
 
     final_pc = len(steps) - 1
+    prefix_next = "\n".join(step_disj[:-1]) if len(step_disj) > 1 else "    FALSE"
     replay_tla = (
         "---- MODULE TraceReplay ----\n"
         "EXTENDS LeaseRaftF_buggy\n"
@@ -452,15 +453,16 @@ def _verify_single_trace(
         "replayVars == <<vars, pc>>\n"
         "ReplayInit == Init /\\ pc = 0\n"
         "ReplayNext ==\n" + "\n".join(step_disj) + "\n"
+        "PrefixNext ==\n" + prefix_next + "\n"
         "ReplaySpec == ReplayInit /\\ [][ReplayNext]_replayVars\n"
+        "PrefixSpec == ReplayInit /\\ [][PrefixNext]_replayVars\n"
         f"NotFinished == pc < {final_pc}\n"
         "====\n"
     )
 
     nodes_tla = "{" + ", ".join(f'"{n}"' for n in nodes) + "}"
     vals_tla = "{" + ", ".join(f'"{v}"' for v in values) + "}"
-    base_cfg = (
-        "SPECIFICATION ReplaySpec\n"
+    const_block = (
         "CONSTANTS\n"
         f"  Nodes = {nodes_tla}\n"
         f"  Values = {vals_tla}\n"
@@ -472,6 +474,8 @@ def _verify_single_trace(
         f"  MaxFenceWrites = {max_fence}\n"
         f"  MaxReads = {max_reads}\n"
     )
+    base_cfg = "SPECIFICATION ReplaySpec\n" + const_block
+    prefix_cfg = "SPECIFICATION PrefixSpec\n" + const_block
 
     with tempfile.TemporaryDirectory(prefix="ale_replay_") as tmp:
         wdir = Path(tmp)
@@ -486,6 +490,19 @@ def _verify_single_trace(
             return False, f"trace did not reach final step {final_pc} (rc={rc1})"
 
         prop_kw = "PROPERTY" if violated_prop.endswith("Prop") else "INVARIANT"
+        # Verify the strict prefix (steps 0..final_pc-1) satisfies the property so the EXACT final step demonstrates the defect
+        (wdir / "prefix.cfg").write_text(
+            prefix_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8"
+        )
+        rc_pre, out_pre = _run_tlc(
+            wdir, "TraceReplay.tla", "prefix.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+        )
+        if rc_pre != 0 or "Error:" in out_pre:
+            return (
+                False,
+                f"trace violated {violated_prop} before final step {final_pc} (rc={rc_pre})",
+            )
+
         (wdir / "viol.cfg").write_text(base_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8")
         rc2, out2 = _run_tlc(
             wdir, "TraceReplay.tla", "viol.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
@@ -495,6 +512,21 @@ def _verify_single_trace(
             return False, f"trace did not violate {violated_prop} (rc={rc2})"
 
     return True, "verified"
+
+
+def _is_stale_lease_acks_trace(steps: list[dict[str, Any]]) -> bool:
+    """Detect whether a LeaseMutualExclusion trace demonstrates stale leaseAcks reuse across StartLeaseRound."""
+    started_leaders: dict[str, int] = {}
+    for st in steps:
+        act = st.get("action")
+        args = st.get("args") or {}
+        if act == "StartLeaseRound":
+            ldr = str(args.get("l", ""))
+            started_leaders[ldr] = started_leaders.get(ldr, 0) + 1
+    if not steps or steps[-1].get("action") != "ConfirmLease":
+        return False
+    final_ldr = str((steps[-1].get("args") or {}).get("l", ""))
+    return started_leaders.get(final_ldr, 0) >= 2
 
 
 def evaluate_bug_traces(
@@ -517,14 +549,24 @@ def evaluate_bug_traces(
         return False, {"error": "bug_report.json missing bugs list"}
 
     verified_props: set[str] = set()
+    verified_sigs: set[str] = set()
+    verified_lme_sigs: set[str] = set()
+    has_stale_acks_trace = False
+    seen_ids: set[str] = set()
+    seen_files: set[str] = set()
     per_bug: dict[str, Any] = {}
-    tasks_to_run: list[tuple[str, str, dict[str, Any]]] = []
+    tasks_to_run: list[tuple[str, str, dict[str, Any], str]] = []
     for entry in bugs:
         if not isinstance(entry, dict):
             continue
         bid = str(entry.get("bug_id", "unknown"))
         trel = str(entry.get("trace_file", ""))
         vprop = str(entry.get("violated_property", ""))
+        if bid in seen_ids or trel in seen_files:
+            per_bug[bid] = {"ok": False, "error": f"duplicate bug_id or trace_file ({bid}, {trel})"}
+            continue
+        seen_ids.add(bid)
+        seen_files.add(trel)
         tpath = (output_dir / trel).resolve()
         if not tpath.is_relative_to(output_dir.resolve()) or not tpath.is_file():
             per_bug[bid] = {"ok": False, "error": f"missing trace file {trel}"}
@@ -540,27 +582,46 @@ def evaluate_bug_traces(
                 "error": "violated_property mismatch between report and trace",
             }
             continue
-        tasks_to_run.append((bid, vprop, tdata))
+        sig = json.dumps({"vprop": vprop, "steps": tdata.get("steps")}, sort_keys=True)
+        tasks_to_run.append((bid, vprop, tdata, sig))
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [
             (
                 bid,
                 vprop,
+                tdata,
+                sig,
                 pool.submit(_verify_single_trace, tdata, buggy_tla_path, java_bin, tla_jar),
             )
-            for bid, vprop, tdata in tasks_to_run
+            for bid, vprop, tdata, sig in tasks_to_run
         ]
-        for bid, vprop, fut in futs:
+        for bid, vprop, tdata, sig, fut in futs:
             ok, msg = fut.result()
             per_bug[bid] = {"ok": ok, "violated_property": vprop, "msg": msg}
             if ok:
                 verified_props.add(vprop)
+                verified_sigs.add(sig)
+                if vprop == "LeaseMutualExclusion":
+                    verified_lme_sigs.add(sig)
+                    if _is_stale_lease_acks_trace(tdata.get("steps") or []):
+                        has_stale_acks_trace = True
 
-    all_covered = REQUIRED_BUG_PROPERTIES.issubset(verified_props)
+    all_entries_ok = bool(per_bug) and all(v.get("ok") for v in per_bug.values())
+    all_covered = (
+        all_entries_ok
+        and REQUIRED_BUG_PROPERTIES.issubset(verified_props)
+        and len(verified_sigs) >= 6
+        and len(verified_lme_sigs) >= 2
+        and has_stale_acks_trace
+    )
     return all_covered, {
         "verified_properties": sorted(verified_props),
         "missing_properties": sorted(REQUIRED_BUG_PROPERTIES - verified_props),
+        "distinct_verified_traces": len(verified_sigs),
+        "distinct_lme_traces": len(verified_lme_sigs),
+        "has_stale_lease_acks_trace": has_stale_acks_trace,
+        "all_entries_ok": all_entries_ok,
         "per_bug": per_bug,
     }
 
@@ -845,6 +906,16 @@ def evaluate_fixed_tla(
                 "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n" + safety_invs,
                 ["-simulate", "num=400", "-depth", "24", "-seed", "2026"],
             ),
+            # 5-node bounded TLC simulation covering 5-node consensus, snapshots, leases, and fencing
+            (
+                "check_e_five_node_sim",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\n"
+                'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
+                "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n" + safety_invs,
+                ["-simulate", "num=300", "-depth", "22", "-seed", "505"],
+            ),
         ]
 
         attack_defs = {
@@ -974,16 +1045,17 @@ def evaluate_fixed_tla(
                 ("TickClock", {}),
                 ("TickClock", {}),
                 ("TickClock", {}),
-                # At realTime=7, n2's promise expired; n3 wins term 2 with {n2, n3} and acquires active lease!
+                ("TickClock", {}),
+                # At realTime=8, n1's old lease expired and n2's promise expired; n3 wins term 2 and acquires active lease!
                 ("BecomeCandidate", {"n": "n3"}),
                 ("BecomeCandidate", {"n": "n3"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n3"}),
                 ("BecomeLeader", {"n": "n3"}),
-                ("StartLeaseRound", {"l": "n3", "now": 7}),
-                ("GrantLease", {"f": "n2", "l": "n3", "now": 7}),
+                ("StartLeaseRound", {"l": "n3", "now": 8}),
+                ("GrantLease", {"f": "n2", "l": "n3", "now": 8}),
                 ("ConfirmLease", {"l": "n3"}),
-                # Partitioned n1 starts a fresh lease round at now=7; if StartLeaseRound didn't clear leaseAcks, ConfirmLease activates split-brain lease!
-                ("StartLeaseRound", {"l": "n1", "now": 7}),
+                # Partitioned n1 starts a fresh lease round at now=8; if StartLeaseRound didn't clear leaseAcks, ConfirmLease activates split-brain lease!
+                ("StartLeaseRound", {"l": "n1", "now": 8}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
             # Bug 7 (2-entry Raft 5.3 suffix commit): ReplicateEntry must bound candCommit by nextIdx, NOT newLastIdx!
@@ -1004,6 +1076,39 @@ def evaluate_fixed_tla(
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
                 ("ReplicateEntry", {"l": "n2", "f": "n1", "nextIdx": 1}),
             ],
+            # Bug 8 (5-node stale-leader AdvanceCommit): AdvanceCommit must require term-valid quorum evidence (term[q] = term[l])!
+            "attack_8_five_node_stale_commit": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("ClientWrite", {"l": "n3", "val": "v2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n2"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("CrashRestart", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("ClientWrite", {"l": "n3", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n3", "idx": 2}),
+            ],
         }
 
         for atk_name, atk_steps in attack_defs.items():
@@ -1023,10 +1128,15 @@ def evaluate_fixed_tla(
                 "====\n"
             )
             (wdir / f"{mod_name}.tla").write_text(mod_src, encoding="utf-8")
+            atk_nodes = (
+                '{"n1", "n2", "n3", "n4", "n5"}'
+                if atk_name == "attack_8_five_node_stale_commit"
+                else '{"n1", "n2", "n3"}'
+            )
             atk_cfg = (
                 "SPECIFICATION AtkSpec\n"
-                'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
-                "  MaxTerm = 4\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+                f'CONSTANTS\n  Nodes = {atk_nodes}\n  Values = {{"v1", "v2"}}\n'
+                "  MaxTerm = 4\n  MaxLogLen = 2\n  MaxClock = 10\n  MaxDrift = 1\n"
                 "  LeaseDur = 6\n  MaxFenceWrites = 2\n  MaxReads = 2\n" + safety_invs
             )
             safety_jobs.append((atk_name, f"{mod_name}.tla", atk_cfg, []))
