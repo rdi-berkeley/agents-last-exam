@@ -432,6 +432,9 @@ def test_live_reference_and_negative_controls(tmp_path):
                 {"action": "StartLeaseRound", "args": {"l": "n1", "now": 2}},
                 {"action": "GrantLease", "args": {"f": "n2", "l": "n1", "now": 2}},
                 {"action": "ConfirmLease", "args": {"l": "n1"}},
+                {"action": "StartLeaseRound", "args": {"l": "n3", "now": 2}},
+                {"action": "GrantLease", "args": {"f": "n2", "l": "n3", "now": 2}},
+                {"action": "ConfirmLease", "args": {"l": "n3"}},
             ],
             ["n1", "n2", "n3"],
         )
@@ -454,3 +457,102 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert g2_bar, json.dumps(d2_bar, indent=2)
     assert d2_bar["witnesses"]["W6_MultiTermFencingWrites"]["ok"]
+
+    # 18. Reordered stale-ack trace (ConfirmLease(n1) before ConfirmLease(n3)) must NOT count as skew_or_vote!
+    reordered_lme = tmp_path / "reordered_lme"
+    shutil.copytree(ref_out, reordered_lme)
+    b6_raw = json.loads(
+        (reordered_lme / "traces" / "bug_6_stale_lease_acks.json").read_text(encoding="utf-8")
+    )
+    # Reorder the final 3 steps: StartLeaseRound(n1, 8), ConfirmLease(n1), then ConfirmLease(n3)
+    st_list = list(b6_raw["steps"])
+    assert st_list[-3]["action"] == "ConfirmLease" and st_list[-3]["args"]["l"] == "n3"
+    assert st_list[-2]["action"] == "StartLeaseRound" and st_list[-2]["args"]["l"] == "n1"
+    assert st_list[-1]["action"] == "ConfirmLease" and st_list[-1]["args"]["l"] == "n1"
+    reordered_steps = st_list[:-3] + [st_list[-2], st_list[-1], st_list[-3]]
+    assert (
+        score_outputs._classify_lme_trace(reordered_steps, b6_raw["constants"]["Nodes"])
+        == "stale_acks"
+    )
+    b2_p = reordered_lme / "traces" / "bug_2_lease_split_brain.json"
+    b6_raw["bug_id"] = "bug_2_lease_split_brain"
+    b6_raw["steps"] = reordered_steps
+    b2_p.write_text(json.dumps(b6_raw, indent=2), encoding="utf-8")
+    g1_reord, d1_reord = score_outputs.evaluate_bug_traces(
+        reordered_lme,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_reord
+    assert not d1_reord["has_skew_or_vote_lease_trace"]
+
+    # 19. Omitting EmitFencedWrite from Next fails BOTH Gate 2 (W6) and Gate 4b (refinement)
+    no_fence_next = tmp_path / "no_fence_next"
+    shutil.copytree(ref_out, no_fence_next)
+    nf_tla = no_fence_next / "spec" / "LeaseRaftF_fixed.tla"
+    nf_tla.write_text(
+        nf_tla.read_text().replace("    \\/ \\E l \\in Nodes : EmitFencedWrite(l)\n", ""),
+        encoding="utf-8",
+    )
+    g2_nf, d2_nf = score_outputs.evaluate_fixed_tla(
+        no_fence_next, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_nf
+    assert not d2_nf["witnesses"]["W6_MultiTermFencingWrites"]["ok"]
+    g4a_nf, g4b_nf, _ = score_outputs.evaluate_impl(
+        no_fence_next,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_nf
+    assert not g4b_nf
+
+    # 20. Removing round_id check in on_lease_resp fails Gate 4a stale_lease_round scenarios
+    no_rid = tmp_path / "no_rid"
+    shutil.copytree(ref_out, no_rid)
+    nr_py = no_rid / "impl" / "leaseraft_node.py"
+    nr_py.write_text(
+        nr_py.read_text().replace(
+            '        if int(msg.get("round_id", -1)) != self.lease_round_id:\n            return []',
+            "        pass",
+        ),
+        encoding="utf-8",
+    )
+    g4a_nr, g4b_nr, d4_nr = score_outputs.evaluate_impl(
+        no_rid,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_nr
+    assert not g4b_nr
+    assert d4_nr.get("total_violations", 0) >= 4
+
+    # 21. Valid Python node enforcing a current-term commit barrier before emit_fenced_write PASSES Gate 4a & 4b
+    bar_py = tmp_path / "bar_py"
+    shutil.copytree(ref_out, bar_py)
+    bp_node = bar_py / "impl" / "leaseraft_node.py"
+    bp_node.write_text(
+        bp_node.read_text().replace(
+            "    def emit_fenced_write(self, val: str, local_now: int) -> tuple[bool, Optional[int]]:\n"
+            "        if not self.has_active_lease(local_now):\n"
+            "            return False, None",
+            "    def emit_fenced_write(self, val: str, local_now: int) -> tuple[bool, Optional[int]]:\n"
+            "        if not self.has_active_lease(local_now) or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n"
+            "            return False, None",
+        ),
+        encoding="utf-8",
+    )
+    g4a_bp, g4b_bp, d4_bp = score_outputs.evaluate_impl(
+        bar_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_bp, json.dumps(d4_bp, indent=2)
+    assert g4b_bp, json.dumps(d4_bp.get("refinement"), indent=2)

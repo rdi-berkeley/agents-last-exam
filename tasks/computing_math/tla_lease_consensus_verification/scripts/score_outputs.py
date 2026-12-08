@@ -515,39 +515,49 @@ def _verify_single_trace(
 
 
 def _classify_lme_trace(steps: list[dict[str, Any]], nodes: list[Any]) -> str:
-    """Causally classify a verified, final-step-exact LeaseMutualExclusion trace:
-    - 'stale_acks': final step is ConfirmLease(l) whose latest StartLeaseRound(l) received
-      strictly fewer than quorum_size fresh GrantLease acks (proving causal dependence on
-      stale leaseAcks retained from an earlier round).
-    - 'skew_or_vote': final step is ConfirmLease(l) with a fresh quorum in its current round
-      (demonstrating clock-skew margin or election vote-promise split-brain).
+    """Causally classify a verified, final-step-exact LeaseMutualExclusion trace across ALL
+    ConfirmLease acquisitions (independent of which overlapping leader confirms last):
+    - 'stale_acks': ANY ConfirmLease(l) in the trace relied on stale leaseAcks from an earlier
+      round (the leader started >= 2 rounds and received strictly fewer than quorum_size fresh
+      GrantLease acks between its latest StartLeaseRound(l) and that ConfirmLease(l)).
+    - 'skew_or_vote': final step is ConfirmLease and EVERY ConfirmLease(l) in the trace had a
+      fresh quorum (>= quorum_size) in its own round (demonstrating clock-skew or vote-promise
+      split-brain without stale-ack reuse).
     - 'other': any other LeaseMutualExclusion violation."""
     if not steps or steps[-1].get("action") != "ConfirmLease":
         return "other"
-    final_ldr = str((steps[-1].get("args") or {}).get("l", ""))
     quorum_size = len(nodes) // 2 + 1
 
-    start_indices = [
-        i
-        for i, st in enumerate(steps[:-1])
-        if st.get("action") == "StartLeaseRound"
-        and str((st.get("args") or {}).get("l", "")) == final_ldr
-    ]
-    if not start_indices:
-        return "other"
-    last_start = start_indices[-1]
+    starts_by_leader: dict[str, int] = {}
+    fresh_followers_by_leader: dict[str, set[str]] = {}
+    any_stale_confirm = False
+    all_confirms_fresh = True
+    confirm_count = 0
 
-    fresh_followers = {
-        str((st.get("args") or {}).get("f", ""))
-        for st in steps[last_start + 1 : -1]
-        if st.get("action") == "GrantLease"
-        and str((st.get("args") or {}).get("l", "")) == final_ldr
-        and str((st.get("args") or {}).get("f", "")) != final_ldr
-    }
-    fresh_acks = 1 + len(fresh_followers)
-    if fresh_acks < quorum_size and len(start_indices) >= 2:
+    for st in steps:
+        act = st.get("action")
+        args = st.get("args") or {}
+        if act == "StartLeaseRound":
+            ldr = str(args.get("l", ""))
+            starts_by_leader[ldr] = starts_by_leader.get(ldr, 0) + 1
+            fresh_followers_by_leader[ldr] = set()
+        elif act == "GrantLease":
+            ldr = str(args.get("l", ""))
+            flw = str(args.get("f", ""))
+            if flw != ldr:
+                fresh_followers_by_leader.setdefault(ldr, set()).add(flw)
+        elif act == "ConfirmLease":
+            confirm_count += 1
+            ldr = str(args.get("l", ""))
+            fresh_acks = 1 + len(fresh_followers_by_leader.get(ldr, set()))
+            if fresh_acks < quorum_size:
+                all_confirms_fresh = False
+                if starts_by_leader.get(ldr, 0) >= 2:
+                    any_stale_confirm = True
+
+    if any_stale_confirm:
         return "stale_acks"
-    if fresh_acks >= quorum_size:
+    if confirm_count >= 2 and all_confirms_fresh:
         return "skew_or_vote"
     return "other"
 
@@ -805,10 +815,10 @@ VARIABLE hadSnapInstall
 swVars == <<vars, hadSnapInstall>>
 
 SWInit == Init /\ hadSnapInstall = FALSE
-\* hadSnapInstall becomes TRUE ONLY when HandleInstallSnapshot(f, m) genuinely advances snapIdx'[f] > snapIdx[f]!
+\* hadSnapInstall becomes TRUE ONLY when Next enables HandleInstallSnapshot(f, m) advancing snapIdx'[f] > snapIdx[f]!
 SWNext ==
     \/ (\E f \in Nodes, m \in snapMsgs :
-            HandleInstallSnapshot(f, m) /\ snapIdx'[f] > snapIdx[f] /\ hadSnapInstall' = TRUE)
+            HandleInstallSnapshot(f, m) /\ Next /\ snapIdx'[f] > snapIdx[f] /\ hadSnapInstall' = TRUE)
     \/ (Next /\ hadSnapInstall' = hadSnapInstall)
 SWSpec == SWInit /\ [][SWNext]_swVars
 
@@ -826,7 +836,7 @@ cwVars == <<vars, hadCrash>>
 
 CWInit == Init /\ hadCrash = FALSE
 CWNext ==
-    \/ (\E n \in Nodes : role[n] = "Leader" /\ CrashRestart(n) /\ hadCrash' = TRUE)
+    \/ (\E n \in Nodes : role[n] = "Leader" /\ CrashRestart(n) /\ Next /\ hadCrash' = TRUE)
     \/ (Next /\ hadCrash' = hadCrash)
 CWSpec == CWInit /\ [][CWNext]_cwVars
 
@@ -846,31 +856,31 @@ fwVars == <<evalVars, fwPc>>
 FWInit == EvalInit /\ fwPc = 0
 
 \* General RFC-compliant 2-term, 2-leader fencing witness with current-term commits
-\* in BOTH terms (accepts specs with or without a commit barrier on EmitFencedWrite
-\* or StartLeaseRound, and does not require the same leader to restart).
+\* in BOTH terms. Every step is conjoined with submitted Next so no action can be
+\* credited unless Next actually enables it.
 FWNext ==
-    \/ (fwPc = 0  /\ fwPc' = 1  /\ BecomeCandidate("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 1  /\ fwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 2  /\ fwPc' = 3  /\ BecomeLeader("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 3  /\ fwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 4  /\ fwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 5  /\ fwPc' = 6  /\ AdvanceCommit("n1", 1) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 6  /\ fwPc' = 7  /\ StartLeaseRound("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 7  /\ fwPc' = 8  /\ GrantLease("n2", "n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 8  /\ fwPc' = 9  /\ ConfirmLease("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 9  /\ fwPc' = 10 /\ EmitFencedWrite("n1") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc \in 10..17 /\ fwPc' = fwPc + 1 /\ TickClock /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 18 /\ fwPc' = 19 /\ BecomeCandidate("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 19 /\ fwPc' = 20 /\ HandleRequestVote("n3", "n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 20 /\ fwPc' = 21 /\ BecomeLeader("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 21 /\ fwPc' = 22 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 22 /\ fwPc' = 23 /\ ReplicateEntry("n2", "n3") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 23 /\ fwPc' = 24 /\ ReplicateEntry("n2", "n3") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 24 /\ fwPc' = 25 /\ AdvanceCommit("n2", 2) /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 25 /\ fwPc' = 26 /\ StartLeaseRound("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 26 /\ fwPc' = 27 /\ GrantLease("n3", "n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 27 /\ fwPc' = 28 /\ ConfirmLease("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 28 /\ fwPc' = 29 /\ EmitFencedWrite("n2") /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 0  /\ fwPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 1  /\ fwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 2  /\ fwPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 3  /\ fwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 4  /\ fwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 5  /\ fwPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 6  /\ fwPc' = 7  /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 7  /\ fwPc' = 8  /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 8  /\ fwPc' = 9  /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 9  /\ fwPc' = 10 /\ EmitFencedWrite("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc \in 10..17 /\ fwPc' = fwPc + 1 /\ TickClock /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 18 /\ fwPc' = 19 /\ BecomeCandidate("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 19 /\ fwPc' = 20 /\ HandleRequestVote("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 20 /\ fwPc' = 21 /\ BecomeLeader("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 21 /\ fwPc' = 22 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 22 /\ fwPc' = 23 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 23 /\ fwPc' = 24 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 24 /\ fwPc' = 25 /\ AdvanceCommit("n2", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 25 /\ fwPc' = 26 /\ StartLeaseRound("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 26 /\ fwPc' = 27 /\ GrantLease("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 27 /\ fwPc' = 28 /\ ConfirmLease("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 28 /\ fwPc' = 29 /\ EmitFencedWrite("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
 
 FWSpec == FWInit /\ [][FWNext]_fwVars
 
@@ -1971,7 +1981,7 @@ def _verify_abstract_trace_in_tlc(
             pre_cond = f"RefState_{k - 1} /\\ " if j == 0 else ""
             post_cond = f" /\\ RefState_{k}'" if j == n_acts - 1 else ""
             trans_clauses.append(
-                f"    \\/ (refPc = {pc} /\\ refPc' = {pc + 1} /\\ {pre_cond}{act_expr}{post_cond} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                f"    \\/ (refPc = {pc} /\\ refPc' = {pc + 1} /\\ {pre_cond}{act_expr}{post_cond} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
             )
             pc += 1
     final_pc = pc

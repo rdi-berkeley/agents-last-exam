@@ -655,13 +655,21 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
         c.do_start_lease("n3")
         c.drain()
         # Now n1 (partitioned, unaware of n3!) starts Round 2 AND receives delayed duplicate LeaseResp from Round 1!
+        # Drop n1's fresh Round-2 LeaseReq messages, unblock only the delayed Round-1 LeaseResp path, and assert delivery!
         # If n1 fails to clear lease_acks OR fails to check round_id, n1 activates an overlapping lease -> SPLIT BRAIN!
         c.do_start_lease("n1")
+        c.in_flight.clear()
+        delivered_stale = False
         for sr in stale_resps:
+            c.blocked.discard((str(sr["src"]), str(sr["dst"])))
             c.in_flight.append(dict(sr))
+            if c.deliver_one(0):
+                delivered_stale = True
         c.drain()
-        prog = c.nodes["n3"].role == "Leader" and c.nodes["n3"].call(
-            "has_active_lease", c.local_clock("n3")
+        prog = (
+            delivered_stale
+            and c.nodes["n3"].role == "Leader"
+            and c.nodes["n3"].call("has_active_lease", c.local_clock("n3"))
         )
         results.append(
             {
@@ -883,6 +891,8 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         )
         c.do_start_election("n1")
         c.drain(reorder=(k % 2 == 1))
+        c.do_append_noop("n1")
+        c.drain(reorder=(k % 2 == 1))
         c.do_start_lease("n1")
         c.drain(reorder=(k % 2 == 1))
         ok1, _ = c.do_fenced_write("n1", f"fw1_{k}")
@@ -896,6 +906,8 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if c.nodes["n2"].role != "Leader":
                 c.do_start_election("n2")
                 c.drain()
+        c.do_append_noop("n2")
+        c.drain(reorder=(k % 2 == 1))
         c.do_start_lease("n2")
         c.drain()
         ok3, _ = c.do_fenced_write("n2", f"fw3_{k}")
@@ -906,6 +918,8 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if c.nodes["n1"].role != "Leader":
                 c.do_start_election("n1")
                 c.drain()
+        c.do_append_noop("n1")
+        c.drain()
         c.do_start_lease("n1")
         c.drain()
         ok4, _ = c.do_fenced_write("n1", f"fw4_{k}")
@@ -916,6 +930,8 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if c.nodes["n3"].role != "Leader":
                 c.do_start_election("n3")
                 c.drain()
+        c.do_append_noop("n3")
+        c.drain()
         c.do_start_lease("n3")
         c.drain()
         ok5, _ = c.do_fenced_write("n3", f"fw5_{k}")
