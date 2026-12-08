@@ -556,3 +556,47 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert g4a_bp, json.dumps(d4_bp, indent=2)
     assert g4b_bp, json.dumps(d4_bp.get("refinement"), indent=2)
+
+    # 22. Valid Python node enforcing a current-term commit barrier before start_lease_round PASSES Gate 4a & 4b
+    cbl_py = tmp_path / "cbl_py"
+    shutil.copytree(ref_out, cbl_py)
+    cbl_node = cbl_py / "impl" / "leaseraft_node.py"
+    cbl_node.write_text(
+        cbl_node.read_text().replace(
+            "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+            '        if self.role != "Leader":\n'
+            "            return []",
+            "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+            '        if self.role != "Leader" or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n'
+            "            return []",
+        ),
+        encoding="utf-8",
+    )
+    g4a_cbl, g4b_cbl, d4_cbl = score_outputs.evaluate_impl(
+        cbl_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cbl, json.dumps(d4_cbl, indent=2)
+    assert g4b_cbl, json.dumps(d4_cbl.get("refinement"), indent=2)
+
+    # 23. Python node with 3*MaxDrift skew bug fails Gate 4a lease_skew scenarios
+    skew_py = tmp_path / "skew_py"
+    shutil.copytree(ref_out, skew_py)
+    sk_node = skew_py / "impl" / "leaseraft_node.py"
+    sk_node.write_text(
+        sk_node.read_text().replace("4 * self.max_drift", "3 * self.max_drift"),
+        encoding="utf-8",
+    )
+    g4a_sk, g4b_sk, d4_sk = score_outputs.evaluate_impl(
+        skew_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_sk
+    assert not g4b_sk
+    assert d4_sk.get("total_violations", 0) >= 6

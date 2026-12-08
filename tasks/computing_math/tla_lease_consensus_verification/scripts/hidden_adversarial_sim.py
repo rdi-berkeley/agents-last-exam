@@ -597,6 +597,8 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
         c = AdversarialCluster(worker, node_ids=nodes, max_drift=drift, lease_dur=dur, seed=200 + k)
         c.do_start_election("n1")
         c.drain()
+        c.do_append_noop("n1")
+        c.drain()
         q1_members = set(nodes[: ncnt // 2 + 1])
         others = set(nodes) - q1_members
         c.partition(others, q1_members)
@@ -614,12 +616,17 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.set_offset(m, +drift)
 
         elected_new = False
+        cand_committed = False
         cand_id = "n2" if k % 2 == 0 else nodes[-1]
         for _ in range(dur + 2 * drift + 2):
             c.do_start_election(cand_id)
             c.drain(reorder=True)
             if c.nodes[cand_id].role == "Leader":
                 elected_new = True
+                if not cand_committed:
+                    c.do_append_noop(cand_id)
+                    c.drain(reorder=True)
+                    cand_committed = True
                 c.do_start_lease(cand_id)
                 c.drain(reorder=True)
             c.tick(1)
@@ -639,22 +646,25 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
         c.partition({"n3"}, {"n1", "n2"})
         c.do_start_election("n1")
         c.drain()
+        c.do_append_noop("n1")
+        c.drain()
         # Round 1 at t=1: n1 gets lease ack from n2; save a copy of LeaseResp(round 1)!
         c.do_start_lease("n1")
         c.deliver_one(0)  # LeaseReq to n2
         stale_resps = [dict(m) for m in c.in_flight if m["type"] == "LeaseResp"]
         c.drain()
-        # Tick past expiry (t=8), isolate n1, elect n3 with {n2, n3} and grant lease to n3!
+        # Tick past expiry (t=8), isolate n1, elect n2 with {n2, n3} (n2 has the committed term-1 noop),
+        # commit a term-2 noop, and grant lease to n2!
         c.tick(7)
         c.heal()
         c.partition({"n1"}, {"n2", "n3"})
-        c.do_start_election("n3")
+        c.do_start_election("n2")
         c.drain()
-        c.do_start_election("n3")
+        c.do_append_noop("n2")
         c.drain()
-        c.do_start_lease("n3")
+        c.do_start_lease("n2")
         c.drain()
-        # Now n1 (partitioned, unaware of n3!) starts Round 2 AND receives delayed duplicate LeaseResp from Round 1!
+        # Now n1 (partitioned, unaware of n2!) starts Round 2 AND receives delayed duplicate LeaseResp from Round 1!
         # Drop n1's fresh Round-2 LeaseReq messages, unblock only the delayed Round-1 LeaseResp path, and assert delivery!
         # If n1 fails to clear lease_acks OR fails to check round_id, n1 activates an overlapping lease -> SPLIT BRAIN!
         c.do_start_lease("n1")
@@ -668,8 +678,8 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
         c.drain()
         prog = (
             delivered_stale
-            and c.nodes["n3"].role == "Leader"
-            and c.nodes["n3"].call("has_active_lease", c.local_clock("n3"))
+            and c.nodes["n2"].role == "Leader"
+            and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
         )
         results.append(
             {
