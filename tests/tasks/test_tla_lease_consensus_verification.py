@@ -838,3 +838,120 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g2_npc
     assert not d2_npc["witnesses"]["W5_CrashRecoveryViewChange"]["ok"]
+
+    # 34. Valid noop-first TLA+ spec (requiring a committed current-term entry before ClientWrite) PASSES Gate 2!
+    noop_first_dir = tmp_path / "noop_first_tla"
+    shutil.copytree(ref_out, noop_first_dir)
+    nf_spec = noop_first_dir / "spec" / "LeaseRaftF_fixed.tla"
+    nf_orig = nf_spec.read_text(encoding="utf-8")
+    nf_new = nf_orig.replace(
+        'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"',
+        'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+    )
+    assert nf_new != nf_orig
+    nf_spec.write_text(nf_new, encoding="utf-8")
+    g2_nfirst, d2_nfirst = score_outputs.evaluate_fixed_tla(
+        noop_first_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_nfirst, json.dumps(d2_nfirst, indent=2)
+    assert d2_nfirst["witnesses"]["W2_CommitClientValues"]["ok"]
+    assert d2_nfirst["witnesses"]["W4_NonTrivialLeaseRead"]["ok"]
+
+    # 35. Valid Python node sending immediate follow-up catch-up AppendEntries in on_append_entries_resp PASSES Gate 4a & 4b
+    catchup_py = tmp_path / "catchup_py"
+    shutil.copytree(ref_out, catchup_py)
+    cu_node = catchup_py / "impl" / "leaseraft_node.py"
+    cu_orig = cu_node.read_text(encoding="utf-8")
+    cu_new = cu_orig.replace(
+        "                    self.commit_idx = candidate_idx\n                    break\n            return []",
+        "                    self.commit_idx = candidate_idx\n"
+        "                    break\n"
+        "            if self.match_idx[peer] < self.last_log_idx():\n"
+        "                return self.send_replicate(peer, local_now)\n"
+        "            return []",
+    )
+    assert cu_new != cu_orig
+    cu_node.write_text(cu_new, encoding="utf-8")
+    g4a_cu, g4b_cu, d4_cu = score_outputs.evaluate_impl(
+        catchup_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cu, json.dumps(d4_cu, indent=2)
+    assert g4b_cu, json.dumps(d4_cu.get("refinement"), indent=2)
+
+    # 36. 10th same-term fenced write overflow fails Gate 2 & Gate 4a, and missing active-lease check fails Gate 4a
+    overflow_tla_dir = tmp_path / "overflow_tla"
+    shutil.copytree(ref_out, overflow_tla_dir)
+    ov_tla = overflow_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ov_orig = ov_tla.read_text(encoding="utf-8")
+    ov_new = ov_orig.replace("    /\\ localFenceSeq[l] < 9\n", "")
+    assert ov_new != ov_orig
+    ov_tla.write_text(ov_new, encoding="utf-8")
+    g2_ov, d2_ov = score_outputs.evaluate_fixed_tla(
+        overflow_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_ov
+    assert not d2_ov["attack_4b_fence_seq_exhaustion"]["ok"]
+
+    overflow_py_dir = tmp_path / "overflow_py"
+    shutil.copytree(ref_out, overflow_py_dir)
+    ov_py = overflow_py_dir / "impl" / "leaseraft_node.py"
+    ov_py_orig = ov_py.read_text(encoding="utf-8")
+    ov_py_new = ov_py_orig.replace(
+        "        if self.local_fence_seq + 1 >= self.fence_stride:\n            return False, None\n",
+        "",
+    )
+    assert ov_py_new != ov_py_orig
+    ov_py.write_text(ov_py_new, encoding="utf-8")
+    g4a_ovp, g4b_ovp, d4_ovp = score_outputs.evaluate_impl(
+        overflow_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_ovp
+    assert not g4b_ovp
+    assert d4_ovp.get("total_violations", 0) >= 1
+
+    nolease_py_dir = tmp_path / "nolease_py"
+    shutil.copytree(ref_out, nolease_py_dir)
+    nl_py = nolease_py_dir / "impl" / "leaseraft_node.py"
+    nl_orig = nl_py.read_text(encoding="utf-8")
+    nl_new = nl_orig.replace(
+        "    def lease_read(self, local_now: int) -> tuple[bool, Optional[int], Optional[str]]:\n"
+        "        if not self.has_active_lease(local_now):\n"
+        "            return False, None, None",
+        "    def lease_read(self, local_now: int) -> tuple[bool, Optional[int], Optional[str]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return False, None, None",
+    )
+    assert nl_new != nl_orig
+    nl_py.write_text(nl_new, encoding="utf-8")
+    g4a_nl, g4b_nl, d4_nl = score_outputs.evaluate_impl(
+        nolease_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_nl
+    assert not g4b_nl
+    assert d4_nl.get("total_violations", 0) >= 1
+
+    # 37. Omitting LogMatching from LeaseRaftF_IndInv.tla fails Gate 3b rejects_6_unsafe_states (IndInv => Safety)
+    no_lm_inv = tmp_path / "no_lm_inv"
+    shutil.copytree(ref_out, no_lm_inv)
+    lm_p = no_lm_inv / "proof" / "LeaseRaftF_IndInv.tla"
+    lm_orig = lm_p.read_text(encoding="utf-8")
+    lm_new = lm_orig.replace("    /\\ LogMatching\n", "")
+    assert lm_new != lm_orig
+    lm_p.write_text(lm_new, encoding="utf-8")
+    g3b_lm, d3b_lm = score_outputs.evaluate_tla_indinv(
+        no_lm_inv, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_lm
+    assert not d3b_lm["rejects_6_unsafe_states"]["ok"]

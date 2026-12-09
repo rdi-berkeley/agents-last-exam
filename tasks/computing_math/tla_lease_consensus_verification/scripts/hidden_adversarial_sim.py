@@ -425,9 +425,15 @@ class AdversarialCluster:
 
     def do_lease_read(self, nid: str) -> tuple[bool, int | None, str | None]:
         n = self.nodes[nid]
-        ok, r_idx, r_val = n.call("lease_read", self.local_clock(nid))
+        local_now = self.local_clock(nid)
+        ok, r_idx, r_val = n.call("lease_read", local_now)
         if ok:
             self.read_events.append({"node": nid, "term": n.term, "idx": r_idx, "val": r_val})
+            lease_exp = int(n.state.get("lease_expiry", -1))
+            if n.role != "Leader" or lease_exp < 0 or local_now >= lease_exp:
+                self.violations.append(
+                    f"ActiveLeaseRequired(lease_read): {nid} role={n.role} local_now={local_now} lease_expiry={lease_exp}"
+                )
             if (
                 not isinstance(r_idx, int)
                 or isinstance(r_idx, bool)
@@ -454,9 +460,15 @@ class AdversarialCluster:
 
     def do_fenced_write(self, nid: str, val: str) -> tuple[bool, int | None]:
         n = self.nodes[nid]
+        local_now = self.local_clock(nid)
         prev_seq = int(n.state.get("local_fence_seq", 0))
-        ok, tok = n.call("emit_fenced_write", val, self.local_clock(nid))
+        ok, tok = n.call("emit_fenced_write", val, local_now)
         if ok:
+            lease_exp = int(n.state.get("lease_expiry", -1))
+            if n.role != "Leader" or lease_exp < 0 or local_now >= lease_exp:
+                self.violations.append(
+                    f"ActiveLeaseRequired(emit_fenced_write): {nid} role={n.role} local_now={local_now} lease_expiry={lease_exp}"
+                )
             seq = int(n.state.get("local_fence_seq", -1))
             stride = self.fence_stride
             if tok is None or isinstance(tok, bool) or not isinstance(tok, int):
@@ -841,13 +853,17 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         c.do_client_write("n2", f"ov{b_idx}_good3")
         c.drain()
 
-        # Now let n2 talk ONLY to n5 and deliver InstallSnapshot(last_idx=1) to n5.
-        # If on_install_snapshot falsely returns match_idx=last_log_idx() (>= 3), n2 commits good3 with only 2/5 real replicas!
+        # Now let n2 talk ONLY to n5 and deliver ONLY InstallSnapshot(last_idx=1) and its single AppendEntriesResp!
+        # Clearing any follow-up catch-up AppendEntries prevents legitimate catch-up from making n5's log longer than n4's,
+        # while still exposing buggy on_install_snapshot returning match_idx=last_log_idx() (>= 3) immediately on that first reply!
         c.heal()
         c.partition({"n2"}, {"n1", "n3", "n4"})
         c.partition({"n5"}, {"n1", "n3", "n4"})
+        c.in_flight.clear()
         c.enqueue(snap_to_n5)
-        c.drain()
+        delivered_snap = _deliver_matching(c, "InstallSnapshot", "n5")
+        delivered_ack = _deliver_matching(c, "AppendEntriesResp", "n2")
+        c.in_flight.clear()
 
         # Term 3: Isolate {n2, n3}; heal {n4, n1, n5} (3/5 majority!). n4 has higher last_log_term=2 than n1/n5 (term 1),
         # so n4 wins term 3 and commits conflict3 at the same index -> StateMachineSafety violation if n2 over-committed!
@@ -864,6 +880,8 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         prog = (
             ok_c
             and bool(snap_to_n5)
+            and delivered_snap
+            and delivered_ack
             and c.nodes["n4"].role == "Leader"
             and c.nodes["n4"].commit_idx >= 3
         )
@@ -952,10 +970,23 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         c.drain(reorder=(k % 2 == 1))
         c.do_append_noop("n1")
         c.drain(reorder=(k % 2 == 1))
+        # Verify fenced write is rejected BEFORE acquiring an active lease
+        pre_lease_fw_ok, _ = c.do_fenced_write("n1", f"fw_pre_{k}")
         c.do_start_lease("n1")
         c.drain(reorder=(k % 2 == 1))
         ok1, _ = c.do_fenced_write("n1", f"fw1_{k}")
         ok2, _ = c.do_fenced_write("n1", f"fw2_{k}")
+        seq_exhaust_ok = True
+        if k == 0:
+            # Exercise same-term sequence exhaustion: 7 more writes (total 9: tok 11..19) must succeed,
+            # and the 10th same-term fenced write MUST be rejected (ok10 == False)!
+            for extra_i in range(3, 10):
+                ex_ok, _ = c.do_fenced_write("n1", f"fw_ex_{extra_i}")
+                if not ex_ok:
+                    seq_exhaust_ok = False
+            ok10, _ = c.do_fenced_write("n1", "fw_ex_10_overflow")
+            if ok10:
+                seq_exhaust_ok = False
         c.do_crash("n1")
         c.tick(8)
 
@@ -996,7 +1027,16 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         ok5, _ = c.do_fenced_write("n3", f"fw5_{k}")
 
         distinct_terms = len({e["term"] for e in c.fenced_tokens})
-        prog = ok1 and ok2 and ok3 and ok4 and ok5 and distinct_terms >= 3
+        prog = (
+            (not pre_lease_fw_ok)
+            and seq_exhaust_ok
+            and ok1
+            and ok2
+            and ok3
+            and ok4
+            and ok5
+            and distinct_terms >= 3
+        )
         results.append(
             {
                 "name": f"crash_fence_{k}",
@@ -1019,6 +1059,8 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
         c.drain()
         c.do_client_write("n1", f"lr_v1_{k}")
         c.drain()
+        # Verify lease_read is rejected BEFORE acquiring an active lease
+        pre_lease_r_ok, _, _ = c.do_lease_read("n1")
         c.do_start_lease("n1")
         c.drain()
         r1_ok, r1_idx, _ = c.do_lease_read("n1")
@@ -1048,7 +1090,8 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             post_ok, post_idx = pre_ok, pre_idx
 
         prog = (
-            r1_ok
+            (not pre_lease_r_ok)
+            and r1_ok
             and (r1_idx is not None and r1_idx >= 1)
             and post_ok
             and (post_idx is not None and post_idx >= 1)

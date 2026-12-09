@@ -847,6 +847,81 @@ NotW6_MultiTermFencingWrites ==
 ========================================================================
 """
 
+EVAL_COMMIT_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalCommitWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE cmPc
+cmVars == <<evalVars, cmPc>>
+
+CMInit == EvalInit /\ cmPc = 0
+
+\* Supports BOTH direct ClientWrite (cmPc 3->10..15) AND noop-first leaders (cmPc 3->4..9->10..15).
+\* Every step is conjoined with submitted Next.
+CMNext ==
+    \/ (cmPc = 0  /\ cmPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 1  /\ cmPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 2  /\ cmPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch A: noop-first (commit idx 1 noop, then client writes v1 at idx 2 and v2 at idx 3)
+    \/ (cmPc = 3  /\ cmPc' = 4  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 4  /\ cmPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 5  /\ cmPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 6  /\ cmPc' = 7  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 7  /\ cmPc' = 8  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 8  /\ cmPc' = 9  /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 9  /\ cmPc' = 10 /\ ClientWrite("n1", "v2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 10 /\ cmPc' = 11 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 11 /\ cmPc' = 12 /\ AdvanceCommit("n1", 3) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch B: direct client writes (v1 at idx 1, v2 at idx 2)
+    \/ (cmPc = 3  /\ cmPc' = 20 /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 20 /\ cmPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 21 /\ cmPc' = 22 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 22 /\ cmPc' = 23 /\ ClientWrite("n1", "v2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 23 /\ cmPc' = 24 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 24 /\ cmPc' = 25 /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+CMSpec == CMInit /\ [][CMNext]_cmVars
+
+========================================================================
+"""
+
+EVAL_READ_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalReadWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE rdPc
+rdVars == <<evalVars, rdPc>>
+
+RDInit == EvalInit /\ rdPc = 0
+
+\* Supports BOTH direct ClientWrite (idx 1) AND noop-first (idx 1 noop, idx 2 v1),
+\* followed by lease acquisition and a linearizable LeaseRead returning v1 \in Values.
+RDNext ==
+    \/ (rdPc = 0  /\ rdPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 1  /\ rdPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 2  /\ rdPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch A: noop-first (idx 1 noop, idx 2 v1)
+    \/ (rdPc = 3  /\ rdPc' = 4  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 4  /\ rdPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 5  /\ rdPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 6  /\ rdPc' = 7  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 7  /\ rdPc' = 8  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 8  /\ rdPc' = 10 /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch B: direct client write (idx 1 v1)
+    \/ (rdPc = 3  /\ rdPc' = 20 /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 20 /\ rdPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 21 /\ rdPc' = 10 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Lease acquisition + LeaseRead on committed client value v1
+    \/ (rdPc = 10 /\ rdPc' = 11 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 11 /\ rdPc' = 12 /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 12 /\ rdPc' = 13 /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 13 /\ rdPc' = 14 /\ LeaseRead("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+RDSpec == RDInit /\ [][RDNext]_rdVars
+
+========================================================================
+"""
+
 EVAL_SNAP_WITNESS_WRAPPER = r"""
 --------------------------- MODULE EvalSnapWitness ---------------------------
 EXTENDS LeaseRaftF_fixed
@@ -978,6 +1053,8 @@ def evaluate_fixed_tla(
         (wdir / "LeaseRaftF_fixed.tla").write_text(tla_src, encoding="utf-8")
         (wdir / "LeaseRaftF_fixed.cfg").write_text(cfg_src, encoding="utf-8")
         (wdir / "EvalFixed.tla").write_text(EVAL_FIXED_WRAPPER, encoding="utf-8")
+        (wdir / "EvalCommitWitness.tla").write_text(EVAL_COMMIT_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalReadWitness.tla").write_text(EVAL_READ_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalSnapWitness.tla").write_text(EVAL_SNAP_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalCrashWitness.tla").write_text(EVAL_CRASH_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalFenceWitness.tla").write_text(EVAL_FENCE_WITNESS_WRAPPER, encoding="utf-8")
@@ -1163,6 +1240,28 @@ def evaluate_fixed_tla(
                 ("StartLeaseRound", {"l": "n1", "now": 7}),
                 ("GrantLease", {"f": "n2", "l": "n1", "now": 7}),
                 ("ConfirmLease", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+            ],
+            # Same-term fencing sequence exhaustion probe: 10th EmitFencedWrite in term 1 must be blocked (1..9 only!)
+            "attack_4b_fence_seq_exhaustion": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoop", {"l": "n1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
                 ("EmitFencedWrite", {"l": "n1"}),
             ],
             "attack_5_stale_lease_read": [
@@ -1391,12 +1490,13 @@ def evaluate_fixed_tla(
                 atk_time_cfg = "  MaxClock = 16\n  MaxDrift = 2\n  LeaseDur = 10\n"
             else:
                 atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"
+            atk_max_fence = 10 if atk_name == "attack_4b_fence_seq_exhaustion" else 2
             atk_cfg = (
                 "SPECIFICATION AtkSpec\n"
                 f'CONSTANTS\n  Nodes = {atk_nodes}\n  Values = {{"v1", "v2"}}\n'
                 "  MaxTerm = 4\n  MaxLogLen = 2\n"
                 + atk_time_cfg
-                + "  MaxFenceWrites = 2\n  MaxReads = 2\n"
+                + f"  MaxFenceWrites = {atk_max_fence}\n  MaxReads = 2\n"
                 + safety_invs
             )
             safety_jobs.append((atk_name, f"{mod_name}.tla", atk_cfg, []))
@@ -1425,7 +1525,7 @@ def evaluate_fixed_tla(
 
         ok_safety_all = ok_cfg and all(results[j[0]]["ok"] for j in safety_jobs)
 
-        # 3. 6 Hardened Reachability Witnesses (including EvalSnapWitness for W3 & distinct values for W2!)
+        # 3. 6 Hardened Reachability Witnesses (including noop-first-compatible EvalCommitWitness W2 & EvalReadWitness W4!)
         witness_specs = [
             (
                 "W1_MultiTermElection",
@@ -1438,11 +1538,11 @@ def evaluate_fixed_tla(
             ),
             (
                 "W2_CommitClientValues",
-                "EvalFixed.tla",
+                "EvalCommitWitness.tla",
                 "NotW2_CommitClientValues",
-                "MaxTerm = 1\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
-                "CONSTRAINT NoLeaseConstraint\n",
-                ["-simulate", "num=2000", "-depth", "16", "-seed", "22"],
+                "MaxTerm = 1\n  MaxLogLen = 3\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "",
+                [],
                 True,
             ),
             (
@@ -1456,11 +1556,11 @@ def evaluate_fixed_tla(
             ),
             (
                 "W4_NonTrivialLeaseRead",
-                "EvalFixed.tla",
+                "EvalReadWitness.tla",
                 "NotW4_NonTrivialLeaseRead",
-                "MaxTerm = 1\n  MaxLogLen = 1\n  MaxClock = 2\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 1\n",
+                "MaxTerm = 1\n  MaxLogLen = 2\n  MaxClock = 2\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 1\n",
                 "",
-                ["-simulate", "num=2000", "-depth", "20", "-seed", "44"],
+                [],
                 False,
             ),
             (
@@ -1492,7 +1592,11 @@ def evaluate_fixed_tla(
             extra_flags: list[str],
             two_vals: bool,
         ):
-            if mod_file == "EvalCrashWitness.tla":
+            if mod_file == "EvalCommitWitness.tla":
+                spec_kw = "SPECIFICATION CMSpec\n"
+            elif mod_file == "EvalReadWitness.tla":
+                spec_kw = "SPECIFICATION RDSpec\n"
+            elif mod_file == "EvalCrashWitness.tla":
                 spec_kw = "SPECIFICATION CWSpec\n"
             elif mod_file == "EvalSnapWitness.tla":
                 spec_kw = "SPECIFICATION SWSpec\n"
@@ -1507,7 +1611,13 @@ def evaluate_fixed_tla(
             use_strings = (
                 ("-simulate" in extra_flags)
                 or mod_file
-                in ("EvalCrashWitness.tla", "EvalSnapWitness.tla", "EvalFenceWitness.tla")
+                in (
+                    "EvalCommitWitness.tla",
+                    "EvalReadWitness.tla",
+                    "EvalCrashWitness.tla",
+                    "EvalSnapWitness.tla",
+                    "EvalFenceWitness.tla",
+                )
                 or mod_file.startswith("Atk_")
             )
             if use_strings:
@@ -1865,7 +1975,152 @@ CTIStates ==
     \/ CTI_7_LeaderCompletenessViolation
 
 RejectsAllCTIs == ~IndInv
+UnsafeStatesAreUnsafe == ~EvalSafetyAll
 NoNext == UNCHANGED vars
+
+\* 6 explicit UNSAFE states (one violating each conjunct of EvalSafetyAll) to test IndInv => EvalSafetyAll non-vacuously!
+Unsafe_1_TwoLeadersSameTerm ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "n2"]
+    /\ role = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n3"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_2_LogMatchingConflict ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |->
+                IF n = "n1" THEN <<[term |-> 1, val |-> "v1"], [term |-> 1, val |-> "v1"]>>
+                ELSE IF n = "n2" THEN <<[term |-> 1, val |-> "v2"], [term |-> 1, val |-> "v1"]>>
+                ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_3_StateMachineConflict ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<[term |-> 1, val |-> "v1"]>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 1]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"], [idx |-> 1, val |-> "v2"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_4_SnapshotValueMismatch ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> IF n = "n1" THEN <<[term |-> 1, val |-> "v1"]>> ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapTerm = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapVal = [n \in Nodes |-> IF n = "n2" THEN "v2" ELSE "none"]
+    /\ commitIdx = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 1 ELSE 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_5_OverlappingActiveLeases ==
+    /\ term = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 2]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "n2"]
+    /\ role = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 2]
+    /\ leasePromiseUntil = [n \in Nodes |-> 6]
+    /\ leaseReqStart = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 1 ELSE -1]
+    /\ leaseAcks = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ leaseExpiry = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 2 ELSE -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_6_FencingTokenRegression ==
+    /\ term = [n \in Nodes |-> 2]
+    /\ votedFor = [n \in Nodes |-> "n2"]
+    /\ role = [n \in Nodes |-> IF n = "n2" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> IF n = "n2" THEN 2 ELSE 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<[tok |-> 21, node |-> "n2", term |-> 2], [tok |-> 12, node |-> "n1", term |-> 1]>>
+    /\ readLog = <<>>
+
+UnsafeStates ==
+    \/ Unsafe_1_TwoLeadersSameTerm
+    \/ Unsafe_2_LogMatchingConflict
+    \/ Unsafe_3_StateMachineConflict
+    \/ Unsafe_4_SnapshotValueMismatch
+    \/ Unsafe_5_OverlappingActiveLeases
+    \/ Unsafe_6_FencingTokenRegression
 
 ========================================================================
 """
@@ -1956,6 +2211,24 @@ def evaluate_tla_indinv(
         )
         ok_cti = rc3 == 0 and "Model checking completed. No error has been found." in out3
         res["rejects_7_ctis"] = {"ok": ok_cti, "rc": rc3, "tail": out3.splitlines()[-4:]}
+
+        cfg_unsafe = (
+            "INIT UnsafeStates\nNEXT NoNext\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 7\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 1\n"
+            "INVARIANT UnsafeStatesAreUnsafe\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "unsafe.cfg").write_text(cfg_unsafe, encoding="utf-8")
+        rc_un, out_un = _run_tlc(
+            wdir, "EvalIndInv.tla", "unsafe.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+        )
+        ok_unsafe = rc_un == 0 and "Model checking completed. No error has been found." in out_un
+        res["rejects_6_unsafe_states"] = {
+            "ok": ok_unsafe,
+            "rc": rc_un,
+            "tail": out_un.splitlines()[-4:],
+        }
 
         # Deterministic Gate 3b regression: Candidate n3 compacts committed idx 1 while n1 holds an active term-1 lease;
         # installing any resulting snapMsg on n2 must NOT violate IndInv (LeasePromiseSoundness)!
@@ -2080,7 +2353,9 @@ def evaluate_tla_indinv(
         ok_sim5 = rc_sim5 == 0 and "Error:" not in out_sim5
         res["five_node_sim_preserves_indinv"] = {"ok": ok_sim5, "rc": rc_sim5}
 
-    return bool(ok_init and ok_bfs and ok_sim and ok_cti and ok_reg and ok_reg5 and ok_sim5), res
+    return bool(
+        ok_init and ok_bfs and ok_sim and ok_cti and ok_unsafe and ok_reg and ok_reg5 and ok_sim5
+    ), res
 
 
 # ---------------------------------------------------------------------------
