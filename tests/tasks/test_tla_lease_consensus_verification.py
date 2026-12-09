@@ -740,3 +740,101 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4a_ur
     assert not g4b_ur
     assert d4_ur.get("total_violations", 0) >= 1
+
+    # 30. Valid Python node auto-appending a noop on leader election PASSES Gate 4a (50/50) and Gate 4b (TLC refinement)
+    autonoop_py = tmp_path / "autonoop_py"
+    shutil.copytree(ref_out, autonoop_py)
+    an_node = autonoop_py / "impl" / "leaseraft_node.py"
+    an_node.write_text(
+        an_node.read_text(encoding="utf-8").replace(
+            "                self.next_idx = {n: last_idx + 1 for n in self.all_nodes}\n        return []",
+            "                self.next_idx = {n: last_idx + 1 for n in self.all_nodes}\n"
+            "                _, msgs = self.append_noop(local_now)\n"
+            "                return msgs\n"
+            "        return []",
+        ),
+        encoding="utf-8",
+    )
+    g4a_an, g4b_an, d4_an = score_outputs.evaluate_impl(
+        autonoop_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_an, json.dumps(d4_an, indent=2)
+    assert g4b_an, json.dumps(d4_an.get("refinement"), indent=2)
+
+    # 31. Hardcoded 4-tick lease margin (ignoring MaxDrift scaling) fails Gate 2 MaxDrift=2 probe attack_2d_drift2_skew
+    fixed4_dir = tmp_path / "fixed4_tla"
+    shutil.copytree(ref_out, fixed4_dir)
+    f4_tla = fixed4_dir / "spec" / "LeaseRaftF_fixed.tla"
+    f4_tla.write_text(
+        f4_tla.read_text(encoding="utf-8").replace("4 * MaxDrift", "4"),
+        encoding="utf-8",
+    )
+    g2_f4, d2_f4 = score_outputs.evaluate_fixed_tla(fixed4_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_f4
+    assert not d2_f4["attack_2d_drift2_skew"]["ok"]
+
+    # 32. Resetting localFenceSeq on CrashRestart fails Gate 2 (StepFenceContract) AND Gate 4a (FenceSeqCrashPersistence)
+    reset_f_tla_dir = tmp_path / "reset_f_tla"
+    shutil.copytree(ref_out, reset_f_tla_dir)
+    rf_tla = reset_f_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    rf_tla_orig = rf_tla.read_text(encoding="utf-8")
+    rf_tla_new = rf_tla_orig.replace(
+        "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, snapMsgs,\n"
+        "                   realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   localFenceSeq, committedHistory, fencedLog, readLog>>",
+        "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+        "    /\\ localFenceSeq' = [localFenceSeq EXCEPT ![n] = 0]\n"
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, snapMsgs,\n"
+        "                   realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   committedHistory, fencedLog, readLog>>",
+    )
+    assert rf_tla_new != rf_tla_orig
+    rf_tla.write_text(rf_tla_new, encoding="utf-8")
+    g2_rf, d2_rf = score_outputs.evaluate_fixed_tla(
+        reset_f_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_rf
+    assert not d2_rf["attack_4_crash_fencing"]["ok"]
+
+    reset_f_py_dir = tmp_path / "reset_f_py"
+    shutil.copytree(ref_out, reset_f_py_dir)
+    rf_py = reset_f_py_dir / "impl" / "leaseraft_node.py"
+    rf_py_orig = rf_py.read_text(encoding="utf-8")
+    rf_py_new = rf_py_orig.replace(
+        "        self.lease_acks = set()\n        self.lease_expiry = -1\n\n    def snapshot_state",
+        "        self.lease_acks = set()\n        self.lease_expiry = -1\n        self.local_fence_seq = 0\n\n    def snapshot_state",
+    )
+    assert rf_py_new != rf_py_orig
+    rf_py.write_text(rf_py_new, encoding="utf-8")
+    g4a_rf, g4b_rf, d4_rf = score_outputs.evaluate_impl(
+        reset_f_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_rf
+    assert not g4b_rf
+    assert d4_rf.get("total_violations", 0) >= 10
+
+    # 33. Crippled spec blocking AdvanceCommit in term >= 2 (relying only on inherited commitIdx) fails hardened W5
+    no_postcrash_commit = tmp_path / "no_postcrash_commit"
+    shutil.copytree(ref_out, no_postcrash_commit)
+    npc_tla = no_postcrash_commit / "spec" / "LeaseRaftF_fixed.tla"
+    npc_tla.write_text(
+        npc_tla.read_text(encoding="utf-8").replace(
+            'AdvanceCommit(l, idx) ==\n    /\\ role[l] = "Leader"',
+            'AdvanceCommit(l, idx) ==\n    /\\ role[l] = "Leader"\n    /\\ term[l] = 1',
+        ),
+        encoding="utf-8",
+    )
+    g2_npc, d2_npc = score_outputs.evaluate_fixed_tla(
+        no_postcrash_commit, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_npc
+    assert not d2_npc["witnesses"]["W5_CrashRecoveryViewChange"]["ok"]

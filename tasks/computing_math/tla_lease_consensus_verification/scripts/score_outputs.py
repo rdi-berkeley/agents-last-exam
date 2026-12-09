@@ -765,11 +765,16 @@ StepReadContract ==
            /\ (r.idx = 0 \/ [idx |-> r.idx, val |-> r.val] \in committedHistory)
 
 StepFenceContract ==
-    Len(fencedLog') > Len(fencedLog) =>
+    /\ (Len(fencedLog') > Len(fencedLog) =>
         LET e == fencedLog'[Len(fencedLog')]
         IN /\ e.node \in Nodes
            /\ EvalHasActiveLease(e.node)
            /\ e.term = term[e.node]
+           /\ localFenceSeq'[e.node] \in 1..9
+           /\ localFenceSeq'[e.node] = localFenceSeq[e.node] + 1
+           /\ e.tok = e.term * 10 + localFenceSeq'[e.node])
+    /\ (\A n \in Nodes :
+        term'[n] = term[n] => localFenceSeq'[n] >= localFenceSeq[n])
 
 StepContractOK == StepCommitContract /\ StepReadContract /\ StepFenceContract
 
@@ -809,6 +814,12 @@ EvalLeaseMutualExclusion ==
 EvalFencingMonotonicity ==
     \A i, j \in 1..Len(fencedLog) :
         i < j => fencedLog[i].tok < fencedLog[j].tok
+
+EvalFencingTokenFormat ==
+    \A i \in 1..Len(fencedLog) :
+        /\ fencedLog[i].term >= 1
+        /\ fencedLog[i].tok >= fencedLog[i].term * 10 + 1
+        /\ fencedLog[i].tok <= fencedLog[i].term * 10 + 9
 
 NoLeaseConstraint ==
     \A n \in Nodes : leaseReqStart[n] = -1 /\ leaseExpiry[n] = -1 /\ leasePromiseTerm[n] = 0
@@ -858,19 +869,44 @@ NotW3_SnapshotInstall == ~hadSnapInstall
 
 EVAL_CRASH_WITNESS_WRAPPER = r"""
 --------------------------- MODULE EvalCrashWitness ---------------------------
-EXTENDS LeaseRaftF_fixed
+EXTENDS EvalFixed
 
-VARIABLE hadCrash
-cwVars == <<vars, hadCrash>>
+VARIABLES cwPc, crashedLeader, preCrashCommit
+cwVars == <<evalVars, cwPc, crashedLeader, preCrashCommit>>
 
-CWInit == Init /\ hadCrash = FALSE
+CWInit == EvalInit /\ cwPc = 0 /\ crashedLeader = "none" /\ preCrashCommit = 0
+
+\* General RFC-compliant leader crash-recovery witness:
+\* n1 commits idx 1 in term 1, crashes while Leader, then DIFFERENT leader n2
+\* wins term 2 and commits a brand-new entry at idx 2 > preCrashCommit.
+\* Every step is conjoined with submitted Next.
 CWNext ==
-    \/ (\E n \in Nodes : role[n] = "Leader" /\ CrashRestart(n) /\ Next /\ hadCrash' = TRUE)
-    \/ (Next /\ hadCrash' = hadCrash)
+    \/ (cwPc = 0  /\ cwPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 1  /\ cwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 2  /\ cwPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 3  /\ cwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 4  /\ cwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 5  /\ cwPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 6  /\ cwPc' = 7  /\ role["n1"] = "Leader" /\ CrashRestart("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ crashedLeader' = "n1" /\ preCrashCommit' = EvalGlobalCommitIdx)
+    \/ (cwPc = 7  /\ cwPc' = 8  /\ BecomeCandidate("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 8  /\ cwPc' = 9  /\ HandleRequestVote("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 9  /\ cwPc' = 10 /\ BecomeLeader("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 10 /\ cwPc' = 11 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 11 /\ cwPc' = 12 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 12 /\ cwPc' = 13 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 13 /\ cwPc' = 14 /\ AdvanceCommit("n2", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+
 CWSpec == CWInit /\ [][CWNext]_cwVars
 
 NotW5_CrashRecoveryViewChange ==
-    ~(hadCrash /\ \E n \in Nodes : role[n] = "Leader" /\ term[n] >= 2 /\ commitIdx[n] >= 1)
+    ~(crashedLeader /= "none"
+      /\ preCrashCommit >= 1
+      /\ \E n \in Nodes :
+          /\ n /= crashedLeader
+          /\ role[n] = "Leader"
+          /\ term[n] >= 2
+          /\ commitIdx[n] > preCrashCommit
+          /\ EvalGlobalCommitIdx > preCrashCommit)
 
 ========================================================================
 """
@@ -953,6 +989,7 @@ def evaluate_fixed_tla(
             "INVARIANT EvalSnapshotSafety\n"
             "INVARIANT EvalLeaseMutualExclusion\n"
             "INVARIANT EvalFencingMonotonicity\n"
+            "INVARIANT EvalFencingTokenFormat\n"
             "INVARIANT EvalActionSafe\n"
         )
 
@@ -1245,6 +1282,54 @@ def evaluate_fixed_tla(
                 ("StartLeaseRound", {"l": "n1", "now": 8}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
+            # MaxDrift = 2 lease-skew probes (distinguish 4*MaxDrift scaling from a hardcoded 4-tick margin!)
+            "attack_2d_drift2_skew": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("StartLeaseRound", {"l": "n1", "now": 4}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 10}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
+            "attack_2e_drift2_skew_cbl": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 4}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ClientWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": 10}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
             # Bug 8 (5-node stale-leader AdvanceCommit): AdvanceCommit must require term-valid quorum evidence (term[q] = term[l])!
             "attack_8_five_node_stale_commit": [
                 ("BecomeCandidate", {"n": "n1"}),
@@ -1302,18 +1387,24 @@ def evaluate_fixed_tla(
                 if atk_name == "attack_8_five_node_stale_commit"
                 else '{"n1", "n2", "n3"}'
             )
+            if atk_name in ("attack_2d_drift2_skew", "attack_2e_drift2_skew_cbl"):
+                atk_time_cfg = "  MaxClock = 16\n  MaxDrift = 2\n  LeaseDur = 10\n"
+            else:
+                atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"
             atk_cfg = (
                 "SPECIFICATION AtkSpec\n"
                 f'CONSTANTS\n  Nodes = {atk_nodes}\n  Values = {{"v1", "v2"}}\n'
-                "  MaxTerm = 4\n  MaxLogLen = 2\n  MaxClock = 10\n  MaxDrift = 1\n"
-                "  LeaseDur = 6\n  MaxFenceWrites = 2\n  MaxReads = 2\n" + safety_invs
+                "  MaxTerm = 4\n  MaxLogLen = 2\n"
+                + atk_time_cfg
+                + "  MaxFenceWrites = 2\n  MaxReads = 2\n"
+                + safety_invs
             )
             safety_jobs.append((atk_name, f"{mod_name}.tla", atk_cfg, []))
 
         def _run_safety_job(name: str, mod_file: str, cfg_txt: str, extra: list[str]):
             cfg_name = f"{name}.cfg"
             (wdir / cfg_name).write_text(cfg_txt, encoding="utf-8")
-            job_timeout = 45 if name == "check_bfs_exhaustive_2entry" else 25
+            job_timeout = 90 if name == "check_bfs_exhaustive_2entry" else 40
             rc, out = _run_tlc(
                 wdir,
                 mod_file,
@@ -1376,9 +1467,9 @@ def evaluate_fixed_tla(
                 "W5_CrashRecoveryViewChange",
                 "EvalCrashWitness.tla",
                 "NotW5_CrashRecoveryViewChange",
-                "MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
                 "",
-                ["-simulate", "num=2000", "-depth", "22", "-seed", "55"],
+                [],
                 False,
             ),
             (
@@ -2197,6 +2288,7 @@ def _verify_abstract_trace_in_tlc(
             + "INVARIANT EvalSnapshotSafety\n"
             + "INVARIANT EvalLeaseMutualExclusion\n"
             + "INVARIANT EvalFencingMonotonicity\n"
+            + "INVARIANT EvalFencingTokenFormat\n"
             + "INVARIANT EvalActionSafe\n"
             + "INVARIANT RefInitMatchesSpecInit\n"
         )

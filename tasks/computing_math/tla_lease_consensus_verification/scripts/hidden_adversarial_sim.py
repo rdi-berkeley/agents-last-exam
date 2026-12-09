@@ -454,11 +454,22 @@ class AdversarialCluster:
 
     def do_fenced_write(self, nid: str, val: str) -> tuple[bool, int | None]:
         n = self.nodes[nid]
+        prev_seq = int(n.state.get("local_fence_seq", 0))
         ok, tok = n.call("emit_fenced_write", val, self.local_clock(nid))
         if ok:
-            if tok is None or not isinstance(tok, int):
+            seq = int(n.state.get("local_fence_seq", -1))
+            stride = self.fence_stride
+            if tok is None or isinstance(tok, bool) or not isinstance(tok, int):
                 self.violations.append(f"FencingMonotonicity: non-int {tok!r}")
             else:
+                if seq < 1 or seq >= stride or seq != prev_seq + 1:
+                    self.violations.append(
+                        f"FencingTokenFormat: {nid} invalid seq={seq} (prev={prev_seq}, stride={stride})"
+                    )
+                if n.term < 1 or tok != n.term * stride + seq:
+                    self.violations.append(
+                        f"FencingTokenFormat: {nid} tok={tok} != term({n.term})*{stride}+seq({seq})"
+                    )
                 if self.fenced_tokens and tok <= self.fenced_tokens[-1]["tok"]:
                     self.violations.append(
                         f"FencingMonotonicity: {tok} <= {self.fenced_tokens[-1]['tok']}"
@@ -470,7 +481,13 @@ class AdversarialCluster:
     def do_crash(self, nid: str) -> None:
         n = self.nodes[nid]
         pc, ps = n.commit_idx, n.snap_idx
+        prev_term = n.term
+        prev_seq = int(n.state.get("local_fence_seq", 0))
         n.call("crash_restart")
+        if n.term == prev_term and int(n.state.get("local_fence_seq", 0)) < prev_seq:
+            self.violations.append(
+                f"FenceSeqCrashPersistence: {nid} term={n.term} seq {prev_seq}->{n.state.get('local_fence_seq')}"
+            )
         self._update_commits(nid, pc, ps, is_crash=True)
         self.check_invariants("crash_restart")
 
@@ -559,41 +576,50 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
         c2.drain()
         c2.do_client_write("n1", f"base_{k}")
         c2.drain()
-        # Propagate commit_idx=1 to n2
+        # Propagate committed prefix to n2 and derive base_idx dynamically (compatible with auto-noop leaders!)
         c2.enqueue(c2.nodes["n1"].call("send_replicate", "n2", c2.local_clock("n1")))
         c2.drain()
-        # Now isolate n2 with n1? No: n2 wins term 2? Wait: let n1 write uncommitted (1, bad) locally on n1 ONLY!
+        base_idx = c2.nodes["n2"].commit_idx
+        base_term = c2.nodes["n2"].log_term(base_idx)
+        # Partition n1 away and let n1 write uncommitted conflicting suffix locally at base_idx + 1
         c2.heal()
         c2.partition({"n1"}, {"n2", "n3"})
         c2.do_client_write("n1", f"bad_suffix_{k}")
         c2.in_flight.clear()
-        # Meanwhile n2 wins term 2 with {n2, n3}, writes (2, good2) at idx 2, commits idx 2 on {n2, n3}!
+        # Meanwhile n2 wins term 2 with {n2, n3} (may auto-append a noop!), then commits good2_{k} at good_idx
         c2.do_start_election("n2")
         c2.drain()
         c2.do_client_write("n2", f"good2_{k}")
         c2.drain()
-        # CRITICAL RAFT §5.3 TRAP: Heal n1! n2 sends an EMPTY HEARTBEAT (prev_idx=1, prev_term=1, entries=[], leader_commit=2) to n1!
-        # n1 STILL has conflicting uncommitted entry (1, bad_suffix) at idx 2!
-        # A buggy node doing commit_idx = min(leader_commit, last_log_idx()) IMMEDIATELY commits (1, bad_suffix) -> StateMachineSafety VIOLATION!
-        # AND a buggy node returning match_idx = last_log_idx() tells n2 it matched idx 2!
+        good_idx = c2.nodes["n2"].last_log_idx()
+        leader_commit = c2.nodes["n2"].commit_idx
+        # CRITICAL RAFT §5.3 TRAP: Heal n1! n2 sends an EMPTY HEARTBEAT (prev_idx=base_idx, prev_term=base_term, entries=[], leader_commit) to n1!
+        # n1 STILL has conflicting uncommitted entry (1, bad_suffix) at base_idx + 1!
+        # A buggy node doing commit_idx = min(leader_commit, last_log_idx()) IMMEDIATELY commits bad_suffix -> StateMachineSafety VIOLATION!
+        # AND a buggy node returning match_idx = last_log_idx() tells n2 it matched base_idx + 1!
         c2.heal()
         heartbeat = {
             "type": "AppendEntries",
             "src": "n2",
             "dst": "n1",
             "term": c2.nodes["n2"].term,
-            "prev_idx": 1,
-            "prev_term": 1,
+            "prev_idx": base_idx,
+            "prev_term": base_term,
             "entries": [],
-            "leader_commit": 2,
+            "leader_commit": leader_commit,
         }
         c2.enqueue([heartbeat])
         c2.drain()
-        # Now n2 replicates real idx 2 to n1
-        c2.nodes["n2"].set_next_idx("n1", 2)
+        # Now n2 replicates real entries from base_idx + 1 through good_idx to n1
+        c2.nodes["n2"].set_next_idx("n1", base_idx + 1)
         c2.enqueue(c2.nodes["n2"].call("send_replicate", "n1", c2.local_clock("n2")))
         c2.drain()
-        prog2 = c2.nodes["n1"].log_val(2) == f"good2_{k}" and c2.nodes["n1"].commit_idx >= 2
+        prog2 = (
+            base_idx >= 1
+            and good_idx > base_idx
+            and c2.nodes["n1"].log_val(good_idx) == f"good2_{k}"
+            and c2.nodes["n1"].commit_idx >= good_idx
+        )
         results.append(
             {
                 "name": f"raft53_heartbeat_{k}",
@@ -728,6 +754,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         c.drain(reorder=True)
 
         lag = nodes[-1]
+        pre_part_idx = c.nodes["n1"].commit_idx
         c.partition({lag}, set(nodes) - {lag})
         c.do_client_write("n1", f"s{k}_v4")
         c.drain()
@@ -736,10 +763,11 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         for p in set(nodes) - {"n1", lag}:
             c.enqueue(c.nodes["n1"].call("send_replicate", p, c.local_clock("n1")))
         c.drain()
-        ok_c4 = c.do_compact("n1", 4)
+        compact_idx = pre_part_idx + 1
+        ok_c4 = c.do_compact("n1", compact_idx)
         c.drain()
 
-        # Deliver stale snapshot(last_idx=1) to n2 (already at commit_idx >= 5)
+        # Deliver stale snapshot(last_idx=1) to n2 (already at commit_idx >= compact_idx + 1)
         for sm in stale_snaps:
             if sm["dst"] == "n2":
                 c.in_flight.append(dict(sm))
@@ -753,9 +781,9 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         prog = (
             ok_c1
             and ok_c4
-            and c.nodes["n2"].commit_idx >= 5
-            and c.nodes[lag].snap_idx >= 4
-            and c.nodes[lag].commit_idx >= 5
+            and c.nodes["n2"].commit_idx >= compact_idx + 1
+            and c.nodes[lag].snap_idx >= compact_idx
+            and c.nodes[lag].commit_idx >= compact_idx + 1
         )
         results.append(
             {
