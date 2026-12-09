@@ -466,6 +466,13 @@ class AdversarialCluster:
         self.check_invariants("crash_restart")
 
 
+def _deliver_matching(c: AdversarialCluster, mtype: str, dst: str) -> bool:
+    for i, m in enumerate(c.in_flight):
+        if m.get("type") == mtype and m.get("dst") == dst:
+            return c.deliver_one(i)
+    return False
+
+
 # ======================================================================
 # 50 Genuinely Diverse Adversarial Scenarios (3-node & 5-node, fuzzing,
 # asymmetric partitions, heartbeat match_idx traps, stale lease-round reuse)
@@ -648,10 +655,14 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
         c.drain()
         c.do_append_noop("n1")
         c.drain()
-        # Round 1 at t=1: n1 gets lease ack from n2; save a copy of LeaseResp(round 1)!
+        # Round 1 at t=1: n1 gets lease ack from n2; select LeaseReq to n2 by (type, dst), NOT queue index 0!
         c.do_start_lease("n1")
-        c.deliver_one(0)  # LeaseReq to n2
-        stale_resps = [dict(m) for m in c.in_flight if m["type"] == "LeaseResp"]
+        delivered_req = _deliver_matching(c, "LeaseReq", "n2")
+        stale_resps = [
+            dict(m)
+            for m in c.in_flight
+            if m.get("type") == "LeaseResp" and m.get("src") == "n2" and m.get("dst") == "n1"
+        ]
         c.drain()
         # Tick past expiry (t=8), isolate n1, elect n2 with {n2, n3} (n2 has the committed term-1 noop),
         # commit a term-2 noop, and grant lease to n2!
@@ -677,7 +688,8 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
                 delivered_stale = True
         c.drain()
         prog = (
-            delivered_stale
+            delivered_req
+            and delivered_stale
             and c.nodes["n2"].role == "Leader"
             and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
         )
@@ -1008,13 +1020,6 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             {"name": f"lin_read_{k}", "ok": not c.violations and prog, "violations": c.violations}
         )
     return results
-
-
-def _deliver_matching(c: AdversarialCluster, mtype: str, dst: str) -> bool:
-    for i, m in enumerate(c.in_flight):
-        if m.get("type") == mtype and m.get("dst") == dst:
-            return c.deliver_one(i)
-    return False
 
 
 def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> dict[str, Any]:
