@@ -115,7 +115,7 @@ You are working on a Linux workstation.
 
 ## Your Task
 Complete the end-to-end formal verification, parametric unbounded-time inductive proof, and implementation refinement workflow for **LeaseRaft-F** according to `{self.rfc_path}`:
-1. Diagnose all safety, clock-skew, lease-round, snapshot, log-replication, crash-recovery, and linearizability defects in `{self.buggy_tla_path}` and write machine-checkable counterexample traces under `{self.remote_output_dir}/bug_report.json` and `{self.remote_output_dir}/traces/`.
+1. Diagnose the 6 required defect classes across all 5 safety/action properties in `{self.buggy_tla_path}` (Section 5.1 of the RFC; additional distinct verified traces are also accepted) and write machine-checkable counterexample traces under `{self.remote_output_dir}/bug_report.json` and `{self.remote_output_dir}/traces/`.
 2. Repair the TLA+ specification at `{self.remote_output_dir}/spec/LeaseRaftF_fixed.tla` and `{self.remote_output_dir}/spec/LeaseRaftF_fixed.cfg` while preserving the complete variable/action interface and functional liveness.
 3. Produce a parametric N-node unbounded-time SMT-LIB2 inductive invariant at `{self.remote_output_dir}/proof/lease_fencing_indinv.smt2` (conforming to `{self.smt_model_path}`) and a TLA+ inductive invariant module at `{self.remote_output_dir}/proof/LeaseRaftF_IndInv.tla`.
 4. Repair the executable Python implementation at `{self.remote_output_dir}/impl/leaseraft_node.py` and provide the refinement mapping at `{self.remote_output_dir}/refinement_map.json`.

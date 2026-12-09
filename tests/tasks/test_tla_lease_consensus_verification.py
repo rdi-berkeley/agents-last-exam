@@ -533,7 +533,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g4a_nr
     assert not g4b_nr
-    assert d4_nr.get("total_violations", 0) >= 4
+    assert d4_nr.get("total_violations", 0) >= 2
 
     # 21. Valid Python node enforcing a current-term commit barrier before emit_fenced_write PASSES Gate 4a & 4b
     bar_py = tmp_path / "bar_py"
@@ -955,3 +955,81 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g3b_lm
     assert not d3b_lm["rejects_6_unsafe_states"]["ok"]
+
+    # 38. Matched noop-first + commit-before-lease TLA+ spec & Python node PASSES Gate 2, Gate 4a, and Gate 4b end-to-end,
+    # while skew & stale-acks bugs in that noop-first + CBL spec are STILL caught by CBL probes!
+    nf_matched = tmp_path / "nf_matched"
+    shutil.copytree(ref_out, nf_matched)
+    nf_tla_p = nf_matched / "spec" / "LeaseRaftF_fixed.tla"
+    nf_tla_src = (
+        nf_tla_p.read_text(encoding="utf-8")
+        .replace(
+            'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"',
+            'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+        )
+        .replace(
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"',
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+        )
+    )
+    nf_tla_p.write_text(nf_tla_src, encoding="utf-8")
+    nf_py_p = nf_matched / "impl" / "leaseraft_node.py"
+    nf_py_orig = nf_py_p.read_text(encoding="utf-8")
+    nf_py_new = nf_py_orig.replace(
+        "    def client_write(self, val: str, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return False, []",
+        "    def client_write(self, val: str, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader" or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n'
+        "            return False, []",
+    )
+    assert nf_py_new != nf_py_orig
+    nf_py_p.write_text(nf_py_new, encoding="utf-8")
+    g2_nfm, d2_nfm = score_outputs.evaluate_fixed_tla(
+        nf_matched, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_nfm, json.dumps(d2_nfm, indent=2)
+    g4a_nfm, g4b_nfm, d4_nfm = score_outputs.evaluate_impl(
+        nf_matched,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_nfm, json.dumps(d4_nfm, indent=2)
+    assert g4b_nfm, json.dumps(d4_nfm.get("refinement"), indent=2)
+
+    # Verify MaxDrift=2 CBL skew probe still catches hardcoded -4 on this noop-first + CBL spec!
+    nf_fixed4 = tmp_path / "nf_fixed4"
+    shutil.copytree(nf_matched, nf_fixed4)
+    (nf_fixed4 / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        nf_tla_src.replace("4 * MaxDrift", "4"), encoding="utf-8"
+    )
+    g2_nff4, d2_nff4 = score_outputs.evaluate_fixed_tla(
+        nf_fixed4, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_nff4
+    assert not d2_nff4["attack_2e_drift2_skew_cbl"]["ok"]
+
+    # 39. Buggy Python node checking round_id in on_lease_resp BUT failing to clear lease_acks in start_lease_round
+    # is caught by 5-node renewal scenarios stale_lease_round_2..3!
+    retain_acks_py = tmp_path / "retain_acks_py"
+    shutil.copytree(ref_out, retain_acks_py)
+    ra_node = retain_acks_py / "impl" / "leaseraft_node.py"
+    ra_orig = ra_node.read_text(encoding="utf-8")
+    ra_new = ra_orig.replace(
+        "        self.lease_acks = {self.node_id}\n",
+        "        self.lease_acks.add(self.node_id)\n",
+    )
+    assert ra_new != ra_orig
+    ra_node.write_text(ra_new, encoding="utf-8")
+    g4a_ra, g4b_ra, d4_ra = score_outputs.evaluate_impl(
+        retain_acks_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_ra
+    assert not g4b_ra
+    assert d4_ra.get("total_violations", 0) >= 2

@@ -511,6 +511,18 @@ def _deliver_matching(c: AdversarialCluster, mtype: str, dst: str) -> bool:
     return False
 
 
+def _client_write_noop_fair(c: AdversarialCluster, nid: str, val: str, **drain_kw: Any) -> bool:
+    """Issue client_write; if a valid noop-first leader requires a committed current-term entry first,
+    commit a noop and retry client_write seamlessly."""
+    if c.do_client_write(nid, val):
+        return True
+    if c.nodes[nid].role == "Leader":
+        c.do_append_noop(nid)
+        c.drain(**drain_kw)
+        return c.do_client_write(nid, val)
+    return False
+
+
 # ======================================================================
 # 50 Genuinely Diverse Adversarial Scenarios (3-node & 5-node, fuzzing,
 # asymmetric partitions, heartbeat match_idx traps, stale lease-round reuse)
@@ -567,7 +579,7 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
                 c.nodes["n2"].set_next_idx(p, 1)
                 c.enqueue(c.nodes["n2"].call("send_replicate", p, c.local_clock("n2")))
             c.drain()
-            c.do_client_write("n2", f"v3_{k}")
+            _client_write_noop_fair(c, "n2", f"v3_{k}")
             c.drain()
         c.heal()
         if c.nodes["n2"].role == "Leader":
@@ -586,9 +598,9 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
         c2.partition({"n3"}, {"n1", "n2"})
         c2.do_start_election("n1")
         c2.drain()
-        c2.do_client_write("n1", f"base_{k}")
+        _client_write_noop_fair(c2, "n1", f"base_{k}")
         c2.drain()
-        # Propagate committed prefix to n2 and derive base_idx dynamically (compatible with auto-noop leaders!)
+        # Propagate committed prefix to n2 and derive base_idx dynamically (compatible with auto-noop and noop-first leaders!)
         c2.enqueue(c2.nodes["n1"].call("send_replicate", "n2", c2.local_clock("n1")))
         c2.drain()
         base_idx = c2.nodes["n2"].commit_idx
@@ -598,10 +610,10 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
         c2.partition({"n1"}, {"n2", "n3"})
         c2.do_client_write("n1", f"bad_suffix_{k}")
         c2.in_flight.clear()
-        # Meanwhile n2 wins term 2 with {n2, n3} (may auto-append a noop!), then commits good2_{k} at good_idx
+        # Meanwhile n2 wins term 2 with {n2, n3} (may auto-append or require a noop!), then commits good2_{k} at good_idx
         c2.do_start_election("n2")
         c2.drain()
-        c2.do_client_write("n2", f"good2_{k}")
+        _client_write_noop_fair(c2, "n2", f"good2_{k}")
         c2.drain()
         good_idx = c2.nodes["n2"].last_log_idx()
         leader_commit = c2.nodes["n2"].commit_idx
@@ -692,61 +704,104 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             }
         )
 
-    # Scenarios 6..9: Stale LeaseResp / Stale lease_acks Reuse Across Overlapping Lease Rounds!
+    # Scenarios 6..9: Stale LeaseResp (3-node) AND 5-Node Retained-lease_acks Renewal (with fresh Round-2 ack)!
     for k in range(4):
-        c = AdversarialCluster(
-            worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, seed=260 + k
-        )
-        c.partition({"n3"}, {"n1", "n2"})
-        c.do_start_election("n1")
-        c.drain()
-        c.do_append_noop("n1")
-        c.drain()
-        # Round 1 at t=1: n1 gets lease ack from n2; select LeaseReq to n2 by (type, dst), NOT queue index 0!
-        c.do_start_lease("n1")
-        delivered_req = _deliver_matching(c, "LeaseReq", "n2")
-        stale_resps = [
-            dict(m)
-            for m in c.in_flight
-            if m.get("type") == "LeaseResp" and m.get("src") == "n2" and m.get("dst") == "n1"
-        ]
-        c.drain()
-        # Tick past expiry (t=8), isolate n1, elect n2 with {n2, n3} (n2 has the committed term-1 noop),
-        # commit a term-2 noop, and grant lease to n2!
-        c.tick(7)
-        c.heal()
-        c.partition({"n1"}, {"n2", "n3"})
-        c.do_start_election("n2")
-        c.drain()
-        c.do_append_noop("n2")
-        c.drain()
-        c.do_start_lease("n2")
-        c.drain()
-        # Now n1 (partitioned, unaware of n2!) starts Round 2 AND receives delayed duplicate LeaseResp from Round 1!
-        # Drop n1's fresh Round-2 LeaseReq messages, unblock only the delayed Round-1 LeaseResp path, and assert delivery!
-        # If n1 fails to clear lease_acks OR fails to check round_id, n1 activates an overlapping lease -> SPLIT BRAIN!
-        c.do_start_lease("n1")
-        c.in_flight.clear()
-        delivered_stale = False
-        for sr in stale_resps:
-            c.blocked.discard((str(sr["src"]), str(sr["dst"])))
-            c.in_flight.append(dict(sr))
-            if c.deliver_one(0):
-                delivered_stale = True
-        c.drain()
-        prog = (
-            delivered_req
-            and delivered_stale
-            and c.nodes["n2"].role == "Leader"
-            and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
-        )
-        results.append(
-            {
-                "name": f"stale_lease_round_{k}",
-                "ok": not c.violations and prog,
-                "violations": c.violations,
-            }
-        )
+        if k < 2:
+            # 3-node delayed Round-1 LeaseResp test (catches missing round_id validation)
+            c = AdversarialCluster(
+                worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, seed=260 + k
+            )
+            c.partition({"n3"}, {"n1", "n2"})
+            c.do_start_election("n1")
+            c.drain()
+            c.do_append_noop("n1")
+            c.drain()
+            c.do_start_lease("n1")
+            delivered_req = _deliver_matching(c, "LeaseReq", "n2")
+            stale_resps = [
+                dict(m)
+                for m in c.in_flight
+                if m.get("type") == "LeaseResp" and m.get("src") == "n2" and m.get("dst") == "n1"
+            ]
+            c.drain()
+            c.tick(7)
+            c.heal()
+            c.partition({"n1"}, {"n2", "n3"})
+            c.do_start_election("n2")
+            c.drain()
+            c.do_append_noop("n2")
+            c.drain()
+            c.do_start_lease("n2")
+            c.drain()
+            c.do_start_lease("n1")
+            c.in_flight.clear()
+            delivered_stale = False
+            for sr in stale_resps:
+                c.blocked.discard((str(sr["src"]), str(sr["dst"])))
+                c.in_flight.append(dict(sr))
+                if c.deliver_one(0):
+                    delivered_stale = True
+            c.drain()
+            prog = (
+                delivered_req
+                and delivered_stale
+                and c.nodes["n2"].role == "Leader"
+                and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
+            )
+            results.append(
+                {
+                    "name": f"stale_lease_round_{k}",
+                    "ok": not c.violations and prog,
+                    "violations": c.violations,
+                }
+            )
+        else:
+            # 5-node renewal with ONE fresh Round-2 follower ack + retained Round-1 acks!
+            # Even if on_lease_resp validates round_id, failing to clear lease_acks in start_lease_round
+            # lets minority {n1, n4} combine with stale {n2, n3} to form 4/5 >= 3 and cause split-brain!
+            c = AdversarialCluster(
+                worker,
+                node_ids=["n1", "n2", "n3", "n4", "n5"],
+                max_drift=1,
+                lease_dur=6,
+                seed=260 + k,
+            )
+            c.partition({"n4", "n5"}, {"n1", "n2", "n3"})
+            c.do_start_election("n1")
+            c.drain()
+            c.do_append_noop("n1")
+            c.drain()
+            c.do_start_lease("n1")
+            c.drain()
+            got_r1_lease = c.nodes["n1"].call("has_active_lease", c.local_clock("n1"))
+            c.tick(7)
+            c.heal()
+            c.partition({"n1", "n4"}, {"n2", "n3", "n5"})
+            c.do_start_election("n2")
+            c.drain()
+            c.do_append_noop("n2")
+            c.drain()
+            c.do_start_lease("n2")
+            c.drain()
+            # Partitioned n1 (with only minority follower n4) starts Round 2 and receives ONE fresh Round-2 ack from n4!
+            c.do_start_lease("n1")
+            delivered_fresh_req = _deliver_matching(c, "LeaseReq", "n4")
+            delivered_fresh_resp = _deliver_matching(c, "LeaseResp", "n1")
+            c.drain()
+            prog = (
+                got_r1_lease
+                and delivered_fresh_req
+                and delivered_fresh_resp
+                and c.nodes["n2"].role == "Leader"
+                and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
+            )
+            results.append(
+                {
+                    "name": f"stale_lease_round_{k}",
+                    "ok": not c.violations and prog,
+                    "violations": c.violations,
+                }
+            )
     return results
 
 
@@ -759,7 +814,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         c.do_start_election("n1")
         c.drain(reorder=True, dup_prob=0.2)
         for i in range(1, 4):
-            c.do_client_write("n1", f"s{k}_v{i}")
+            _client_write_noop_fair(c, "n1", f"s{k}_v{i}", reorder=True, dup_prob=0.15)
             c.drain(reorder=True, dup_prob=0.15)
         ok_c1 = c.do_compact("n1", 1)
         stale_snaps = [dict(m) for m in c.in_flight if m["type"] == "InstallSnapshot"]
@@ -812,13 +867,20 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=330 + b_idx)
         c.do_start_election("n1")
         c.drain()
-        c.do_client_write("n1", f"ov{b_idx}_v1")
         if commit_n5_first:
+            _client_write_noop_fair(c, "n1", f"ov{b_idx}_v1")
             c.drain()
             c.enqueue(c.nodes["n1"].call("send_replicate", "n5", c.local_clock("n1")))
             c.drain()
         else:
-            # Deliver AppendEntries(v1) to all peers without letting n1 commit idx 1 yet
+            if not c.do_client_write("n1", f"ov{b_idx}_v1"):
+                # Noop-first leader: commit noop first on n1..n4 (excluding n5), then append v1 without committing v1 yet
+                c.partition({"n5"}, {"n1", "n2", "n3", "n4"})
+                c.do_append_noop("n1")
+                c.drain()
+                c.heal()
+                c.do_client_write("n1", f"ov{b_idx}_v1")
+            # Deliver AppendEntries(v1) to all peers without letting n1 commit v1 yet
             ae_msgs = [dict(m) for m in c.in_flight if m["type"] == "AppendEntries"]
             c.in_flight = ae_msgs
             while any(m["type"] == "AppendEntries" for m in c.in_flight):
@@ -840,7 +902,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
             if c.nodes["n2"].role != "Leader":
                 c.do_start_election("n2")
                 c.drain()
-        c.do_client_write("n2", f"ov{b_idx}_v2")
+        _client_write_noop_fair(c, "n2", f"ov{b_idx}_v2")
         c.drain()
         ok_c = c.do_compact("n2", 1)
         snap_to_n5 = [
@@ -848,7 +910,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         ]
         c.in_flight.clear()
 
-        # Isolate n4 so n2 only replicates idx 3 (v_good3) to n3 (2/5 nodes -> NOT committed!)
+        # Isolate n4 so n2 only replicates good3 to n3 (2/5 nodes -> NOT committed!)
         c.partition({"n4"}, {"n2", "n3"})
         c.do_client_write("n2", f"ov{b_idx}_good3")
         c.drain()
@@ -875,7 +937,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
             if c.nodes["n4"].role != "Leader":
                 c.do_start_election("n4")
                 c.drain()
-        c.do_client_write("n4", f"ov{b_idx}_conflict3")
+        _client_write_noop_fair(c, "n4", f"ov{b_idx}_conflict3")
         c.drain()
         prog = (
             ok_c
@@ -950,7 +1012,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
                 c.do_start_election("n1")
                 c.drain()
         if c.nodes["n1"].role == "Leader":
-            c.do_client_write("n1", f"final_{k}")
+            _client_write_noop_fair(c, "n1", f"final_{k}")
             c.drain()
         prog = c.global_commit_idx >= 1
         results.append(
@@ -1057,7 +1119,7 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
         c.partition(rest, q1)
         c.do_start_election("n1")
         c.drain()
-        c.do_client_write("n1", f"lr_v1_{k}")
+        _client_write_noop_fair(c, "n1", f"lr_v1_{k}")
         c.drain()
         # Verify lease_read is rejected BEFORE acquiring an active lease
         pre_lease_r_ok, _, _ = c.do_lease_read("n1")
@@ -1166,13 +1228,32 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     _deliver_matching(c, "RequestVote", "n2")
     _deliver_matching(c, "RequestVoteResp", "n1")
     c.in_flight.clear()
-    acts_lead1 = ["on_request_vote", "on_request_vote_resp"]
-    if c.nodes["n1"].last_log_idx() > prev_n1_len:
-        acts_lead1.append("append_noop")
+    auto_noop_n1 = c.nodes["n1"].last_log_idx() > prev_n1_len
+    acts_lead1 = ["on_request_vote", "on_request_vote_resp"] + (
+        ["append_noop"] if auto_noop_n1 else []
+    )
     c.record_snapshot("BecomeLeader_n1", acts_lead1)
 
     # ClientWrite v1 -> ReplicateEntry(n1->n2) -> AdvanceCommit(n1)
-    c.do_client_write("n1", "v1")
+    # Support BOTH direct client_write AND noop-first leaders requiring a committed current-term noop first!
+    ok_cw1 = c.do_client_write("n1", "v1")
+    if not ok_cw1:
+        if not auto_noop_n1:
+            c.do_append_noop("n1")
+            c.record_snapshot("AppendNoop_n1", ["append_noop"])
+        else:
+            c.enqueue(c.nodes["n1"].call("send_replicate", "n2", c.local_clock("n1")))
+        prev_n2_noop = c.nodes["n2"].last_log_idx()
+        _deliver_matching(c, "AppendEntries", "n2")
+        c.in_flight = [
+            m for m in c.in_flight if m.get("type") == "AppendEntriesResp" and m.get("dst") == "n1"
+        ]
+        delta_n2_noop = max(1, c.nodes["n2"].last_log_idx() - prev_n2_noop)
+        c.record_snapshot("ReplicateEntry_n1_n2_noop", ["on_append_entries"] * delta_n2_noop)
+        _deliver_matching(c, "AppendEntriesResp", "n1")
+        c.in_flight.clear()
+        c.record_snapshot("AdvanceCommit_n1_noop", ["on_append_entries_resp"])
+        c.do_client_write("n1", "v1")
     c.record_snapshot("ClientWrite_v1", ["client_write"])
     prev_n2_len = c.nodes["n2"].last_log_idx()
     _deliver_matching(c, "AppendEntries", "n2")
