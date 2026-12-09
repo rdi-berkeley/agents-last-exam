@@ -423,23 +423,29 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g3b_sp
     assert not d3b_sp["indinv_lease_snap_regression"]["ok"]
 
-    # 16. Gate 1 causal stale-ack check rejects a 2-round trace that obtained a fresh quorum
-    assert (
-        score_outputs._classify_lme_trace(
-            [
-                {"action": "StartLeaseRound", "args": {"l": "n1", "now": 1}},
-                {"action": "GrantLease", "args": {"f": "n2", "l": "n1", "now": 1}},
-                {"action": "StartLeaseRound", "args": {"l": "n1", "now": 2}},
-                {"action": "GrantLease", "args": {"f": "n2", "l": "n1", "now": 2}},
-                {"action": "ConfirmLease", "args": {"l": "n1"}},
-                {"action": "StartLeaseRound", "args": {"l": "n3", "now": 2}},
-                {"action": "GrantLease", "args": {"f": "n2", "l": "n3", "now": 2}},
-                {"action": "ConfirmLease", "args": {"l": "n3"}},
-            ],
-            ["n1", "n2", "n3"],
-        )
-        == "skew_or_vote"
+    # 16. Gate 1 TLC semantic causality rejects redundant StartLeaseRound/ConfirmLease tacked onto fresh-lease overlap
+    spoof_stale = tmp_path / "spoof_stale"
+    shutil.copytree(ref_out, spoof_stale)
+    b2_src = json.loads(
+        (spoof_stale / "traces" / "bug_2_lease_split_brain.json").read_text(encoding="utf-8")
     )
+    # Inject redundant StartLeaseRound("n1", now=2) + ConfirmLease("n1") while n1's fresh lease is still active!
+    sp_steps = list(b2_src["steps"])
+    sp_steps.insert(7, {"action": "StartLeaseRound", "args": {"l": "n1", "now": 2}})
+    sp_steps.insert(8, {"action": "ConfirmLease", "args": {"l": "n1"}})
+    b6_spoof = {**b2_src, "bug_id": "bug_6_stale_lease_acks", "steps": sp_steps}
+    (spoof_stale / "traces" / "bug_6_stale_lease_acks.json").write_text(
+        json.dumps(b6_spoof, indent=2), encoding="utf-8"
+    )
+    g1_sp, d1_sp = score_outputs.evaluate_bug_traces(
+        spoof_stale,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_sp
+    assert not d1_sp["has_stale_lease_acks_trace"]
+    assert d1_sp["per_bug"]["bug_6_stale_lease_acks"].get("lme_cause") == "skew_or_vote"
 
     # 17. RFC-compliant spec requiring a current-term commit barrier before EmitFencedWrite STILL passes W6
     barrier_spec = tmp_path / "barrier_spec"
@@ -470,10 +476,6 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert st_list[-2]["action"] == "StartLeaseRound" and st_list[-2]["args"]["l"] == "n1"
     assert st_list[-1]["action"] == "ConfirmLease" and st_list[-1]["args"]["l"] == "n1"
     reordered_steps = st_list[:-3] + [st_list[-2], st_list[-1], st_list[-3]]
-    assert (
-        score_outputs._classify_lme_trace(reordered_steps, b6_raw["constants"]["Nodes"])
-        == "stale_acks"
-    )
     b2_p = reordered_lme / "traces" / "bug_2_lease_split_brain.json"
     b6_raw["bug_id"] = "bug_2_lease_split_brain"
     b6_raw["steps"] = reordered_steps
@@ -486,6 +488,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g1_reord
     assert not d1_reord["has_skew_or_vote_lease_trace"]
+    assert d1_reord["per_bug"]["bug_2_lease_split_brain"].get("lme_cause") == "stale_acks"
 
     # 19. Omitting EmitFencedWrite from Next fails BOTH Gate 2 (W6) and Gate 4b (refinement)
     no_fence_next = tmp_path / "no_fence_next"
@@ -600,3 +603,101 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4a_sk
     assert not g4b_sk
     assert d4_sk.get("total_violations", 0) >= 6
+
+    # 24. Corrupted ReplicateEntry nextIdx in trace is rejected by exact nextIdx binding in Gate 1
+    bad_ni = tmp_path / "bad_ni"
+    shutil.copytree(ref_out, bad_ni)
+    b1b_p = bad_ni / "traces" / "bug_1b_unverified_suffix_commit.json"
+    b1b_data = json.loads(b1b_p.read_text(encoding="utf-8"))
+    for st in b1b_data["steps"]:
+        if st["action"] == "ReplicateEntry" and st["args"].get("nextIdx") == 2:
+            st["args"]["nextIdx"] = 1
+            break
+    b1b_p.write_text(json.dumps(b1b_data, indent=2), encoding="utf-8")
+    g1_ni, d1_ni = score_outputs.evaluate_bug_traces(
+        bad_ni,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_ni
+    assert not d1_ni["per_bug"]["bug_1b_unverified_suffix_commit"]["ok"]
+
+    # 25. Missing root_cause or invalid affected_actions in bug_report.json is rejected by Gate 1
+    bad_diag = tmp_path / "bad_diag"
+    shutil.copytree(ref_out, bad_diag)
+    br_p = bad_diag / "bug_report.json"
+    br_data = json.loads(br_p.read_text(encoding="utf-8"))
+    br_data["bugs"][0]["root_cause"] = "too short"
+    br_data["bugs"][1]["affected_actions"] = ["NotARealAction"]
+    br_p.write_text(json.dumps(br_data, indent=2), encoding="utf-8")
+    g1_diag, d1_diag = score_outputs.evaluate_bug_traces(
+        bad_diag,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_diag
+    assert not d1_diag["per_bug"][br_data["bugs"][0]["bug_id"]]["ok"]
+    assert not d1_diag["per_bug"][br_data["bugs"][1]["bug_id"]]["ok"]
+
+    # 26. Commit-before-lease TLA+ specs: valid passes Gate 2, while 3*MaxDrift and stale-acks bugs are caught by CBL probes
+    cbl_tla_dir = tmp_path / "cbl_tla"
+    shutil.copytree(ref_out, cbl_tla_dir)
+    cbl_tla = cbl_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cbl_src = cbl_tla.read_text(encoding="utf-8").replace(
+        'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"',
+        'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+    )
+    cbl_tla.write_text(cbl_src, encoding="utf-8")
+    g2_cbl_ok, d2_cbl_ok = score_outputs.evaluate_fixed_tla(
+        cbl_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_cbl_ok, json.dumps(d2_cbl_ok, indent=2)
+
+    cbl_skew_dir = tmp_path / "cbl_skew"
+    shutil.copytree(cbl_tla_dir, cbl_skew_dir)
+    (cbl_skew_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        cbl_src.replace("4 * MaxDrift", "3 * MaxDrift"), encoding="utf-8"
+    )
+    g2_cbl_sk, d2_cbl_sk = score_outputs.evaluate_fixed_tla(
+        cbl_skew_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cbl_sk
+    assert not d2_cbl_sk["attack_2c_tight_skew_cbl"]["ok"]
+
+    cbl_acks_dir = tmp_path / "cbl_acks"
+    shutil.copytree(cbl_tla_dir, cbl_acks_dir)
+    (cbl_acks_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        cbl_src.replace(
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]",
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = @ \\cup {l}]",
+        ),
+        encoding="utf-8",
+    )
+    g2_cbl_ak, d2_cbl_ak = score_outputs.evaluate_fixed_tla(
+        cbl_acks_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cbl_ak
+    assert not d2_cbl_ak["attack_6b_stale_lease_acks_cbl"]["ok"]
+
+    # 27. Python node with reversed peer send order PASSES Gate 4a (50/50) and Gate 4b (TLC refinement)
+    rev_py = tmp_path / "rev_py"
+    shutil.copytree(ref_out, rev_py)
+    rv_node = rev_py / "impl" / "leaseraft_node.py"
+    rv_node.write_text(
+        rv_node.read_text().replace(
+            "self.peers = [n for n in self.all_nodes if n != node_id]",
+            "self.peers = list(reversed([n for n in self.all_nodes if n != node_id]))",
+        ),
+        encoding="utf-8",
+    )
+    g4a_rv, g4b_rv, d4_rv = score_outputs.evaluate_impl(
+        rev_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_rv, json.dumps(d4_rv, indent=2)
+    assert g4b_rv, json.dumps(d4_rv.get("refinement"), indent=2)

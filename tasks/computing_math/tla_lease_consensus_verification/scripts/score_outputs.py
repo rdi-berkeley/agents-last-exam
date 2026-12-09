@@ -357,7 +357,9 @@ def _build_step_expr(action: str, args: dict[str, Any]) -> str:
         ni = int(args["nextIdx"])
         return (
             f"(/\\ ReplicateEntry({l}, {f}) "
-            f"/\\ LastLogIdx({f})' >= {ni} /\\ LogTerm({f}, {ni})' = LogTerm({l}, {ni}))"
+            f"/\\ {ni} > snapIdx[{f}] /\\ {ni} > snapIdx[{l}] /\\ {ni} <= LastLogIdx({l}) "
+            f"/\\ ((log'[{f}] = log[{f}] /\\ {ni} <= LastLogIdx({f}) /\\ LogTerm({f}, {ni}) = LogTerm({l}, {ni})) "
+            f"\\/ (LastLogIdx({f})' = {ni} /\\ LogTerm({f}, {ni})' = LogTerm({l}, {ni}) /\\ LogVal({f}, {ni})' = LogVal({l}, {ni}))))"
         )
     if action == "AdvanceCommit":
         return f"AdvanceCommit({_tla_val(args['l'])}, {int(args['idx'])})"
@@ -404,18 +406,18 @@ def _verify_single_trace(
     buggy_tla_path: Path,
     java_bin: str,
     tla_jar: str,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str | None]:
     violated_prop = str(trace_data.get("violated_property", ""))
     if violated_prop not in REQUIRED_BUG_PROPERTIES:
-        return False, f"unexpected violated_property {violated_prop!r}"
+        return False, f"unexpected violated_property {violated_prop!r}", None
     constants = trace_data.get("constants")
     steps = trace_data.get("steps")
     if not isinstance(constants, dict) or not isinstance(steps, list) or len(steps) < 2:
-        return False, "invalid constants or steps"
+        return False, "invalid constants or steps", None
     if steps[0].get("action") != "Init":
-        return False, "steps[0] must be Init"
+        return False, "steps[0] must be Init", None
     if len(steps) > 40:
-        return False, "trace too long (>40 steps)"
+        return False, "trace too long (>40 steps)", None
 
     try:
         nodes = [str(x) for x in constants["Nodes"]]
@@ -428,35 +430,64 @@ def _verify_single_trace(
         max_fence = int(constants["MaxFenceWrites"])
         max_reads = int(constants["MaxReads"])
     except (KeyError, TypeError, ValueError) as exc:
-        return False, f"missing/invalid constants: {exc}"
+        return False, f"missing/invalid constants: {exc}", None
 
     if len(nodes) < 3 or len(nodes) > 5 or max_drift <= 0 or lease_dur <= 4 * max_drift:
         return (
             False,
             "constants violate RFC assumptions (3<=|Nodes|<=5, MaxDrift>0, LeaseDur>4*MaxDrift)",
+            None,
         )
 
     step_disj = []
     try:
         for idx, step in enumerate(steps[1:]):
-            expr = _build_step_expr(str(step["action"]), step.get("args") or {})
-            step_disj.append(f"    \\/ (pc = {idx} /\\ pc' = {idx + 1} /\\ {expr})")
+            act_name = str(step["action"])
+            act_args = step.get("args") or {}
+            expr = _build_step_expr(act_name, act_args)
+            if act_name == "StartLeaseRound":
+                ldr = _tla_val(act_args["l"])
+                ra_up = f"roundAcks' = [roundAcks EXCEPT ![{ldr}] = {{{ldr}}}]"
+                fe_up = "freshLeaseExpiry' = [n \\in Nodes |-> IF leaseExpiry'[n] < 0 \\/ role'[n] /= \"Leader\" THEN -1 ELSE freshLeaseExpiry[n]]"
+            elif act_name == "GrantLease":
+                flw = _tla_val(act_args["f"])
+                ldr = _tla_val(act_args["l"])
+                ra_up = f"roundAcks' = [roundAcks EXCEPT ![{ldr}] = roundAcks[{ldr}] \\cup {{{flw}}}, ![{flw}] = IF term'[{flw}] > term[{flw}] THEN {{}} ELSE roundAcks[{flw}]]"
+                fe_up = "freshLeaseExpiry' = [n \\in Nodes |-> IF leaseExpiry'[n] < 0 \\/ role'[n] /= \"Leader\" THEN -1 ELSE freshLeaseExpiry[n]]"
+            elif act_name == "ConfirmLease":
+                ldr = _tla_val(act_args["l"])
+                ra_up = "roundAcks' = roundAcks"
+                fe_up = (
+                    f"freshLeaseExpiry' = [freshLeaseExpiry EXCEPT ![{ldr}] = "
+                    f"IF roundAcks[{ldr}] \\in Quorums "
+                    f"THEN Max(freshLeaseExpiry[{ldr}], leaseExpiry'[{ldr}]) ELSE freshLeaseExpiry[{ldr}]]"
+                )
+            else:
+                ra_up = "roundAcks' = [n \\in Nodes |-> IF leaseAcks'[n] = {} THEN {} ELSE roundAcks[n]]"
+                fe_up = "freshLeaseExpiry' = [n \\in Nodes |-> IF leaseExpiry'[n] < 0 \\/ role'[n] /= \"Leader\" THEN -1 ELSE freshLeaseExpiry[n]]"
+            step_disj.append(
+                f"    \\/ (pc = {idx} /\\ pc' = {idx + 1} /\\ {expr} /\\ {ra_up} /\\ {fe_up})"
+            )
     except (KeyError, TypeError, ValueError) as exc:
-        return False, f"invalid step syntax: {exc}"
+        return False, f"invalid step syntax: {exc}", None
 
     final_pc = len(steps) - 1
     prefix_next = "\n".join(step_disj[:-1]) if len(step_disj) > 1 else "    FALSE"
     replay_tla = (
         "---- MODULE TraceReplay ----\n"
         "EXTENDS LeaseRaftF_buggy\n"
-        "VARIABLE pc\n"
-        "replayVars == <<vars, pc>>\n"
-        "ReplayInit == Init /\\ pc = 0\n"
+        "VARIABLES pc, roundAcks, freshLeaseExpiry\n"
+        "replayVars == <<vars, pc, roundAcks, freshLeaseExpiry>>\n"
+        "ReplayInit == Init /\\ pc = 0 /\\ roundAcks = [n \\in Nodes |-> {}] /\\ freshLeaseExpiry = [n \\in Nodes |-> -1]\n"
         "ReplayNext ==\n" + "\n".join(step_disj) + "\n"
         "PrefixNext ==\n" + prefix_next + "\n"
         "ReplaySpec == ReplayInit /\\ [][ReplayNext]_replayVars\n"
         "PrefixSpec == ReplayInit /\\ [][PrefixNext]_replayVars\n"
         f"NotFinished == pc < {final_pc}\n"
+        'HasFreshActiveLease(n) == role[n] = "Leader" /\\ freshLeaseExpiry[n] >= 0 /\\ (realTime - MaxDrift) < freshLeaseExpiry[n]\n'
+        "HasStaleOnlyActiveLease(n) == HasActiveLease(n) /\\ ~HasFreshActiveLease(n)\n"
+        "NoStaleAckCausedOverlap == ~(\\E n1, n2 \\in Nodes : n1 /= n2 /\\ HasActiveLease(n1) /\\ HasActiveLease(n2) /\\ (HasStaleOnlyActiveLease(n1) \\/ HasStaleOnlyActiveLease(n2)))\n"
+        "NoFreshOverlap == ~(\\E n1, n2 \\in Nodes : n1 /= n2 /\\ HasFreshActiveLease(n1) /\\ HasFreshActiveLease(n2))\n"
         "====\n"
     )
 
@@ -477,6 +508,7 @@ def _verify_single_trace(
     base_cfg = "SPECIFICATION ReplaySpec\n" + const_block
     prefix_cfg = "SPECIFICATION PrefixSpec\n" + const_block
 
+    lme_cause: str | None = None
     with tempfile.TemporaryDirectory(prefix="ale_replay_") as tmp:
         wdir = Path(tmp)
         shutil.copy2(buggy_tla_path, wdir / "LeaseRaftF_buggy.tla")
@@ -487,7 +519,7 @@ def _verify_single_trace(
             wdir, "TraceReplay.tla", "reach.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
         )
         if "Invariant NotFinished is violated" not in out1:
-            return False, f"trace did not reach final step {final_pc} (rc={rc1})"
+            return False, f"trace did not reach final step {final_pc} (rc={rc1})", None
 
         prop_kw = "PROPERTY" if violated_prop.endswith("Prop") else "INVARIANT"
         # Verify the strict prefix (steps 0..final_pc-1) satisfies the property so the EXACT final step demonstrates the defect
@@ -501,6 +533,7 @@ def _verify_single_trace(
             return (
                 False,
                 f"trace violated {violated_prop} before final step {final_pc} (rc={rc_pre})",
+                None,
             )
 
         (wdir / "viol.cfg").write_text(base_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8")
@@ -509,57 +542,40 @@ def _verify_single_trace(
         )
         expected_msg = f"{'Action property' if prop_kw == 'PROPERTY' else 'Invariant'} {violated_prop} is violated"
         if expected_msg not in out2:
-            return False, f"trace did not violate {violated_prop} (rc={rc2})"
+            return False, f"trace did not violate {violated_prop} (rc={rc2})", None
 
-    return True, "verified"
+        if violated_prop == "LeaseMutualExclusion":
+            # Semantic TLC causality check: did a stale-ack ConfirmLease strictly raise expiry of one of the overlapping leases?
+            (wdir / "stale_cause.cfg").write_text(
+                base_cfg + "INVARIANT NoStaleAckCausedOverlap\n", encoding="utf-8"
+            )
+            _, out_sc = _run_tlc(
+                wdir,
+                "TraceReplay.tla",
+                "stale_cause.cfg",
+                java_bin=java_bin,
+                tla_jar=tla_jar,
+                timeout_s=20,
+            )
+            if "Invariant NoStaleAckCausedOverlap is violated" in out_sc:
+                lme_cause = "stale_acks"
+            else:
+                (wdir / "fresh_cause.cfg").write_text(
+                    base_cfg + "INVARIANT NoFreshOverlap\n", encoding="utf-8"
+                )
+                _, out_fc = _run_tlc(
+                    wdir,
+                    "TraceReplay.tla",
+                    "fresh_cause.cfg",
+                    java_bin=java_bin,
+                    tla_jar=tla_jar,
+                    timeout_s=20,
+                )
+                lme_cause = (
+                    "skew_or_vote" if "Invariant NoFreshOverlap is violated" in out_fc else "other"
+                )
 
-
-def _classify_lme_trace(steps: list[dict[str, Any]], nodes: list[Any]) -> str:
-    """Causally classify a verified, final-step-exact LeaseMutualExclusion trace across ALL
-    ConfirmLease acquisitions (independent of which overlapping leader confirms last):
-    - 'stale_acks': ANY ConfirmLease(l) in the trace relied on stale leaseAcks from an earlier
-      round (the leader started >= 2 rounds and received strictly fewer than quorum_size fresh
-      GrantLease acks between its latest StartLeaseRound(l) and that ConfirmLease(l)).
-    - 'skew_or_vote': final step is ConfirmLease and EVERY ConfirmLease(l) in the trace had a
-      fresh quorum (>= quorum_size) in its own round (demonstrating clock-skew or vote-promise
-      split-brain without stale-ack reuse).
-    - 'other': any other LeaseMutualExclusion violation."""
-    if not steps or steps[-1].get("action") != "ConfirmLease":
-        return "other"
-    quorum_size = len(nodes) // 2 + 1
-
-    starts_by_leader: dict[str, int] = {}
-    fresh_followers_by_leader: dict[str, set[str]] = {}
-    any_stale_confirm = False
-    all_confirms_fresh = True
-    confirm_count = 0
-
-    for st in steps:
-        act = st.get("action")
-        args = st.get("args") or {}
-        if act == "StartLeaseRound":
-            ldr = str(args.get("l", ""))
-            starts_by_leader[ldr] = starts_by_leader.get(ldr, 0) + 1
-            fresh_followers_by_leader[ldr] = set()
-        elif act == "GrantLease":
-            ldr = str(args.get("l", ""))
-            flw = str(args.get("f", ""))
-            if flw != ldr:
-                fresh_followers_by_leader.setdefault(ldr, set()).add(flw)
-        elif act == "ConfirmLease":
-            confirm_count += 1
-            ldr = str(args.get("l", ""))
-            fresh_acks = 1 + len(fresh_followers_by_leader.get(ldr, set()))
-            if fresh_acks < quorum_size:
-                all_confirms_fresh = False
-                if starts_by_leader.get(ldr, 0) >= 2:
-                    any_stale_confirm = True
-
-    if any_stale_confirm:
-        return "stale_acks"
-    if confirm_count >= 2 and all_confirms_fresh:
-        return "skew_or_vote"
-    return "other"
+    return True, "verified", lme_cause
 
 
 def evaluate_bug_traces(
@@ -596,11 +612,26 @@ def evaluate_bug_traces(
         bid = str(entry.get("bug_id", "unknown"))
         trel = str(entry.get("trace_file", ""))
         vprop = str(entry.get("violated_property", ""))
+        root_cause = entry.get("root_cause")
+        affected_actions = entry.get("affected_actions")
         if bid in seen_ids or trel in seen_files:
             per_bug[bid] = {"ok": False, "error": f"duplicate bug_id or trace_file ({bid}, {trel})"}
             continue
         seen_ids.add(bid)
         seen_files.add(trel)
+        if not isinstance(root_cause, str) or len(root_cause.strip()) < 15:
+            per_bug[bid] = {"ok": False, "error": "missing or too-short root_cause diagnosis"}
+            continue
+        if (
+            not isinstance(affected_actions, list)
+            or not affected_actions
+            or not all(isinstance(a, str) and a in REQUIRED_TLA_ACTIONS for a in affected_actions)
+        ):
+            per_bug[bid] = {
+                "ok": False,
+                "error": "affected_actions must be a non-empty list of valid TLA+ action names",
+            }
+            continue
         tpath = (output_dir / trel).resolve()
         if not tpath.is_relative_to(output_dir.resolve()) or not tpath.is_file():
             per_bug[bid] = {"ok": False, "error": f"missing trace file {trel}"}
@@ -631,15 +662,13 @@ def evaluate_bug_traces(
             for bid, vprop, tdata, sig in tasks_to_run
         ]
         for bid, vprop, tdata, sig, fut in futs:
-            ok, msg = fut.result()
+            ok, msg, lme_kind = fut.result()
             per_bug[bid] = {"ok": ok, "violated_property": vprop, "msg": msg}
             if ok:
                 verified_props.add(vprop)
                 verified_sigs.add(sig)
                 if vprop == "LeaseMutualExclusion":
                     verified_lme_sigs.add(sig)
-                    nodes = (tdata.get("constants") or {}).get("Nodes") or []
-                    lme_kind = _classify_lme_trace(tdata.get("steps") or [], nodes)
                     per_bug[bid]["lme_cause"] = lme_kind
                     if lme_kind == "stale_acks":
                         has_stale_acks_trace = True
@@ -1159,6 +1188,63 @@ def evaluate_fixed_tla(
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
                 ("ReplicateEntry", {"l": "n2", "f": "n1", "nextIdx": 1}),
             ],
+            # Commit-before-lease variant of attack_2 (catches 3*MaxDrift even if spec requires commit before StartLeaseRound)
+            "attack_2c_tight_skew_cbl": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 2}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ClientWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": 6}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 6}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
+            # Commit-before-lease variant of attack_6 (catches missing leaseAcks reset even with commit-before-lease)
+            "attack_6b_stale_lease_acks_cbl": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ClientWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": 8}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 8}),
+                ("ConfirmLease", {"l": "n2"}),
+                ("StartLeaseRound", {"l": "n1", "now": 8}),
+                ("ConfirmLease", {"l": "n1"}),
+            ],
             # Bug 8 (5-node stale-leader AdvanceCommit): AdvanceCommit must require term-valid quorum evidence (term[q] = term[l])!
             "attack_8_five_node_stale_commit": [
                 ("BecomeCandidate", {"n": "n1"}),
@@ -1196,7 +1282,7 @@ def evaluate_fixed_tla(
 
         for atk_name, atk_steps in attack_defs.items():
             disj = "\n".join(
-                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_step_expr(act, args)} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
                 for idx, (act, args) in enumerate(atk_steps)
             )
             mod_name = f"Atk_{atk_name}"
@@ -1789,19 +1875,19 @@ def evaluate_tla_indinv(
             "regVars == <<vars, regPc>>\n"
             "RegInit == Init /\\ regPc = 0\n"
             "RegNext ==\n"
-            '    \\/ (regPc = 0  /\\ regPc\' = 1  /\\ BecomeCandidate("n1"))\n'
-            '    \\/ (regPc = 1  /\\ regPc\' = 2  /\\ HandleRequestVote("n2", "n1"))\n'
-            '    \\/ (regPc = 2  /\\ regPc\' = 3  /\\ BecomeLeader("n1"))\n'
-            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ ClientWrite("n1", "v1"))\n'
-            '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2"))\n'
-            '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1))\n'
-            '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3"))\n'
-            '    \\/ (regPc = 7  /\\ regPc\' = 8  /\\ StartLeaseRound("n1"))\n'
-            '    \\/ (regPc = 8  /\\ regPc\' = 9  /\\ GrantLease("n2", "n1"))\n'
-            '    \\/ (regPc = 9  /\\ regPc\' = 10 /\\ ConfirmLease("n1"))\n'
-            '    \\/ (regPc = 10 /\\ regPc\' = 11 /\\ BecomeCandidate("n3"))\n'
-            '    \\/ (regPc = 11 /\\ regPc\' = 12 /\\ CompactLog("n3", 1))\n'
-            '    \\/ (regPc = 12 /\\ regPc\' = 13 /\\ (\\E m \\in snapMsgs : HandleInstallSnapshot("n2", m)))\n'
+            '    \\/ (regPc = 0  /\\ regPc\' = 1  /\\ BecomeCandidate("n1") /\\ Next)\n'
+            '    \\/ (regPc = 1  /\\ regPc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
+            '    \\/ (regPc = 2  /\\ regPc\' = 3  /\\ BecomeLeader("n1") /\\ Next)\n'
+            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ ClientWrite("n1", "v1") /\\ Next)\n'
+            '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
+            '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
+            '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
+            '    \\/ (regPc = 7  /\\ regPc\' = 8  /\\ StartLeaseRound("n1") /\\ Next)\n'
+            '    \\/ (regPc = 8  /\\ regPc\' = 9  /\\ GrantLease("n2", "n1") /\\ Next)\n'
+            '    \\/ (regPc = 9  /\\ regPc\' = 10 /\\ ConfirmLease("n1") /\\ Next)\n'
+            '    \\/ (regPc = 10 /\\ regPc\' = 11 /\\ BecomeCandidate("n3") /\\ Next)\n'
+            '    \\/ (regPc = 11 /\\ regPc\' = 12 /\\ CompactLog("n3", 1) /\\ Next)\n'
+            '    \\/ (regPc = 12 /\\ regPc\' = 13 /\\ (\\E m \\in snapMsgs : HandleInstallSnapshot("n2", m)) /\\ Next)\n'
             "RegSpec == RegInit /\\ [][RegNext]_regVars\n"
             "====\n"
         )
