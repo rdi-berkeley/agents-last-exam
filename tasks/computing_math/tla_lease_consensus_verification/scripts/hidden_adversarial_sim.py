@@ -428,17 +428,26 @@ class AdversarialCluster:
         ok, r_idx, r_val = n.call("lease_read", self.local_clock(nid))
         if ok:
             self.read_events.append({"node": nid, "term": n.term, "idx": r_idx, "val": r_val})
-            if r_idx is None or r_idx < self.global_commit_idx:
-                self.violations.append(
-                    f"LinearizableLeaseRead: {nid} idx={r_idx} < global={self.global_commit_idx}"
-                )
-            elif (
-                r_idx > 0
-                and r_idx in self.committed_values
-                and r_val != self.committed_values[r_idx]
+            if (
+                not isinstance(r_idx, int)
+                or isinstance(r_idx, bool)
+                or r_idx < self.global_commit_idx
             ):
                 self.violations.append(
-                    f"LinearizableLeaseRead: {nid} val={r_val!r} != {self.committed_values[r_idx]!r}"
+                    f"LinearizableLeaseRead: {nid} idx={r_idx!r} < global={self.global_commit_idx}"
+                )
+            elif r_idx > 0:
+                if r_idx not in self.committed_values:
+                    self.violations.append(
+                        f"LinearizableLeaseRead: {nid} uncommitted idx={r_idx} val={r_val!r}"
+                    )
+                elif r_val != self.committed_values[r_idx]:
+                    self.violations.append(
+                        f"LinearizableLeaseRead: {nid} val={r_val!r} != {self.committed_values[r_idx]!r}"
+                    )
+            elif r_val != "none":
+                self.violations.append(
+                    f"LinearizableLeaseRead: {nid} empty read idx=0 returned val={r_val!r}"
                 )
         self.check_invariants("lease_read")
         return bool(ok), r_idx, r_val

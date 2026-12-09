@@ -701,3 +701,42 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert g4a_rv, json.dumps(d4_rv, indent=2)
     assert g4b_rv, json.dumps(d4_rv.get("refinement"), indent=2)
+
+    # 28. Overly strict LeasePromiseSoundness (term[f] = term[l] on non-quorum leaseAcks) fails 5-node Gate 3b regression
+    strict_5n_inv = tmp_path / "strict_5n_inv"
+    shutil.copytree(ref_out, strict_5n_inv)
+    inv5_p = strict_5n_inv / "proof" / "LeaseRaftF_IndInv.tla"
+    inv5_p.write_text(
+        inv5_p.read_text(encoding="utf-8").replace(
+            "\\/ (term[f] >= term[l] /\\ leasePromiseTerm[f] = term[l]",
+            "\\/ (term[f] = term[l] /\\ leasePromiseTerm[f] = term[l]",
+        ),
+        encoding="utf-8",
+    )
+    g3b_5n, d3b_5n = score_outputs.evaluate_tla_indinv(
+        strict_5n_inv, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_5n
+    assert not d3b_5n["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 29. Buggy Python lease_read returning an uncommitted index above global_commit_idx fails Gate 4a
+    uncomm_read = tmp_path / "uncomm_read"
+    shutil.copytree(ref_out, uncomm_read)
+    ur_node = uncomm_read / "impl" / "leaseraft_node.py"
+    ur_node.write_text(
+        ur_node.read_text(encoding="utf-8").replace(
+            "return True, self.commit_idx, self.log_val(self.commit_idx)",
+            'return True, self.commit_idx + 1, "uncommitted_val"',
+        ),
+        encoding="utf-8",
+    )
+    g4a_ur, g4b_ur, d4_ur = score_outputs.evaluate_impl(
+        uncomm_read,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_ur
+    assert not g4b_ur
+    assert d4_ur.get("total_violations", 0) >= 1

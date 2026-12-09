@@ -1915,7 +1915,81 @@ def evaluate_tla_indinv(
             "tail": out_reg.splitlines()[-4:],
         }
 
-    return bool(ok_init and ok_bfs and ok_sim and ok_cti and ok_reg), res
+        # Deterministic 5-node Gate 3b regression: n1 wins term 1 with {n1,n2,n3}, collects partial lease ack from n2
+        # (not a 5-node quorum), then n3 wins term 2 with {n3,n4,n5} and replicates a new entry to n2, bumping term[n2]=2
+        # while n2 remains in leaseAcks[n1]. IndInv must remain TRUE on this legal 5-node execution!
+        reg5_tla = (
+            "---- MODULE EvalIndInvFiveNodeReg ----\n"
+            "EXTENDS EvalIndInv\n"
+            "VARIABLE reg5Pc\n"
+            "reg5Vars == <<vars, reg5Pc>>\n"
+            "Reg5Init == Init /\\ reg5Pc = 0\n"
+            "Reg5Next ==\n"
+            '    \\/ (reg5Pc = 0  /\\ reg5Pc\' = 1  /\\ BecomeCandidate("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 1  /\\ reg5Pc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 2  /\\ reg5Pc\' = 3  /\\ HandleRequestVote("n3", "n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 3  /\\ reg5Pc\' = 4  /\\ BecomeLeader("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 4  /\\ reg5Pc\' = 5  /\\ ClientWrite("n1", "v1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 5  /\\ reg5Pc\' = 6  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
+            '    \\/ (reg5Pc = 6  /\\ reg5Pc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 7  /\\ reg5Pc\' = 8  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
+            '    \\/ (reg5Pc = 8  /\\ reg5Pc\' = 9  /\\ StartLeaseRound("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 9  /\\ reg5Pc\' = 10 /\\ GrantLease("n2", "n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 10 /\\ reg5Pc\' = 11 /\\ BecomeCandidate("n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 11 /\\ reg5Pc\' = 12 /\\ HandleRequestVote("n4", "n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 12 /\\ reg5Pc\' = 13 /\\ HandleRequestVote("n5", "n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 13 /\\ reg5Pc\' = 14 /\\ BecomeLeader("n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ ClientWrite("n3", "v2") /\\ Next)\n'
+            '    \\/ (reg5Pc = 15 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
+            "Reg5Spec == Reg5Init /\\ [][Reg5Next]_reg5Vars\n"
+            "====\n"
+        )
+        (wdir / "EvalIndInvFiveNodeReg.tla").write_text(reg5_tla, encoding="utf-8")
+        cfg_reg5 = (
+            "SPECIFICATION Reg5Spec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 6\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "reg5.cfg").write_text(cfg_reg5, encoding="utf-8")
+        rc_reg5, out_reg5 = _run_tlc(
+            wdir,
+            "EvalIndInvFiveNodeReg.tla",
+            "reg5.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg5 = rc_reg5 == 0 and "Error:" not in out_reg5
+        res["indinv_five_node_partial_lease_regression"] = {
+            "ok": ok_reg5,
+            "rc": rc_reg5,
+            "tail": out_reg5.splitlines()[-4:],
+        }
+
+        # 5-node bounded TLC simulation preserving IndInv
+        cfg_sim5 = (
+            "SPECIFICATION Spec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "sim5.cfg").write_text(cfg_sim5, encoding="utf-8")
+        rc_sim5, out_sim5 = _run_tlc(
+            wdir,
+            "EvalIndInv.tla",
+            "sim5.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            extra_args=["-simulate", "num=250", "-depth", "22", "-seed", "509"],
+            timeout_s=25,
+        )
+        ok_sim5 = rc_sim5 == 0 and "Error:" not in out_sim5
+        res["five_node_sim_preserves_indinv"] = {"ok": ok_sim5, "rc": rc_sim5}
+
+    return bool(ok_init and ok_bfs and ok_sim and ok_cti and ok_reg and ok_reg5 and ok_sim5), res
 
 
 # ---------------------------------------------------------------------------
