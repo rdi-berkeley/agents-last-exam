@@ -1033,3 +1033,49 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4a_ra
     assert not g4b_ra
     assert d4_ra.get("total_violations", 0) >= 2
+
+    # 40. Spec unable to elect a 5-node leader fails Gate 2 W7_FiveNodeCommitAndLease
+    no_5n_lead = tmp_path / "no_5n_lead"
+    shutil.copytree(ref_out, no_5n_lead)
+    n5_tla = no_5n_lead / "spec" / "LeaseRaftF_fixed.tla"
+    n5_orig = n5_tla.read_text(encoding="utf-8")
+    n5_new = n5_orig.replace(
+        'BecomeLeader(n) ==\n    /\\ role[n] = "Candidate"',
+        'BecomeLeader(n) ==\n    /\\ Cardinality(Nodes) = 3\n    /\\ role[n] = "Candidate"',
+    )
+    assert n5_new != n5_orig
+    n5_tla.write_text(n5_new, encoding="utf-8")
+    g2_n5, d2_n5 = score_outputs.evaluate_fixed_tla(no_5n_lead, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_n5
+    assert not d2_n5["witnesses"]["W7_FiveNodeCommitAndLease"]["ok"]
+
+    # 41. Matched noop-first spec reaches full setup and passes Gate 3b regressions (snap + 5-node partial lease)
+    g3b_nfm, d3b_nfm = score_outputs.evaluate_tla_indinv(
+        nf_matched, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_nfm, json.dumps(d3b_nfm, indent=2)
+    assert d3b_nfm["indinv_lease_snap_regression"]["ok"]
+    assert d3b_nfm["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 42. Buggy Python node with safe commit_idx BUT over-acknowledging match_idx=last_log_idx() on empty heartbeat
+    # is caught directly by Raft53HeartbeatOverAck before catch-up replication!
+    hb_overack_py = tmp_path / "hb_overack_py"
+    shutil.copytree(ref_out, hb_overack_py)
+    hb_node = hb_overack_py / "impl" / "leaseraft_node.py"
+    hb_orig = hb_node.read_text(encoding="utf-8")
+    hb_new = hb_orig.replace(
+        '                "match_idx": last_new_idx,\n',
+        '                "match_idx": self.last_log_idx(),\n',
+    )
+    assert hb_new != hb_orig
+    hb_node.write_text(hb_new, encoding="utf-8")
+    g4a_hb, g4b_hb, d4_hb = score_outputs.evaluate_impl(
+        hb_overack_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_hb
+    assert not g4b_hb
+    assert d4_hb.get("total_violations", 0) >= 5

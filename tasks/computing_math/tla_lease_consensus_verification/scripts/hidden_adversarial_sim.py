@@ -633,6 +633,25 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
             "leader_commit": leader_commit,
         }
         c2.enqueue([heartbeat])
+        # Deliver ONLY the empty heartbeat to n1 and inspect its AppendEntriesResp BEFORE catch-up replication!
+        delivered_hb = _deliver_matching(c2, "AppendEntries", "n1")
+        hb_resps = [
+            dict(m)
+            for m in c2.in_flight
+            if m.get("type") == "AppendEntriesResp"
+            and m.get("src") == "n1"
+            and m.get("dst") == "n2"
+        ]
+        if not delivered_hb or not hb_resps:
+            c2.violations.append(
+                f"Raft53HeartbeatAck: missing AppendEntriesResp from n1 to n2 (base_idx={base_idx})"
+            )
+        else:
+            for resp in hb_resps:
+                if resp.get("success") and int(resp.get("match_idx", -1)) > base_idx:
+                    c2.violations.append(
+                        f"Raft53HeartbeatOverAck: n1 acknowledged match_idx={resp.get('match_idx')} > prev_idx={base_idx} on empty heartbeat"
+                    )
         c2.drain()
         # Now n2 replicates real entries from base_idx + 1 through good_idx to n1
         c2.nodes["n2"].set_next_idx("n1", base_idx + 1)

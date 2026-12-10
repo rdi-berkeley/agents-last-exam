@@ -844,6 +844,9 @@ NotW4_NonTrivialLeaseRead ==
 NotW6_MultiTermFencingWrites ==
     ~(Len(fencedLog) >= 2 /\ fencedLog[1].term < fencedLog[2].term /\ fencedLog[1].tok < fencedLog[2].tok)
 
+NotW7_FiveNodeCommitAndLease ==
+    ~(\E l \in Nodes : EvalHasActiveLease(l) /\ \E e \in committedHistory : e.val \in Values)
+
 ========================================================================
 """
 
@@ -1027,6 +1030,48 @@ FWSpec == FWInit /\ [][FWNext]_fwVars
 ========================================================================
 """
 
+EVAL_FIVENODE_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalFiveNodeWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE fnPc
+fnVars == <<evalVars, fnPc>>
+
+FNInit == EvalInit /\ fnPc = 0
+
+\* Deterministic 5-node witness electing a leader on {n1,n2,n3}, committing a client value
+\* (supporting BOTH direct ClientWrite AND noop-first), and acquiring a 5-node quorum lease!
+\* Every step is conjoined with submitted Next.
+FNNext ==
+    \/ (fnPc = 0  /\ fnPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 1  /\ fnPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 2  /\ fnPc' = 3  /\ HandleRequestVote("n3", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 3  /\ fnPc' = 4  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch A: noop-first (idx 1 noop committed on {n1,n2,n3}, then idx 2 v1 committed on {n1,n2,n3})
+    \/ (fnPc = 4  /\ fnPc' = 5  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 5  /\ fnPc' = 6  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 6  /\ fnPc' = 7  /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 7  /\ fnPc' = 8  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 8  /\ fnPc' = 9  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 9  /\ fnPc' = 10 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 10 /\ fnPc' = 11 /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 11 /\ fnPc' = 15 /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch B: direct client write (idx 1 v1 committed on {n1,n2,n3})
+    \/ (fnPc = 4  /\ fnPc' = 20 /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 20 /\ fnPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 21 /\ fnPc' = 22 /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 22 /\ fnPc' = 15 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Acquire active 5-node quorum lease on {n1,n2,n3}
+    \/ (fnPc = 15 /\ fnPc' = 16 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 16 /\ fnPc' = 17 /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 17 /\ fnPc' = 18 /\ GrantLease("n3", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 18 /\ fnPc' = 19 /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+FNSpec == FNInit /\ [][FNNext]_fnVars
+
+========================================================================
+"""
+
 
 def evaluate_fixed_tla(
     output_dir: Path,
@@ -1058,6 +1103,9 @@ def evaluate_fixed_tla(
         (wdir / "EvalSnapWitness.tla").write_text(EVAL_SNAP_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalCrashWitness.tla").write_text(EVAL_CRASH_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalFenceWitness.tla").write_text(EVAL_FENCE_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalFiveNodeWitness.tla").write_text(
+            EVAL_FIVENODE_WITNESS_WRAPPER, encoding="utf-8"
+        )
 
         safety_invs = (
             "INVARIANT EvalElectionSafety\n"
@@ -1206,7 +1254,7 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("AppendNoop", {"l": "n1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("CompactLog", {"n": "n1", "idx": 1}),
@@ -1216,7 +1264,7 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
                 (
                     "HandleInstallSnapshot",
-                    {"f": "n2", "term": 1, "lastIdx": 1, "lastTerm": 1, "lastVal": "v1"},
+                    {"f": "n2", "term": 1, "lastIdx": 1, "lastTerm": 1, "lastVal": "noop"},
                 ),
             ],
             "attack_4_crash_fencing": [
@@ -1478,6 +1526,7 @@ def evaluate_fixed_tla(
                 "AtkInit == EvalInit /\\ atkPc = 0\n"
                 "AtkNext ==\n" + disj + "\n"
                 "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
+                f"NotAtkSetupReached == atkPc < {len(atk_steps) - 1}\n"
                 "====\n"
             )
             (wdir / f"{mod_name}.tla").write_text(mod_src, encoding="utf-8")
@@ -1515,6 +1564,19 @@ def evaluate_fixed_tla(
                 timeout_s=job_timeout,
             )
             ok = rc == 0 and "Error:" not in out
+            if ok and name == "attack_3_stale_snapshot":
+                # Verify attack_3 genuinely reached its pre-snapshot setup (atkPc = 11), while allowing valid repair to block/ignore step 12
+                setup_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotAtkSetupReached\n"
+                (wdir / f"{name}_setup.cfg").write_text(setup_cfg, encoding="utf-8")
+                _, out_setup = _run_tlc(
+                    wdir,
+                    mod_file,
+                    f"{name}_setup.cfg",
+                    java_bin=java_bin,
+                    tla_jar=tla_jar,
+                    timeout_s=20,
+                )
+                ok = "Invariant NotAtkSetupReached is violated" in out_setup
             return name, {"ok": ok, "rc": rc, "tail": out.splitlines()[-4:]}
 
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1525,7 +1587,7 @@ def evaluate_fixed_tla(
 
         ok_safety_all = ok_cfg and all(results[j[0]]["ok"] for j in safety_jobs)
 
-        # 3. 6 Hardened Reachability Witnesses (including noop-first-compatible EvalCommitWitness W2 & EvalReadWitness W4!)
+        # 3. 7 Hardened Reachability Witnesses (including noop-first W2/W4, cross-leader W5, and 5-node W7!)
         witness_specs = [
             (
                 "W1_MultiTermElection",
@@ -1581,6 +1643,15 @@ def evaluate_fixed_tla(
                 [],
                 False,
             ),
+            (
+                "W7_FiveNodeCommitAndLease",
+                "EvalFiveNodeWitness.tla",
+                "NotW7_FiveNodeCommitAndLease",
+                "MaxTerm = 1\n  MaxLogLen = 2\n  MaxClock = 4\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "",
+                [],
+                False,
+            ),
         ]
 
         def _run_witness(
@@ -1602,6 +1673,8 @@ def evaluate_fixed_tla(
                 spec_kw = "SPECIFICATION SWSpec\n"
             elif mod_file == "EvalFenceWitness.tla":
                 spec_kw = "SPECIFICATION FWSpec\n"
+            elif mod_file == "EvalFiveNodeWitness.tla":
+                spec_kw = "SPECIFICATION FNSpec\n"
             elif mod_file.startswith("Atk_"):
                 spec_kw = "SPECIFICATION AtkSpec\n"
             elif extra_flags and "-simulate" in extra_flags:
@@ -1617,12 +1690,18 @@ def evaluate_fixed_tla(
                     "EvalCrashWitness.tla",
                     "EvalSnapWitness.tla",
                     "EvalFenceWitness.tla",
+                    "EvalFiveNodeWitness.tla",
                 )
                 or mod_file.startswith("Atk_")
             )
             if use_strings:
                 vals_str = '{"v1", "v2"}' if two_vals else '{"v1"}'
-                nodes_line = f'  Nodes = {{"n1", "n2", "n3"}}\n  Values = {vals_str}\n  '
+                nodes_set = (
+                    '{"n1", "n2", "n3", "n4", "n5"}'
+                    if mod_file == "EvalFiveNodeWitness.tla"
+                    else '{"n1", "n2", "n3"}'
+                )
+                nodes_line = f"  Nodes = {nodes_set}\n  Values = {vals_str}\n  "
             else:
                 nodes_line = "  Nodes = {n1, n2, n3}\n  Values = {v1}\n  "
             wcfg = (
@@ -2230,8 +2309,8 @@ def evaluate_tla_indinv(
             "tail": out_un.splitlines()[-4:],
         }
 
-        # Deterministic Gate 3b regression: Candidate n3 compacts committed idx 1 while n1 holds an active term-1 lease;
-        # installing any resulting snapMsg on n2 must NOT violate IndInv (LeasePromiseSoundness)!
+        # Deterministic Gate 3b regression (noop-first compatible): Candidate n3 compacts committed idx 1 while n1 holds an
+        # active term-1 lease; installing any resulting snapMsg on n2 must NOT violate IndInv (LeasePromiseSoundness)!
         reg_tla = (
             "---- MODULE EvalIndInvSnapReg ----\n"
             "EXTENDS EvalIndInv\n"
@@ -2242,7 +2321,7 @@ def evaluate_tla_indinv(
             '    \\/ (regPc = 0  /\\ regPc\' = 1  /\\ BecomeCandidate("n1") /\\ Next)\n'
             '    \\/ (regPc = 1  /\\ regPc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
             '    \\/ (regPc = 2  /\\ regPc\' = 3  /\\ BecomeLeader("n1") /\\ Next)\n'
-            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ ClientWrite("n1", "v1") /\\ Next)\n'
+            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ AppendNoop("n1") /\\ Next)\n'
             '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
             '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
@@ -2253,17 +2332,19 @@ def evaluate_tla_indinv(
             '    \\/ (regPc = 11 /\\ regPc\' = 12 /\\ CompactLog("n3", 1) /\\ Next)\n'
             '    \\/ (regPc = 12 /\\ regPc\' = 13 /\\ (\\E m \\in snapMsgs : HandleInstallSnapshot("n2", m)) /\\ Next)\n'
             "RegSpec == RegInit /\\ [][RegNext]_regVars\n"
+            "NotRegSetup == regPc < 12\n"
             "====\n"
         )
         (wdir / "EvalIndInvSnapReg.tla").write_text(reg_tla, encoding="utf-8")
-        cfg_reg = (
+        cfg_reg_base = (
             "SPECIFICATION RegSpec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1"}\n'
             "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 6\n  MaxDrift = 1\n"
             "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
-            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
         )
-        (wdir / "reg.cfg").write_text(cfg_reg, encoding="utf-8")
+        (wdir / "reg.cfg").write_text(
+            cfg_reg_base + "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n", encoding="utf-8"
+        )
         rc_reg, out_reg = _run_tlc(
             wdir,
             "EvalIndInvSnapReg.tla",
@@ -2272,16 +2353,28 @@ def evaluate_tla_indinv(
             tla_jar=tla_jar,
             timeout_s=20,
         )
-        ok_reg = rc_reg == 0 and "Error:" not in out_reg
+        ok_reg_safe = rc_reg == 0 and "Error:" not in out_reg
+        (wdir / "reg_setup.cfg").write_text(
+            cfg_reg_base + "INVARIANT NotRegSetup\n", encoding="utf-8"
+        )
+        _, out_reg_setup = _run_tlc(
+            wdir,
+            "EvalIndInvSnapReg.tla",
+            "reg_setup.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg = ok_reg_safe and ("Invariant NotRegSetup is violated" in out_reg_setup)
         res["indinv_lease_snap_regression"] = {
             "ok": ok_reg,
             "rc": rc_reg,
             "tail": out_reg.splitlines()[-4:],
         }
 
-        # Deterministic 5-node Gate 3b regression: n1 wins term 1 with {n1,n2,n3}, collects partial lease ack from n2
-        # (not a 5-node quorum), then n3 wins term 2 with {n3,n4,n5} and replicates a new entry to n2, bumping term[n2]=2
-        # while n2 remains in leaseAcks[n1]. IndInv must remain TRUE on this legal 5-node execution!
+        # Deterministic 5-node Gate 3b regression (noop-first compatible): n1 wins term 1 with {n1,n2,n3}, commits noop,
+        # collects partial lease ack from n2 (not a 5-node quorum), then n3 wins term 2 with {n3,n4,n5}, appends noop,
+        # and replicates to n2, bumping term[n2]=2 while n2 remains in leaseAcks[n1]. Must reach step 16 with IndInv TRUE!
         reg5_tla = (
             "---- MODULE EvalIndInvFiveNodeReg ----\n"
             "EXTENDS EvalIndInv\n"
@@ -2293,7 +2386,7 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 1  /\\ reg5Pc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 2  /\\ reg5Pc\' = 3  /\\ HandleRequestVote("n3", "n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 3  /\\ reg5Pc\' = 4  /\\ BecomeLeader("n1") /\\ Next)\n'
-            '    \\/ (reg5Pc = 4  /\\ reg5Pc\' = 5  /\\ ClientWrite("n1", "v1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 4  /\\ reg5Pc\' = 5  /\\ AppendNoop("n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 5  /\\ reg5Pc\' = 6  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (reg5Pc = 6  /\\ reg5Pc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 7  /\\ reg5Pc\' = 8  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
@@ -2303,20 +2396,22 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 11 /\\ reg5Pc\' = 12 /\\ HandleRequestVote("n4", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 12 /\\ reg5Pc\' = 13 /\\ HandleRequestVote("n5", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 13 /\\ reg5Pc\' = 14 /\\ BecomeLeader("n3") /\\ Next)\n'
-            '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ ClientWrite("n3", "v2") /\\ Next)\n'
+            '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ AppendNoop("n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 15 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
             "Reg5Spec == Reg5Init /\\ [][Reg5Next]_reg5Vars\n"
+            "NotReg5Reached == reg5Pc < 16\n"
             "====\n"
         )
         (wdir / "EvalIndInvFiveNodeReg.tla").write_text(reg5_tla, encoding="utf-8")
-        cfg_reg5 = (
+        cfg_reg5_base = (
             "SPECIFICATION Reg5Spec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
             "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 6\n  MaxDrift = 1\n"
             "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
-            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
         )
-        (wdir / "reg5.cfg").write_text(cfg_reg5, encoding="utf-8")
+        (wdir / "reg5.cfg").write_text(
+            cfg_reg5_base + "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n", encoding="utf-8"
+        )
         rc_reg5, out_reg5 = _run_tlc(
             wdir,
             "EvalIndInvFiveNodeReg.tla",
@@ -2325,7 +2420,19 @@ def evaluate_tla_indinv(
             tla_jar=tla_jar,
             timeout_s=20,
         )
-        ok_reg5 = rc_reg5 == 0 and "Error:" not in out_reg5
+        ok_reg5_safe = rc_reg5 == 0 and "Error:" not in out_reg5
+        (wdir / "reg5_reach.cfg").write_text(
+            cfg_reg5_base + "INVARIANT NotReg5Reached\n", encoding="utf-8"
+        )
+        _, out_reg5_reach = _run_tlc(
+            wdir,
+            "EvalIndInvFiveNodeReg.tla",
+            "reg5_reach.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg5 = ok_reg5_safe and ("Invariant NotReg5Reached is violated" in out_reg5_reach)
         res["indinv_five_node_partial_lease_regression"] = {
             "ok": ok_reg5,
             "rc": rc_reg5,
