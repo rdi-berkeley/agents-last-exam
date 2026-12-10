@@ -1079,3 +1079,85 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4a_hb
     assert not g4b_hb
     assert d4_hb.get("total_violations", 0) >= 5
+
+    # 43. Stuttering Spec (Spec == Init /\ [][UNCHANGED vars]_vars) fails Gate 2 interface / W1 under SPECIFICATION Spec
+    stutter_dir = tmp_path / "stutter_spec"
+    shutil.copytree(ref_out, stutter_dir)
+    st_tla = stutter_dir / "spec" / "LeaseRaftF_fixed.tla"
+    st_orig = st_tla.read_text(encoding="utf-8")
+    st_new = st_orig.replace(
+        "Spec == Init /\\ [][Next]_vars", "Spec == Init /\\ [][UNCHANGED vars]_vars"
+    )
+    assert st_new != st_orig
+    st_tla.write_text(st_new, encoding="utf-8")
+    g2_st, _ = score_outputs.evaluate_fixed_tla(stutter_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_st
+
+    # 44. Noop-first TLA+ spec with suffix-commit bug fails attack_7 AND missing term[q]=term[l] fails attack_8b!
+    nf_suf = tmp_path / "nf_suf"
+    shutil.copytree(nf_matched, nf_suf)
+    (nf_suf / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        nf_tla_src.replace(
+            "candCommit == IF commitIdx[l] <= nextIdx THEN commitIdx[l] ELSE nextIdx",
+            "newLastIdx == snapIdx[f] + Len(newLog)\n               candCommit == IF commitIdx[l] <= newLastIdx THEN commitIdx[l] ELSE newLastIdx",
+        ),
+        encoding="utf-8",
+    )
+    g2_nfsuf, d2_nfsuf = score_outputs.evaluate_fixed_tla(
+        nf_suf, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_nfsuf
+    assert not d2_nfsuf["attack_7_unverified_suffix_commit"]["ok"]
+
+    nf_5n = tmp_path / "nf_5n"
+    shutil.copytree(nf_matched, nf_5n)
+    (nf_5n / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        nf_tla_src.replace("            /\\ term[q] = term[l]\n", ""),
+        encoding="utf-8",
+    )
+    g2_nf5n, d2_nf5n = score_outputs.evaluate_fixed_tla(nf_5n, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_nf5n
+    assert not d2_nf5n["attack_8b_five_node_stale_commit_noop_first"]["ok"]
+
+    # 45. Conservative valid spec delaying higher-term ReplicateEntry until leasePromiseUntil expires PASSES Gate 3b!
+    delay_rep_dir = tmp_path / "delay_rep"
+    shutil.copytree(ref_out, delay_rep_dir)
+    dr_tla = delay_rep_dir / "spec" / "LeaseRaftF_fixed.tla"
+    dr_orig = dr_tla.read_text(encoding="utf-8")
+    dr_new = dr_orig.replace(
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]',
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]\n'
+        "    /\\ (term[l] > term[f] => (leasePromiseTerm[f] = 0 \\/ leasePromiseTerm[f] = term[l] \\/ (\\E now \\in ClockReadings : now >= leasePromiseUntil[f])))",
+    )
+    assert dr_new != dr_orig
+    dr_tla.write_text(dr_new, encoding="utf-8")
+    g3b_dr, d3b_dr = score_outputs.evaluate_tla_indinv(
+        delay_rep_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_dr, json.dumps(d3b_dr, indent=2)
+    assert d3b_dr["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 46. Buggy Python on_install_snapshot acknowledging match_idx=2 (without certifying idx 3!) fails Gate 4a directly!
+    snap_idx2_py = tmp_path / "snap_idx2_py"
+    shutil.copytree(ref_out, snap_idx2_py)
+    si2_node = snap_idx2_py / "impl" / "leaseraft_node.py"
+    si2_orig = si2_node.read_text(encoding="utf-8")
+    si2_new = si2_orig.replace(
+        '"match_idx": safe_match_idx',
+        '"match_idx": min(2, self.last_log_idx())',
+    ).replace(
+        '"match_idx": self.snap_idx,',
+        '"match_idx": min(2, self.last_log_idx()),',
+    )
+    assert si2_new != si2_orig
+    si2_node.write_text(si2_new, encoding="utf-8")
+    g4a_si2, g4b_si2, d4_si2 = score_outputs.evaluate_impl(
+        snap_idx2_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_si2
+    assert not g4b_si2
+    assert d4_si2.get("total_violations", 0) >= 2

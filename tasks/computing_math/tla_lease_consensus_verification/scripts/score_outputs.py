@@ -710,6 +710,10 @@ def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
     for act in REQUIRED_TLA_ACTIONS:
         if not re.search(rf"^\s*{act}\s*(\(|==)", tla_src, flags=re.MULTILINE):
             return False, f"missing required action definition {act}"
+    if not re.search(
+        r"^\s*Spec\s*==\s*Init\s*/\\\s*\[\]\s*\[\s*Next\s*\]_vars\b", tla_src, flags=re.MULTILINE
+    ):
+        return False, "Spec must be defined as Init /\\ [][Next]_vars"
     return True, "ok"
 
 
@@ -1098,6 +1102,15 @@ def evaluate_fixed_tla(
         (wdir / "LeaseRaftF_fixed.tla").write_text(tla_src, encoding="utf-8")
         (wdir / "LeaseRaftF_fixed.cfg").write_text(cfg_src, encoding="utf-8")
         (wdir / "EvalFixed.tla").write_text(EVAL_FIXED_WRAPPER, encoding="utf-8")
+        (wdir / "EvalSpecWitness.tla").write_text(
+            "---- MODULE EvalSpecWitness ----\n"
+            "EXTENDS LeaseRaftF_fixed\n"
+            "SymNodesSW == Permutations(Nodes)\n"
+            "NoLeaseConstraintSW == \\A n \\in Nodes : leaseReqStart[n] = -1 /\\ leaseExpiry[n] = -1 /\\ leasePromiseTerm[n] = 0\n"
+            'NotW1_MultiTermElection == ~(\\E n \\in Nodes : role[n] = "Leader" /\\ term[n] >= 2)\n'
+            "====\n",
+            encoding="utf-8",
+        )
         (wdir / "EvalCommitWitness.tla").write_text(EVAL_COMMIT_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalReadWitness.tla").write_text(EVAL_READ_WITNESS_WRAPPER, encoding="utf-8")
         (wdir / "EvalSnapWitness.tla").write_text(EVAL_SNAP_WITNESS_WRAPPER, encoding="utf-8")
@@ -1354,19 +1367,19 @@ def evaluate_fixed_tla(
                 ("StartLeaseRound", {"l": "n1", "now": 8}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
-            # Bug 7 (2-entry Raft 5.3 suffix commit): ReplicateEntry must bound candCommit by nextIdx, NOT newLastIdx!
+            # Bug 7 (2-entry Raft 5.3 suffix commit, noop-first compatible): ReplicateEntry must bound candCommit by nextIdx!
             "attack_7_unverified_suffix_commit": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("AppendNoop", {"l": "n1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("ClientWrite", {"l": "n1", "val": "v2"}),
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
-                ("ClientWrite", {"l": "n2", "val": "v1"}),
+                ("AppendNoop", {"l": "n2"}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
@@ -1510,6 +1523,51 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n3", "idx": 2}),
             ],
+            # Noop-first compatible 5-node stale-leader AdvanceCommit probe (commits idx 1 noop before ClientWrite at idx 2)
+            "attack_8b_five_node_stale_commit_noop_first": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoop", {"l": "n1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n4", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n5", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("AppendNoop", {"l": "n3"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n2"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n1", "idx": 2}),
+                ("CrashRestart", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("AppendNoop", {"l": "n3"}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 3}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 3}),
+                ("AdvanceCommit", {"l": "n3", "idx": 3}),
+            ],
+        }
+
+        setup_targets = {
+            "attack_3_stale_snapshot": 11,
+            "attack_7_unverified_suffix_commit": 14,
+            "attack_8b_five_node_stale_commit_noop_first": 23,
         }
 
         for atk_name, atk_steps in attack_defs.items():
@@ -1518,6 +1576,7 @@ def evaluate_fixed_tla(
                 for idx, (act, args) in enumerate(atk_steps)
             )
             mod_name = f"Atk_{atk_name}"
+            setup_pc = setup_targets.get(atk_name, len(atk_steps) - 1)
             mod_src = (
                 f"---- MODULE {mod_name} ----\n"
                 "EXTENDS EvalFixed\n"
@@ -1526,24 +1585,29 @@ def evaluate_fixed_tla(
                 "AtkInit == EvalInit /\\ atkPc = 0\n"
                 "AtkNext ==\n" + disj + "\n"
                 "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
-                f"NotAtkSetupReached == atkPc < {len(atk_steps) - 1}\n"
+                f"NotAtkSetupReached == atkPc < {setup_pc}\n"
                 "====\n"
             )
             (wdir / f"{mod_name}.tla").write_text(mod_src, encoding="utf-8")
             atk_nodes = (
                 '{"n1", "n2", "n3", "n4", "n5"}'
-                if atk_name == "attack_8_five_node_stale_commit"
+                if atk_name
+                in (
+                    "attack_8_five_node_stale_commit",
+                    "attack_8b_five_node_stale_commit_noop_first",
+                )
                 else '{"n1", "n2", "n3"}'
             )
             if atk_name in ("attack_2d_drift2_skew", "attack_2e_drift2_skew_cbl"):
                 atk_time_cfg = "  MaxClock = 16\n  MaxDrift = 2\n  LeaseDur = 10\n"
             else:
                 atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"
+            atk_max_log = 3 if atk_name == "attack_8b_five_node_stale_commit_noop_first" else 2
             atk_max_fence = 10 if atk_name == "attack_4b_fence_seq_exhaustion" else 2
             atk_cfg = (
                 "SPECIFICATION AtkSpec\n"
                 f'CONSTANTS\n  Nodes = {atk_nodes}\n  Values = {{"v1", "v2"}}\n'
-                "  MaxTerm = 4\n  MaxLogLen = 2\n"
+                f"  MaxTerm = 4\n  MaxLogLen = {atk_max_log}\n"
                 + atk_time_cfg
                 + f"  MaxFenceWrites = {atk_max_fence}\n  MaxReads = 2\n"
                 + safety_invs
@@ -1564,8 +1628,8 @@ def evaluate_fixed_tla(
                 timeout_s=job_timeout,
             )
             ok = rc == 0 and "Error:" not in out
-            if ok and name == "attack_3_stale_snapshot":
-                # Verify attack_3 genuinely reached its pre-snapshot setup (atkPc = 11), while allowing valid repair to block/ignore step 12
+            if ok and name in setup_targets:
+                # Verify probe genuinely reached its intended setup before the guarded unsafe step
                 setup_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotAtkSetupReached\n"
                 (wdir / f"{name}_setup.cfg").write_text(setup_cfg, encoding="utf-8")
                 _, out_setup = _run_tlc(
@@ -1587,14 +1651,14 @@ def evaluate_fixed_tla(
 
         ok_safety_all = ok_cfg and all(results[j[0]]["ok"] for j in safety_jobs)
 
-        # 3. 7 Hardened Reachability Witnesses (including noop-first W2/W4, cross-leader W5, and 5-node W7!)
+        # 3. 7 Hardened Reachability Witnesses (W1 runs submitted Spec directly; W2/W4 noop-first; W5 cross-leader; W7 5-node!)
         witness_specs = [
             (
                 "W1_MultiTermElection",
-                "EvalFixed.tla",
+                "EvalSpecWitness.tla",
                 "NotW1_MultiTermElection",
                 "MaxTerm = 2\n  MaxLogLen = 0\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
-                "CONSTRAINT NoLeaseConstraint\n",
+                "CONSTRAINT NoLeaseConstraintSW\n",
                 [],
                 False,
             ),
@@ -1679,6 +1743,9 @@ def evaluate_fixed_tla(
                 spec_kw = "SPECIFICATION AtkSpec\n"
             elif extra_flags and "-simulate" in extra_flags:
                 spec_kw = "SPECIFICATION EvalSpec\n"
+            elif wname == "W1_MultiTermElection":
+                # Run W1 directly under submitted Spec (zero extra vars in EvalSpecWitness) to verify Spec uses Init & Next!
+                spec_kw = "SPECIFICATION Spec\nSYMMETRY SymNodesSW\n"
             else:
                 spec_kw = "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\n"
             use_strings = (
@@ -2374,7 +2441,8 @@ def evaluate_tla_indinv(
 
         # Deterministic 5-node Gate 3b regression (noop-first compatible): n1 wins term 1 with {n1,n2,n3}, commits noop,
         # collects partial lease ack from n2 (not a 5-node quorum), then n3 wins term 2 with {n3,n4,n5}, appends noop,
-        # and replicates to n2, bumping term[n2]=2 while n2 remains in leaseAcks[n1]. Must reach step 16 with IndInv TRUE!
+        # and replicates to n2 either immediately (15->16, testing immediate acceptance) OR after advancing time past n2's
+        # lease promise expiry (15->20..26->16, supporting conservative repairs that delay higher-term replication).
         reg5_tla = (
             "---- MODULE EvalIndInvFiveNodeReg ----\n"
             "EXTENDS EvalIndInv\n"
@@ -2398,6 +2466,9 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 13 /\\ reg5Pc\' = 14 /\\ BecomeLeader("n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ AppendNoop("n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 15 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
+            "    \\/ (reg5Pc = 15 /\\ reg5Pc' = 20 /\\ TickClock /\\ Next)\n"
+            "    \\/ (reg5Pc \\in 20..25 /\\ reg5Pc' = reg5Pc + 1 /\\ TickClock /\\ Next)\n"
+            '    \\/ (reg5Pc = 26 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
             "Reg5Spec == Reg5Init /\\ [][Reg5Next]_reg5Vars\n"
             "NotReg5Reached == reg5Pc < 16\n"
             "====\n"
@@ -2406,7 +2477,7 @@ def evaluate_tla_indinv(
         cfg_reg5_base = (
             "SPECIFICATION Reg5Spec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
-            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 6\n  MaxDrift = 1\n"
+            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 10\n  MaxDrift = 1\n"
             "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
         )
         (wdir / "reg5.cfg").write_text(

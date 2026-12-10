@@ -943,6 +943,23 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         c.in_flight.clear()
         c.enqueue(snap_to_n5)
         delivered_snap = _deliver_matching(c, "InstallSnapshot", "n5")
+        snap_resps = [
+            dict(m)
+            for m in c.in_flight
+            if m.get("type") == "AppendEntriesResp"
+            and m.get("src") == "n5"
+            and m.get("dst") == "n2"
+        ]
+        if not delivered_snap or not snap_resps:
+            c.violations.append(
+                f"SnapshotAckMissing(branch{b_idx + 1}): n5 did not reply to InstallSnapshot(last_idx=1)"
+            )
+        else:
+            for resp in snap_resps:
+                if resp.get("success") and int(resp.get("match_idx", -1)) > 1:
+                    c.violations.append(
+                        f"SnapshotSuffixOverAck(branch{b_idx + 1}): n5 acknowledged match_idx={resp.get('match_idx')} > snap_last_idx=1"
+                    )
         delivered_ack = _deliver_matching(c, "AppendEntriesResp", "n2")
         c.in_flight.clear()
 
