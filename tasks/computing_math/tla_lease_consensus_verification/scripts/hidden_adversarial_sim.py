@@ -1302,6 +1302,21 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     c.in_flight.clear()
     c.record_snapshot("AdvanceCommit_n1", ["on_append_entries_resp"])
 
+    # Ensure commit_idx >= 2 in term 1 so CompactLog and InstallSnapshot exercise snapIdx=2 != snapTerm=1!
+    if c.nodes["n1"].commit_idx < 2:
+        c.do_client_write("n1", "v2")
+        c.record_snapshot("ClientWrite_v2", ["client_write"])
+        prev_n2_len2 = c.nodes["n2"].last_log_idx()
+        _deliver_matching(c, "AppendEntries", "n2")
+        c.in_flight = [
+            m for m in c.in_flight if m.get("type") == "AppendEntriesResp" and m.get("dst") == "n1"
+        ]
+        delta_n2_2 = max(1, c.nodes["n2"].last_log_idx() - prev_n2_len2)
+        c.record_snapshot("ReplicateEntry_n1_n2_v2", ["on_append_entries"] * delta_n2_2)
+        _deliver_matching(c, "AppendEntriesResp", "n1")
+        c.in_flight.clear()
+        c.record_snapshot("AdvanceCommit_n1_v2", ["on_append_entries_resp"])
+
     # Leader lease acquisition, linearizable read, fenced write
     c.do_start_lease("n1")
     c.record_snapshot("StartLeaseRound_n1", ["start_lease_round"])
@@ -1314,12 +1329,26 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     c.do_fenced_write("n1", "v1")
     c.record_snapshot("EmitFencedWrite_n1", ["emit_fenced_write"])
 
-    # Log compaction on n1 + InstallSnapshot to lagging n3
+    # Log compaction on n1 (idx >= 2 in term 1) + InstallSnapshot to lagging n3
     c.do_compact("n1", c.nodes["n1"].commit_idx)
     c.record_snapshot("CompactLog_n1", ["compact_log"])
     _deliver_matching(c, "InstallSnapshot", "n3")
     c.in_flight.clear()
     c.record_snapshot("HandleInstallSnapshot_n3", ["on_install_snapshot"])
+    if (
+        c.nodes["n1"].snap_idx < 2
+        or c.nodes["n1"].snap_term != 1
+        or c.nodes["n3"].snap_idx < 2
+        or c.nodes["n3"].snap_term != 1
+    ):
+        return {
+            "ok": False,
+            "error": (
+                "refinement trace failed to compact and install snap_idx>=2 in term 1 "
+                f"(n1=({c.nodes['n1'].snap_idx},{c.nodes['n1'].snap_term}), "
+                f"n3=({c.nodes['n3'].snap_idx},{c.nodes['n3'].snap_term}))"
+            ),
+        }
 
     # Crash n1, advance realTime 1 tick at a time until n2's lease promise expires (rt 1 -> 8)
     c.do_crash("n1")

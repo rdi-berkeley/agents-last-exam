@@ -1569,12 +1569,26 @@ def evaluate_fixed_tla(
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
         }
+        # Allow term-3 leader n2 in attack_8b to either replicate immediately (22->23) OR append a current-term
+        # no-op before replicating (22->100->23), so valid noop-before-replicate repairs reach setup pc=23 cleanly
+        # while both paths still expose stale commits at pc=23->24!
+        extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any]]]] = {
+            "attack_8b_five_node_stale_commit_noop_first": [
+                (22, 100, "AppendNoop", {"l": "n2"}),
+                (100, 23, "ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}),
+            ],
+        }
 
         for atk_name, atk_steps in attack_defs.items():
-            disj = "\n".join(
+            disj_lines = [
                 f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
                 for idx, (act, args) in enumerate(atk_steps)
-            )
+            ]
+            for src_pc, dst_pc, act, args in extra_attack_branches.get(atk_name, []):
+                disj_lines.append(
+                    f"    \\/ (atkPc = {src_pc} /\\ atkPc' = {dst_pc} /\\ {_build_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                )
+            disj = "\n".join(disj_lines)
             mod_name = f"Atk_{atk_name}"
             setup_pc = setup_targets.get(atk_name, len(atk_steps) - 1)
             mod_src = (
@@ -1585,7 +1599,7 @@ def evaluate_fixed_tla(
                 "AtkInit == EvalInit /\\ atkPc = 0\n"
                 "AtkNext ==\n" + disj + "\n"
                 "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
-                f"NotAtkSetupReached == atkPc < {setup_pc}\n"
+                f"NotAtkSetupReached == atkPc /= {setup_pc}\n"
                 "====\n"
             )
             (wdir / f"{mod_name}.tla").write_text(mod_src, encoding="utf-8")
@@ -1617,7 +1631,12 @@ def evaluate_fixed_tla(
         def _run_safety_job(name: str, mod_file: str, cfg_txt: str, extra: list[str]):
             cfg_name = f"{name}.cfg"
             (wdir / cfg_name).write_text(cfg_txt, encoding="utf-8")
-            job_timeout = 90 if name == "check_bfs_exhaustive_2entry" else 40
+            job_timeout = (
+                90
+                if name
+                in ("check_bfs_exhaustive_2entry", "check_e_five_node_sim", "check_d_combined_sim")
+                else 45
+            )
             rc, out = _run_tlc(
                 wdir,
                 mod_file,
@@ -2399,7 +2418,7 @@ def evaluate_tla_indinv(
             '    \\/ (regPc = 11 /\\ regPc\' = 12 /\\ CompactLog("n3", 1) /\\ Next)\n'
             '    \\/ (regPc = 12 /\\ regPc\' = 13 /\\ (\\E m \\in snapMsgs : HandleInstallSnapshot("n2", m)) /\\ Next)\n'
             "RegSpec == RegInit /\\ [][RegNext]_regVars\n"
-            "NotRegSetup == regPc < 12\n"
+            "NotRegSetup == regPc /= 12\n"
             "====\n"
         )
         (wdir / "EvalIndInvSnapReg.tla").write_text(reg_tla, encoding="utf-8")
@@ -2467,17 +2486,17 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ AppendNoop("n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 15 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
             "    \\/ (reg5Pc = 15 /\\ reg5Pc' = 20 /\\ TickClock /\\ Next)\n"
-            "    \\/ (reg5Pc \\in 20..25 /\\ reg5Pc' = reg5Pc + 1 /\\ TickClock /\\ Next)\n"
-            '    \\/ (reg5Pc = 26 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
+            "    \\/ (reg5Pc \\in 20..27 /\\ reg5Pc' = reg5Pc + 1 /\\ TickClock /\\ Next)\n"
+            '    \\/ (reg5Pc = 28 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
             "Reg5Spec == Reg5Init /\\ [][Reg5Next]_reg5Vars\n"
-            "NotReg5Reached == reg5Pc < 16\n"
+            "NotReg5Reached == reg5Pc /= 16\n"
             "====\n"
         )
         (wdir / "EvalIndInvFiveNodeReg.tla").write_text(reg5_tla, encoding="utf-8")
         cfg_reg5_base = (
             "SPECIFICATION Reg5Spec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
-            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 10\n  MaxDrift = 1\n"
+            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 12\n  MaxDrift = 1\n"
             "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
         )
         (wdir / "reg5.cfg").write_text(

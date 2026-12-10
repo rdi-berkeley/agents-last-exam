@@ -1161,3 +1161,69 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4a_si2
     assert not g4b_si2
     assert d4_si2.get("total_violations", 0) >= 2
+
+    # 47. Valid repair requiring AppendNoop before ReplicateEntry on every new leader PASSES Gate 2 attack_8b!
+    noop_before_rep = tmp_path / "noop_before_rep"
+    shutil.copytree(nf_matched, noop_before_rep)
+    nbr_tla_p = noop_before_rep / "spec" / "LeaseRaftF_fixed.tla"
+    nbr_src = nf_tla_src.replace(
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]',
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]\n'
+        "    /\\ LastLogIdx(l) > 0 /\\ LogTerm(l, LastLogIdx(l)) = term[l]",
+    )
+    assert nbr_src != nf_tla_src
+    nbr_tla_p.write_text(nbr_src, encoding="utf-8")
+    g2_nbr, d2_nbr = score_outputs.evaluate_fixed_tla(
+        noop_before_rep, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_nbr, json.dumps(d2_nbr, indent=2)
+    assert d2_nbr["attack_8b_five_node_stale_commit_noop_first"]["ok"]
+
+    # 48. Buggy noop-before-replicate spec omitting term[q]=term[l] in AdvanceCommit STILL FAILS attack_8b!
+    nbr_bug = tmp_path / "nbr_bug"
+    shutil.copytree(noop_before_rep, nbr_bug)
+    nbr_bug_src = nbr_src.replace("            /\\ term[q] = term[l]\n", "")
+    assert nbr_bug_src != nbr_src
+    (nbr_bug / "spec" / "LeaseRaftF_fixed.tla").write_text(nbr_bug_src, encoding="utf-8")
+    g2_nbrb, d2_nbrb = score_outputs.evaluate_fixed_tla(nbr_bug, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_nbrb
+    assert not d2_nbrb["attack_8b_five_node_stale_commit_noop_first"]["ok"]
+
+    # 49. Negative control blocking BOTH immediate and delayed replication paths in EvalIndInvFiveNodeReg
+    # FAILS Gate 3b indinv_five_node_partial_lease_regression (verifying NotReg5Reached == reg5Pc /= 16)!
+    block_both_reg5 = tmp_path / "block_both_reg5"
+    shutil.copytree(ref_out, block_both_reg5)
+    bb_tla = block_both_reg5 / "spec" / "LeaseRaftF_fixed.tla"
+    bb_orig = bb_tla.read_text(encoding="utf-8")
+    bb_new = bb_orig.replace(
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]',
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]\n'
+        '    /\\ ~(l = "n3" /\\ f = "n2" /\\ term[l] = 2)',
+    )
+    assert bb_new != bb_orig
+    bb_tla.write_text(bb_new, encoding="utf-8")
+    g3b_bb, d3b_bb = score_outputs.evaluate_tla_indinv(
+        block_both_reg5, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_bb
+    assert not d3b_bb["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 50. Swapping snapIdx and snapTerm in refinement_map.json FAILS Gate 4b (snapIdx=2 != snapTerm=1)!
+    swap_snap_dir = tmp_path / "swap_snap_map"
+    shutil.copytree(ref_out, swap_snap_dir)
+    rm_p = swap_snap_dir / "refinement_map.json"
+    rm_data = json.loads(rm_p.read_text(encoding="utf-8"))
+    rm_data["state_mapping"]["snapIdx"], rm_data["state_mapping"]["snapTerm"] = (
+        rm_data["state_mapping"]["snapTerm"],
+        rm_data["state_mapping"]["snapIdx"],
+    )
+    rm_p.write_text(json.dumps(rm_data, indent=2), encoding="utf-8")
+    g4a_sw, g4b_sw, d4_sw = score_outputs.evaluate_impl(
+        swap_snap_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_sw
+    assert not g4b_sw, json.dumps(d4_sw.get("refinement"), indent=2)
