@@ -1227,3 +1227,64 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert g4a_sw
     assert not g4b_sw, json.dumps(d4_sw.get("refinement"), indent=2)
+
+    # 51. Valid client-first repair permitting AppendNoop ONLY in term >= 2 PASSES BOTH Gate 2 and Gate 3b!
+    later_noop_dir = tmp_path / "later_term_noop"
+    shutil.copytree(ref_out, later_noop_dir)
+    ln_tla = later_noop_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ln_orig = ln_tla.read_text(encoding="utf-8")
+    ln_new = ln_orig.replace(
+        'AppendNoop(l) ==\n    /\\ role[l] = "Leader"',
+        'AppendNoop(l) ==\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= 2',
+    )
+    assert ln_new != ln_orig
+    ln_tla.write_text(ln_new, encoding="utf-8")
+    g2_ln, d2_ln = score_outputs.evaluate_fixed_tla(
+        later_noop_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_ln, json.dumps(d2_ln, indent=2)
+    g3b_ln, d3b_ln = score_outputs.evaluate_tla_indinv(
+        later_noop_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_ln, json.dumps(d3b_ln, indent=2)
+
+    # 52. Buggy TLA+ LeaseRead rejecting ONLY empty reads (commitIdx[l] >= 1 instead of current-term commit)
+    # FAILS Gate 2 attack_5b_stale_lease_read_nonempty!
+    empty_only_tla_dir = tmp_path / "empty_only_read_tla"
+    shutil.copytree(ref_out, empty_only_tla_dir)
+    eo_tla = empty_only_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    eo_orig = eo_tla.read_text(encoding="utf-8")
+    eo_new = eo_orig.replace(
+        "    /\\ commitIdx[l] > 0\n    /\\ LogTerm(l, commitIdx[l]) = term[l]\n",
+        "    /\\ commitIdx[l] >= 1\n",
+    )
+    assert eo_new != eo_orig
+    eo_tla.write_text(eo_new, encoding="utf-8")
+    g2_eo, d2_eo = score_outputs.evaluate_fixed_tla(
+        empty_only_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_eo
+    assert not d2_eo["attack_5b_stale_lease_read_nonempty"]["ok"]
+
+    # 53. Buggy Python lease_read rejecting ONLY empty reads (commit_idx <= 0 instead of current-term commit)
+    # FAILS Gate 4a deterministically across Suite 5 nonempty stale-read scenarios!
+    empty_only_py_dir = tmp_path / "empty_only_read_py"
+    shutil.copytree(ref_out, empty_only_py_dir)
+    eo_py = empty_only_py_dir / "impl" / "leaseraft_node.py"
+    eo_py_orig = eo_py.read_text(encoding="utf-8")
+    eo_py_new = eo_py_orig.replace(
+        "        if self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n",
+        "        if self.commit_idx <= 0:\n",
+    )
+    assert eo_py_new != eo_py_orig
+    eo_py.write_text(eo_py_new, encoding="utf-8")
+    g4a_eopy, g4b_eopy, d4_eopy = score_outputs.evaluate_impl(
+        empty_only_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_eopy
+    assert not g4b_eopy
+    assert d4_eopy.get("total_violations", 0) >= 10

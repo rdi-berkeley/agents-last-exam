@@ -1157,6 +1157,24 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
         c.drain()
         _client_write_noop_fair(c, "n1", f"lr_v1_{k}")
         c.drain()
+        # Commit a second entry on n1 while delivering ONLY its AppendEntries (which carries leader_commit=1,
+        # giving n2 BOTH entries and local commit_idx >= 1) and its AppendEntriesResp back to n1 (advancing
+        # cluster global_commit_idx >= 2 while n2.commit_idx remains strictly behind at >= 1!).
+        prev_commit = c.global_commit_idx
+        c.do_client_write("n1", f"lr_v2_{k}")
+        q1_followers = [nid for nid in sorted(q1) if nid != "n1"]
+        for fid in q1_followers:
+            _deliver_matching(c, "AppendEntries", fid)
+        while _deliver_matching(c, "AppendEntriesResp", "n1"):
+            pass
+        c.in_flight.clear()
+        nonempty_lag_setup_ok = (
+            prev_commit >= 1
+            and c.global_commit_idx >= prev_commit + 1
+            and c.nodes["n2"].commit_idx >= 1
+            and c.nodes["n2"].commit_idx < c.global_commit_idx
+            and c.nodes["n2"].last_log_idx() >= c.global_commit_idx
+        )
         # Verify lease_read is rejected BEFORE acquiring an active lease
         pre_lease_r_ok, _, _ = c.do_lease_read("n1")
         c.do_start_lease("n1")
@@ -1175,7 +1193,8 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
         c.do_start_lease("n2")
         c.drain()
         # Fair to BOTH explicit-noop leaders (pre_ok=False) AND auto-noop leaders (pre_ok=True with r_idx >= global_commit)!
-        # Any stale read (pre_ok=True with r_idx < global_commit) triggers a LinearizableLeaseRead violation above!
+        # Any stale read from a nonempty log (e.g. a buggy check rejecting only commit_idx==0 while serving
+        # commit_idx=1 < global_commit_idx=2) triggers LinearizableLeaseRead immediately!
         pre_ok, pre_idx, _ = c.do_lease_read("n2")
         if not pre_ok:
             c.do_append_noop("n2")
@@ -1188,11 +1207,12 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             post_ok, post_idx = pre_ok, pre_idx
 
         prog = (
-            (not pre_lease_r_ok)
+            nonempty_lag_setup_ok
+            and (not pre_lease_r_ok)
             and r1_ok
-            and (r1_idx is not None and r1_idx >= 1)
+            and (r1_idx is not None and r1_idx >= 2)
             and post_ok
-            and (post_idx is not None and post_idx >= 1)
+            and (post_idx is not None and post_idx >= 2)
         )
         results.append(
             {"name": f"lin_read_{k}", "ok": not c.violations and prog, "violations": c.violations}

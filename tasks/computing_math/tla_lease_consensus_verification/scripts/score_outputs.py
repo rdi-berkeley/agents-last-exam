@@ -401,6 +401,22 @@ def _build_step_expr(action: str, args: dict[str, Any]) -> str:
     raise ValueError(f"Unknown trace action: {action!r}")
 
 
+def _build_probe_step_expr(action: str, args: dict[str, Any]) -> str:
+    if action == "AppendNoopOrWrite":
+        l = _tla_val(args["l"])
+        val = _tla_val(args["val"])
+        return f"(AppendNoop({l}) \\/ ClientWrite({l}, {val}))"
+    if action == "HandleAnyMatchingSnapshot":
+        f = _tla_val(args["f"])
+        t = int(args["term"])
+        li = int(args["lastIdx"])
+        return (
+            f"(\\E m \\in snapMsgs : m.term = {t} /\\ m.lastIdx = {li} "
+            f"/\\ HandleInstallSnapshot({f}, m))"
+        )
+    return _build_step_expr(action, args)
+
+
 def _verify_single_trace(
     trace_data: dict[str, Any],
     buggy_tla_path: Path,
@@ -1267,7 +1283,7 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("AppendNoop", {"l": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("CompactLog", {"n": "n1", "idx": 1}),
@@ -1275,10 +1291,7 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n1", "idx": 2}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
-                (
-                    "HandleInstallSnapshot",
-                    {"f": "n2", "term": 1, "lastIdx": 1, "lastTerm": 1, "lastVal": "noop"},
-                ),
+                ("HandleAnyMatchingSnapshot", {"f": "n2", "term": 1, "lastIdx": 1}),
             ],
             "attack_4_crash_fencing": [
                 ("BecomeCandidate", {"n": "n1"}),
@@ -1308,7 +1321,7 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("AppendNoop", {"l": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("StartLeaseRound", {"l": "n1", "now": 1}),
@@ -1332,6 +1345,27 @@ def evaluate_fixed_tla(
                 ("ClientWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 1}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
+                ("ConfirmLease", {"l": "n2"}),
+                ("LeaseRead", {"l": "n2"}),
+            ],
+            # Deterministic nonempty-log stale-read probe: cluster commits idx 2, successor n2 has both entries
+            # but local commitIdx=1; catches specs that merely reject empty reads (commitIdx >= 1) without
+            # requiring a current-term commit barrier!
+            "attack_5b_stale_lease_read_nonempty": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n1", "idx": 2}),
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
@@ -1367,30 +1401,30 @@ def evaluate_fixed_tla(
                 ("StartLeaseRound", {"l": "n1", "now": 8}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
-            # Bug 7 (2-entry Raft 5.3 suffix commit, noop-first compatible): ReplicateEntry must bound candCommit by nextIdx!
+            # Bug 7 (2-entry Raft 5.3 suffix commit, client-first & noop-first compatible): ReplicateEntry must bound candCommit by nextIdx!
             "attack_7_unverified_suffix_commit": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("AppendNoop", {"l": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("ClientWrite", {"l": "n1", "val": "v2"}),
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
-                ("AppendNoop", {"l": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
                 ("ReplicateEntry", {"l": "n2", "f": "n1", "nextIdx": 1}),
             ],
-            # Commit-before-lease & noop-first compatible variant of attack_2 (uses AppendNoop before StartLeaseRound)
+            # Commit-before-lease & client-first/noop-first compatible variant of attack_2
             "attack_2c_tight_skew_cbl": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("AppendNoop", {"l": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("StartLeaseRound", {"l": "n1", "now": 2}),
@@ -1403,7 +1437,7 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
-                ("AppendNoop", {"l": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
@@ -1411,12 +1445,12 @@ def evaluate_fixed_tla(
                 ("GrantLease", {"f": "n3", "l": "n2", "now": 6}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
-            # Commit-before-lease & noop-first compatible variant of attack_6 (uses AppendNoop before StartLeaseRound)
+            # Commit-before-lease & client-first/noop-first compatible variant of attack_6
             "attack_6b_stale_lease_acks_cbl": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("AppendNoop", {"l": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("StartLeaseRound", {"l": "n1", "now": 1}),
@@ -1432,7 +1466,7 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
-                ("AppendNoop", {"l": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
@@ -1467,7 +1501,7 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("AppendNoop", {"l": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
                 ("StartLeaseRound", {"l": "n1", "now": 4}),
@@ -1482,7 +1516,7 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
-                ("AppendNoop", {"l": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
@@ -1523,13 +1557,13 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n3", "idx": 2}),
             ],
-            # Noop-first compatible 5-node stale-leader AdvanceCommit probe (commits idx 1 noop before ClientWrite at idx 2)
+            # Client-first & noop-first compatible 5-node stale-leader AdvanceCommit probe
             "attack_8b_five_node_stale_commit_noop_first": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
-                ("AppendNoop", {"l": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v2"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n1", "f": "n4", "nextIdx": 1}),
@@ -1541,7 +1575,7 @@ def evaluate_fixed_tla(
                 ("HandleRequestVote", {"v": "n4", "c": "n3"}),
                 ("HandleRequestVote", {"v": "n5", "c": "n3"}),
                 ("BecomeLeader", {"n": "n3"}),
-                ("AppendNoop", {"l": "n3"}),
+                ("AppendNoopOrWrite", {"l": "n3", "val": "v2"}),
                 ("BecomeCandidate", {"n": "n2"}),
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n4", "c": "n2"}),
@@ -1555,7 +1589,7 @@ def evaluate_fixed_tla(
                 ("HandleRequestVote", {"v": "n4", "c": "n3"}),
                 ("HandleRequestVote", {"v": "n5", "c": "n3"}),
                 ("BecomeLeader", {"n": "n3"}),
-                ("AppendNoop", {"l": "n3"}),
+                ("AppendNoopOrWrite", {"l": "n3", "val": "v2"}),
                 ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 2}),
                 ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 3}),
                 ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
@@ -1566,27 +1600,28 @@ def evaluate_fixed_tla(
 
         setup_targets = {
             "attack_3_stale_snapshot": 11,
+            "attack_5b_stale_lease_read_nonempty": 12,
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
         }
         # Allow term-3 leader n2 in attack_8b to either replicate immediately (22->23) OR append a current-term
-        # no-op before replicating (22->100->23), so valid noop-before-replicate repairs reach setup pc=23 cleanly
-        # while both paths still expose stale commits at pc=23->24!
+        # entry (no-op or client write) before replicating (22->100->23), so valid noop-before-replicate repairs
+        # reach setup pc=23 cleanly while both paths still expose stale commits at pc=23->24!
         extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any]]]] = {
             "attack_8b_five_node_stale_commit_noop_first": [
-                (22, 100, "AppendNoop", {"l": "n2"}),
+                (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}),
                 (100, 23, "ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}),
             ],
         }
 
         for atk_name, atk_steps in attack_defs.items():
             disj_lines = [
-                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
                 for idx, (act, args) in enumerate(atk_steps)
             ]
             for src_pc, dst_pc, act, args in extra_attack_branches.get(atk_name, []):
                 disj_lines.append(
-                    f"    \\/ (atkPc = {src_pc} /\\ atkPc' = {dst_pc} /\\ {_build_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                    f"    \\/ (atkPc = {src_pc} /\\ atkPc' = {dst_pc} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
                 )
             disj = "\n".join(disj_lines)
             mod_name = f"Atk_{atk_name}"
@@ -2407,7 +2442,7 @@ def evaluate_tla_indinv(
             '    \\/ (regPc = 0  /\\ regPc\' = 1  /\\ BecomeCandidate("n1") /\\ Next)\n'
             '    \\/ (regPc = 1  /\\ regPc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
             '    \\/ (regPc = 2  /\\ regPc\' = 3  /\\ BecomeLeader("n1") /\\ Next)\n'
-            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ AppendNoop("n1") /\\ Next)\n'
+            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ (AppendNoop("n1") \\/ ClientWrite("n1", "v1")) /\\ Next)\n'
             '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
             '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
@@ -2473,7 +2508,7 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 1  /\\ reg5Pc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 2  /\\ reg5Pc\' = 3  /\\ HandleRequestVote("n3", "n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 3  /\\ reg5Pc\' = 4  /\\ BecomeLeader("n1") /\\ Next)\n'
-            '    \\/ (reg5Pc = 4  /\\ reg5Pc\' = 5  /\\ AppendNoop("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 4  /\\ reg5Pc\' = 5  /\\ (AppendNoop("n1") \\/ ClientWrite("n1", "v1")) /\\ Next)\n'
             '    \\/ (reg5Pc = 5  /\\ reg5Pc\' = 6  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (reg5Pc = 6  /\\ reg5Pc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 7  /\\ reg5Pc\' = 8  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
@@ -2483,7 +2518,7 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 11 /\\ reg5Pc\' = 12 /\\ HandleRequestVote("n4", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 12 /\\ reg5Pc\' = 13 /\\ HandleRequestVote("n5", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 13 /\\ reg5Pc\' = 14 /\\ BecomeLeader("n3") /\\ Next)\n'
-            '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ AppendNoop("n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ (AppendNoop("n3") \\/ ClientWrite("n3", "v2")) /\\ Next)\n'
             '    \\/ (reg5Pc = 15 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
             "    \\/ (reg5Pc = 15 /\\ reg5Pc' = 20 /\\ TickClock /\\ Next)\n"
             "    \\/ (reg5Pc \\in 20..27 /\\ reg5Pc' = reg5Pc + 1 /\\ TickClock /\\ Next)\n"
