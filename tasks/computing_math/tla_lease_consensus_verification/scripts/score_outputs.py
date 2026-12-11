@@ -620,51 +620,77 @@ def evaluate_bug_traces(
     has_skew_or_vote_trace = False
     seen_ids: set[str] = set()
     seen_files: set[str] = set()
+    entry_errors: list[str] = []
     per_bug: dict[str, Any] = {}
     tasks_to_run: list[tuple[str, str, dict[str, Any], str]] = []
-    for entry in bugs:
+    for idx, entry in enumerate(bugs):
         if not isinstance(entry, dict):
+            entry_errors.append(f"entry[{idx}]: malformed non-object entry")
             continue
-        bid = str(entry.get("bug_id", "unknown"))
-        trel = str(entry.get("trace_file", ""))
-        vprop = str(entry.get("violated_property", ""))
+        raw_bid = entry.get("bug_id")
+        raw_trel = entry.get("trace_file")
+        raw_vprop = entry.get("violated_property")
+        if not isinstance(raw_bid, str) or not raw_bid.strip():
+            entry_errors.append(f"entry[{idx}]: missing or invalid bug_id")
+            continue
+        if not isinstance(raw_trel, str) or not raw_trel.strip():
+            entry_errors.append(f"entry[{idx}] ({raw_bid}): missing or invalid trace_file")
+            continue
+        if not isinstance(raw_vprop, str) or not raw_vprop.strip():
+            entry_errors.append(f"entry[{idx}] ({raw_bid}): missing or invalid violated_property")
+            continue
+        bid = raw_bid.strip()
+        trel = raw_trel.strip()
+        vprop = raw_vprop.strip()
         root_cause = entry.get("root_cause")
         affected_actions = entry.get("affected_actions")
         if bid in seen_ids or trel in seen_files:
-            per_bug[bid] = {"ok": False, "error": f"duplicate bug_id or trace_file ({bid}, {trel})"}
+            entry_errors.append(f"entry[{idx}]: duplicate bug_id or trace_file ({bid}, {trel})")
             continue
         seen_ids.add(bid)
         seen_files.add(trel)
         if not isinstance(root_cause, str) or len(root_cause.strip()) < 15:
-            per_bug[bid] = {"ok": False, "error": "missing or too-short root_cause diagnosis"}
+            err = "missing or too-short root_cause diagnosis"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
             continue
         if (
             not isinstance(affected_actions, list)
             or not affected_actions
             or not all(isinstance(a, str) and a in REQUIRED_TLA_ACTIONS for a in affected_actions)
         ):
-            per_bug[bid] = {
-                "ok": False,
-                "error": "affected_actions must be a non-empty list of valid TLA+ action names",
-            }
+            err = "affected_actions must be a non-empty list of valid TLA+ action names"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
             continue
         tpath = (output_dir / trel).resolve()
         if not tpath.is_relative_to(output_dir.resolve()) or not tpath.is_file():
-            per_bug[bid] = {"ok": False, "error": f"missing trace file {trel}"}
+            err = f"missing trace file {trel}"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
             continue
         try:
             tdata = json.loads(tpath.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            per_bug[bid] = {"ok": False, "error": f"invalid trace json: {exc}"}
+            err = f"invalid trace json: {exc}"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
             continue
         if tdata.get("violated_property") != vprop:
-            per_bug[bid] = {
-                "ok": False,
-                "error": "violated_property mismatch between report and trace",
-            }
+            err = "violated_property mismatch between report and trace"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
             continue
         sig = json.dumps({"vprop": vprop, "steps": tdata.get("steps")}, sort_keys=True)
         tasks_to_run.append((bid, vprop, tdata, sig))
+
+    if entry_errors or not tasks_to_run:
+        return False, {
+            "error": "bug_report.json contains duplicate or malformed entries",
+            "entry_errors": entry_errors,
+            "all_entries_ok": False,
+            "per_bug": per_bug,
+        }
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [
@@ -726,10 +752,23 @@ def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
     for act in REQUIRED_TLA_ACTIONS:
         if not re.search(rf"^\s*{act}\s*(\(|==)", tla_src, flags=re.MULTILINE):
             return False, f"missing required action definition {act}"
+    for prop in ("CommitMonotonicityProp", "LinearizableReadProp"):
+        if not re.search(rf"^\s*{prop}\s*==", tla_src, flags=re.MULTILINE):
+            return False, f"missing required action property definition {prop}"
     if not re.search(
         r"^\s*Spec\s*==\s*Init\s*/\\\s*\[\]\s*\[\s*Next\s*\]_vars\b", tla_src, flags=re.MULTILINE
     ):
         return False, "Spec must be defined as Init /\\ [][Next]_vars"
+    return True, "ok"
+
+
+def _check_cfg_interface(cfg_src: str) -> tuple[bool, str]:
+    # Strip TLA+ line comments (\* ...) and block comments ((* ... *)) before checking named properties
+    cleaned = re.sub(r"\(\*.*?\*\)", " ", cfg_src, flags=re.DOTALL)
+    cleaned = re.sub(r"\\\*[^\n]*", "", cleaned)
+    for prop in ("CommitMonotonicityProp", "LinearizableReadProp"):
+        if not re.search(rf"\b{prop}\b", cleaned):
+            return False, f"LeaseRaftF_fixed.cfg must include required property {prop}"
     return True, "ok"
 
 
@@ -1111,6 +1150,9 @@ def evaluate_fixed_tla(
     iface_ok, iface_msg = _check_tla_interface(tla_src)
     if not iface_ok:
         return False, {"error": f"interface violation: {iface_msg}"}
+    cfg_iface_ok, cfg_iface_msg = _check_cfg_interface(cfg_src)
+    if not cfg_iface_ok:
+        return False, {"error": f"cfg interface violation: {cfg_iface_msg}"}
 
     results: dict[str, Any] = {}
     with tempfile.TemporaryDirectory(prefix="ale_fixed_") as tmp:

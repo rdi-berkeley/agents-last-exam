@@ -1288,3 +1288,100 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4a_eopy
     assert not g4b_eopy
     assert d4_eopy.get("total_violations", 0) >= 10
+
+    # 54. Valid Python node declining first-term append_noop (term < 2) COMBINED WITH commit-before-lease
+    # PASSES BOTH Gate 4a (50/50) and Gate 4b!
+    cbl_later_noop_dir = tmp_path / "cbl_later_noop_py"
+    shutil.copytree(ref_out, cbl_later_noop_dir)
+    cln_tla = cbl_later_noop_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cln_tla.write_text(
+        cln_tla.read_text(encoding="utf-8")
+        .replace(
+            'AppendNoop(l) ==\n    /\\ role[l] = "Leader"',
+            'AppendNoop(l) ==\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= 2',
+        )
+        .replace(
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"',
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+        ),
+        encoding="utf-8",
+    )
+    cln_py = cbl_later_noop_dir / "impl" / "leaseraft_node.py"
+    cln_orig = cln_py.read_text(encoding="utf-8")
+    cln_new = cln_orig.replace(
+        "    def append_noop(self, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return False, []",
+        "    def append_noop(self, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader" or self.term < 2:\n'
+        "            return False, []",
+    ).replace(
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []",
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader" or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n'
+        "            return []",
+    )
+    assert cln_new != cln_orig
+    cln_py.write_text(cln_new, encoding="utf-8")
+    g4a_cln, g4b_cln, d4_cln = score_outputs.evaluate_impl(
+        cbl_later_noop_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cln, json.dumps(d4_cln, indent=2)
+    assert g4b_cln, json.dumps(d4_cln.get("refinement"), indent=2)
+
+    # 55. Removing CommitMonotonicityProp & LinearizableReadProp from BOTH .tla and .cfg FAILS Gate 2!
+    no_props_dir = tmp_path / "no_action_props"
+    shutil.copytree(ref_out, no_props_dir)
+    np_tla = no_props_dir / "spec" / "LeaseRaftF_fixed.tla"
+    np_tla_orig = np_tla.read_text(encoding="utf-8")
+    np_tla_new = np_tla_orig.replace("CommitMonotonicityProp ==", "RemovedPropA ==").replace(
+        "LinearizableReadProp ==", "RemovedPropB =="
+    )
+    assert np_tla_new != np_tla_orig
+    np_tla.write_text(np_tla_new, encoding="utf-8")
+    np_cfg = no_props_dir / "spec" / "LeaseRaftF_fixed.cfg"
+    np_cfg_orig = np_cfg.read_text(encoding="utf-8")
+    np_cfg_new = np_cfg_orig.replace("PROPERTY CommitMonotonicityProp\n", "").replace(
+        "PROPERTY LinearizableReadProp\n", ""
+    )
+    assert np_cfg_new != np_cfg_orig
+    np_cfg.write_text(np_cfg_new, encoding="utf-8")
+    g2_np, _ = score_outputs.evaluate_fixed_tla(no_props_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_np
+
+    # 56. Gate 1 rejects duplicate bug_id entries and malformed non-dict entries BEFORE replay!
+    dup_id_dir = tmp_path / "dup_bug_id"
+    shutil.copytree(ref_out, dup_id_dir)
+    dup_rep_p = dup_id_dir / "bug_report.json"
+    dup_rep = json.loads(dup_rep_p.read_text(encoding="utf-8"))
+    dup_rep["bugs"].append(dict(dup_rep["bugs"][0]))
+    dup_rep_p.write_text(json.dumps(dup_rep, indent=2), encoding="utf-8")
+    g1_dup, d1_dup = score_outputs.evaluate_bug_traces(
+        dup_id_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_dup
+    assert d1_dup.get("entry_errors")
+
+    malformed_dir = tmp_path / "malformed_bug_entry"
+    shutil.copytree(ref_out, malformed_dir)
+    mf_rep_p = malformed_dir / "bug_report.json"
+    mf_rep = json.loads(mf_rep_p.read_text(encoding="utf-8"))
+    mf_rep["bugs"].append("not-a-dict")
+    mf_rep_p.write_text(json.dumps(mf_rep, indent=2), encoding="utf-8")
+    g1_mf, d1_mf = score_outputs.evaluate_bug_traces(
+        malformed_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_mf
+    assert d1_mf.get("entry_errors")

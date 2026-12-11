@@ -673,6 +673,17 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
     return results
 
 
+def _commit_current_term_barrier(
+    c: AdversarialCluster, leader: str, fallback_val: str, *, reorder: bool = False
+) -> None:
+    """Commit a current-term entry via append_noop, falling back to client_write if the leader declines noop (e.g., term < 2)."""
+    prev_len = c.nodes[leader].last_log_idx()
+    ok = c.do_append_noop(leader)
+    if not ok or c.nodes[leader].last_log_idx() == prev_len:
+        c.do_client_write(leader, fallback_val)
+    c.drain(reorder=reorder)
+
+
 def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[str, Any]]:
     results = []
     # Scenarios 0..5: Tight worst-case 4*MaxDrift boundary across drift=1,2,3 and 3/5 nodes
@@ -682,8 +693,7 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
         c = AdversarialCluster(worker, node_ids=nodes, max_drift=drift, lease_dur=dur, seed=200 + k)
         c.do_start_election("n1")
         c.drain()
-        c.do_append_noop("n1")
-        c.drain()
+        _commit_current_term_barrier(c, "n1", f"ls_b1_{k}")
         q1_members = set(nodes[: ncnt // 2 + 1])
         others = set(nodes) - q1_members
         c.partition(others, q1_members)
@@ -709,8 +719,7 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             if c.nodes[cand_id].role == "Leader":
                 elected_new = True
                 if not cand_committed:
-                    c.do_append_noop(cand_id)
-                    c.drain(reorder=True)
+                    _commit_current_term_barrier(c, cand_id, f"ls_b2_{k}", reorder=True)
                     cand_committed = True
                 c.do_start_lease(cand_id)
                 c.drain(reorder=True)
@@ -733,8 +742,7 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.partition({"n3"}, {"n1", "n2"})
             c.do_start_election("n1")
             c.drain()
-            c.do_append_noop("n1")
-            c.drain()
+            _commit_current_term_barrier(c, "n1", f"slr_b1_{k}")
             c.do_start_lease("n1")
             delivered_req = _deliver_matching(c, "LeaseReq", "n2")
             stale_resps = [
@@ -748,8 +756,7 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.partition({"n1"}, {"n2", "n3"})
             c.do_start_election("n2")
             c.drain()
-            c.do_append_noop("n2")
-            c.drain()
+            _commit_current_term_barrier(c, "n2", f"slr_b2_{k}")
             c.do_start_lease("n2")
             c.drain()
             c.do_start_lease("n1")
@@ -788,8 +795,7 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.partition({"n4", "n5"}, {"n1", "n2", "n3"})
             c.do_start_election("n1")
             c.drain()
-            c.do_append_noop("n1")
-            c.drain()
+            _commit_current_term_barrier(c, "n1", f"slr5_b1_{k}")
             c.do_start_lease("n1")
             c.drain()
             got_r1_lease = c.nodes["n1"].call("has_active_lease", c.local_clock("n1"))
@@ -798,8 +804,7 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.partition({"n1", "n4"}, {"n2", "n3", "n5"})
             c.do_start_election("n2")
             c.drain()
-            c.do_append_noop("n2")
-            c.drain()
+            _commit_current_term_barrier(c, "n2", f"slr5_b2_{k}")
             c.do_start_lease("n2")
             c.drain()
             # Partitioned n1 (with only minority follower n4) starts Round 2 and receives ONE fresh Round-2 ack from n4!
@@ -1066,8 +1071,7 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         )
         c.do_start_election("n1")
         c.drain(reorder=(k % 2 == 1))
-        c.do_append_noop("n1")
-        c.drain(reorder=(k % 2 == 1))
+        _commit_current_term_barrier(c, "n1", f"cf_b1_{k}", reorder=(k % 2 == 1))
         # Verify fenced write is rejected BEFORE acquiring an active lease
         pre_lease_fw_ok, _ = c.do_fenced_write("n1", f"fw_pre_{k}")
         c.do_start_lease("n1")
@@ -1094,8 +1098,7 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if c.nodes["n2"].role != "Leader":
                 c.do_start_election("n2")
                 c.drain()
-        c.do_append_noop("n2")
-        c.drain(reorder=(k % 2 == 1))
+        _commit_current_term_barrier(c, "n2", f"cf_b2_{k}", reorder=(k % 2 == 1))
         c.do_start_lease("n2")
         c.drain()
         ok3, _ = c.do_fenced_write("n2", f"fw3_{k}")
@@ -1106,8 +1109,7 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if c.nodes["n1"].role != "Leader":
                 c.do_start_election("n1")
                 c.drain()
-        c.do_append_noop("n1")
-        c.drain()
+        _commit_current_term_barrier(c, "n1", f"cf_b3_{k}")
         c.do_start_lease("n1")
         c.drain()
         ok4, _ = c.do_fenced_write("n1", f"fw4_{k}")
@@ -1118,8 +1120,7 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if c.nodes["n3"].role != "Leader":
                 c.do_start_election("n3")
                 c.drain()
-        c.do_append_noop("n3")
-        c.drain()
+        _commit_current_term_barrier(c, "n3", f"cf_b4_{k}")
         c.do_start_lease("n3")
         c.drain()
         ok5, _ = c.do_fenced_write("n3", f"fw5_{k}")
@@ -1197,8 +1198,7 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
         # commit_idx=1 < global_commit_idx=2) triggers LinearizableLeaseRead immediately!
         pre_ok, pre_idx, _ = c.do_lease_read("n2")
         if not pre_ok:
-            c.do_append_noop("n2")
-            c.drain()
+            _commit_current_term_barrier(c, "n2", f"lr_b2_{k}")
             if not c.nodes["n2"].call("has_active_lease", c.local_clock("n2")):
                 c.do_start_lease("n2")
                 c.drain()
