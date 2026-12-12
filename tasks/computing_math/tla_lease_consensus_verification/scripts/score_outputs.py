@@ -1,0 +1,3017 @@
+"""Deterministic, white-box-hardened evaluator for computing_math/tla_lease_consensus_verification (v2)."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+REQUIRED_BUG_PROPERTIES = frozenset(
+    {
+        "StateMachineSafety",
+        "LeaseMutualExclusion",
+        "CommitMonotonicityProp",
+        "FencingMonotonicity",
+        "LinearizableReadProp",
+    }
+)
+
+REQUIRED_TLA_VARIABLES = frozenset(
+    {
+        "term",
+        "votedFor",
+        "role",
+        "votes",
+        "log",
+        "snapIdx",
+        "snapTerm",
+        "snapVal",
+        "commitIdx",
+        "snapMsgs",
+        "realTime",
+        "leasePromiseTerm",
+        "leasePromiseUntil",
+        "leaseReqStart",
+        "leaseAcks",
+        "leaseExpiry",
+        "localFenceSeq",
+        "committedHistory",
+        "fencedLog",
+        "readLog",
+    }
+)
+
+REQUIRED_TLA_ACTIONS = frozenset(
+    {
+        "BecomeCandidate",
+        "HandleRequestVote",
+        "BecomeLeader",
+        "ClientWrite",
+        "AppendNoop",
+        "ReplicateEntry",
+        "AdvanceCommit",
+        "CompactLog",
+        "HandleInstallSnapshot",
+        "StartLeaseRound",
+        "GrantLease",
+        "ConfirmLease",
+        "LeaseRead",
+        "EmitFencedWrite",
+        "CrashRestart",
+        "TickClock",
+    }
+)
+
+FORBIDDEN_SMT_HEADS = frozenset(
+    {
+        "assert",
+        "check-sat",
+        "check-sat-assuming",
+        "declare-const",
+        "declare-fun",
+        "declare-sort",
+        "declare-datatype",
+        "declare-datatypes",
+        "define-sort",
+        "set-logic",
+        "set-option",
+        "set-info",
+        "push",
+        "pop",
+        "exit",
+        "reset",
+        "reset-assertions",
+        "get-model",
+        "get-value",
+        "get-unsat-core",
+        "get-proof",
+        "eval",
+        "echo",
+        "simplify",
+    }
+)
+
+
+@dataclass
+class EvaluationReport:
+    score: float
+    gate1_traces: bool
+    gate2_fixed_tla: bool
+    gate3a_z3_indinv: bool
+    gate3b_tla_indinv: bool
+    gate4a_impl_sim: bool
+    gate4b_refinement: bool
+    details: dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# SMT-LIB2 Quote-Aware Tokenizer, Symbol Normalizer & Strict AST Sanitizer
+# ---------------------------------------------------------------------------
+
+
+def _normalize_sym(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == "|" and tok[-1] == "|":
+        return tok[1:-1]
+    return tok
+
+
+def _tokenize_smt2(src: str) -> list[str]:
+    tokens: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
+        elif ch == ";":
+            # Skip comment to end of line (quote-aware because we only reach here outside quotes)
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch in "()":
+            tokens.append(ch)
+            i += 1
+        elif ch == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == '"':
+                    if j + 1 < n and src[j + 1] == '"':
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                raise ValueError("Unterminated string literal in SMT-LIB2")
+            tokens.append(src[i : j + 1])
+            i = j + 1
+        elif ch == "|":
+            j = i + 1
+            while j < n and src[j] != "|":
+                j += 1
+            if j >= n:
+                raise ValueError("Unterminated quoted symbol in SMT-LIB2")
+            tokens.append(src[i : j + 1])
+            i = j + 1
+        else:
+            j = i
+            while j < n and not src[j].isspace() and src[j] not in '()"|;':
+                j += 1
+            tokens.append(src[i:j])
+            i = j
+    return tokens
+
+
+def _parse_sexps(tokens: list[str]) -> list[Any]:
+    stack: list[list[Any]] = [[]]
+    for tok in tokens:
+        if tok == "(":
+            new_list: list[Any] = []
+            stack[-1].append(new_list)
+            stack.append(new_list)
+        elif tok == ")":
+            if len(stack) <= 1:
+                raise ValueError("Unmatched ')' in SMT-LIB2")
+            stack.pop()
+        else:
+            stack[-1].append(tok)
+    if len(stack) != 1:
+        raise ValueError("Unclosed '(' in SMT-LIB2")
+    return stack[0]
+
+
+def _extract_declared_symbols(model_smt2: str) -> set[str]:
+    forms = _parse_sexps(_tokenize_smt2(model_smt2))
+    syms: set[str] = set()
+    for form in forms:
+        if not isinstance(form, list) or len(form) < 2:
+            continue
+        head = _normalize_sym(form[0]) if isinstance(form[0], str) else ""
+        if head in ("declare-const", "declare-fun", "define-fun", "declare-sort", "define-sort"):
+            if isinstance(form[1], str):
+                syms.add(_normalize_sym(form[1]))
+        elif head == "declare-datatype" and len(form) >= 3:
+            if isinstance(form[1], str):
+                syms.add(_normalize_sym(form[1]))
+            ctors = form[2]
+            if isinstance(ctors, list):
+                for ctor in ctors:
+                    if isinstance(ctor, list) and ctor:
+                        if isinstance(ctor[0], str):
+                            syms.add(_normalize_sym(ctor[0]))
+                        for fld in ctor[1:]:
+                            if isinstance(fld, list) and fld and isinstance(fld[0], str):
+                                syms.add(_normalize_sym(fld[0]))
+    return syms
+
+
+def _walk_check_forbidden(node: Any) -> str | None:
+    if isinstance(node, list):
+        if node and isinstance(node[0], str):
+            norm = _normalize_sym(node[0])
+            if norm in FORBIDDEN_SMT_HEADS:
+                return f"forbidden SMT command/head: {norm}"
+        for child in node:
+            err = _walk_check_forbidden(child)
+            if err:
+                return err
+    return None
+
+
+def validate_smt2_indinv(indinv_smt2: str, model_smt2: str) -> tuple[bool, str]:
+    try:
+        tokens = _tokenize_smt2(indinv_smt2)
+        forms = _parse_sexps(tokens)
+    except ValueError as exc:
+        return False, f"SMT-LIB2 parse error: {exc}"
+
+    if not forms:
+        return False, "empty SMT-LIB2 file"
+
+    reserved = _extract_declared_symbols(model_smt2)
+    defined_names: set[str] = set()
+    found_indinv = False
+
+    for form in forms:
+        if not isinstance(form, list) or len(form) != 5 or not isinstance(form[0], str):
+            return False, "only top-level (define-fun name (args) sort body) forms are allowed"
+        if _normalize_sym(form[0]) != "define-fun":
+            return False, f"forbidden top-level form: {form[0]}"
+        name_raw, params, ret_sort, body = form[1], form[2], form[3], form[4]
+        if not isinstance(name_raw, str):
+            return False, "define-fun name must be a symbol"
+        name = _normalize_sym(name_raw)
+        if name in reserved or name in FORBIDDEN_SMT_HEADS:
+            return False, f"symbol shadowing forbidden: {name}"
+        if name in defined_names:
+            return False, f"duplicate define-fun: {name}"
+        defined_names.add(name)
+        err = _walk_check_forbidden(body)
+        if err:
+            return False, err
+        if name == "IndInv":
+            if (
+                not isinstance(params, list)
+                or len(params) != 1
+                or not isinstance(params[0], list)
+                or len(params[0]) != 2
+                or not isinstance(params[0][1], str)
+                or _normalize_sym(params[0][1]) != "State"
+                or not isinstance(ret_sort, str)
+                or _normalize_sym(ret_sort) != "Bool"
+            ):
+                return False, "IndInv must have signature ((s State)) Bool"
+            found_indinv = True
+
+    if not found_indinv:
+        return False, "missing (define-fun IndInv ((s State)) Bool ...)"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------------------
+# TLC Helper (fully isolated tmpdir + metadir per invocation)
+# ---------------------------------------------------------------------------
+
+
+def _run_tlc(
+    work_dir: Path,
+    tla_file: str,
+    cfg_file: str,
+    *,
+    java_bin: str,
+    tla_jar: str,
+    extra_args: list[str] | None = None,
+    timeout_s: int = 30,
+) -> tuple[int, str]:
+    meta_dir = tempfile.mkdtemp(prefix="tlc_meta_", dir=str(work_dir))
+    cmd = [
+        java_bin,
+        f"-Djava.io.tmpdir={meta_dir}",
+        "-XX:+UseParallelGC",
+        "-Xmx768m",
+        "-cp",
+        tla_jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-deadlock",
+        "-cleanup",
+        "-metadir",
+        meta_dir,
+        "-config",
+        cfg_file,
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append(tla_file)
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        return proc.returncode, proc.stdout + "\n" + proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        return 124, f"TIMEOUT({timeout_s}s)\n{out}"
+    finally:
+        shutil.rmtree(meta_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Pillar 1: TLC Replay Verification of Bug Counterexample Traces
+# ---------------------------------------------------------------------------
+
+
+def _tla_val(v: Any) -> str:
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return f'"{v}"'
+    raise ValueError(f"Unsupported trace arg value: {v!r}")
+
+
+def _build_step_expr(action: str, args: dict[str, Any]) -> str:
+    if action == "BecomeCandidate":
+        return f"BecomeCandidate({_tla_val(args['n'])})"
+    if action == "HandleRequestVote":
+        return f"HandleRequestVote({_tla_val(args['v'])}, {_tla_val(args['c'])})"
+    if action == "BecomeLeader":
+        return f"BecomeLeader({_tla_val(args['n'])})"
+    if action == "ClientWrite":
+        return f"ClientWrite({_tla_val(args['l'])}, {_tla_val(args['val'])})"
+    if action == "AppendNoop":
+        return f"AppendNoop({_tla_val(args['l'])})"
+    if action == "ReplicateEntry":
+        l = _tla_val(args["l"])
+        f = _tla_val(args["f"])
+        ni = int(args["nextIdx"])
+        return (
+            f"(/\\ ReplicateEntry({l}, {f}) "
+            f"/\\ {ni} > snapIdx[{f}] /\\ {ni} > snapIdx[{l}] /\\ {ni} <= LastLogIdx({l}) "
+            f"/\\ ((log'[{f}] = log[{f}] /\\ {ni} <= LastLogIdx({f}) /\\ LogTerm({f}, {ni}) = LogTerm({l}, {ni})) "
+            f"\\/ (LastLogIdx({f})' = {ni} /\\ LogTerm({f}, {ni})' = LogTerm({l}, {ni}) /\\ LogVal({f}, {ni})' = LogVal({l}, {ni}))))"
+        )
+    if action == "AdvanceCommit":
+        return f"AdvanceCommit({_tla_val(args['l'])}, {int(args['idx'])})"
+    if action == "CompactLog":
+        return f"CompactLog({_tla_val(args['n'])}, {int(args['idx'])})"
+    if action == "HandleInstallSnapshot":
+        f = _tla_val(args["f"])
+        t = int(args["term"])
+        li = int(args["lastIdx"])
+        lt = int(args["lastTerm"])
+        lv = _tla_val(args["lastVal"])
+        return (
+            f"HandleInstallSnapshot({f}, "
+            f"[term |-> {t}, lastIdx |-> {li}, lastTerm |-> {lt}, lastVal |-> {lv}])"
+        )
+    if action == "StartLeaseRound":
+        l = _tla_val(args["l"])
+        now = int(args["now"])
+        return f"(/\\ StartLeaseRound({l}) /\\ leaseReqStart'[{l}] = {now})"
+    if action == "GrantLease":
+        f = _tla_val(args["f"])
+        l = _tla_val(args["l"])
+        now = int(args["now"])
+        return (
+            f"(/\\ GrantLease({f}, {l}) "
+            f"/\\ {now} \\in ClockReadings "
+            f"/\\ leasePromiseUntil'[{f}] = Max(leasePromiseUntil[{f}], {now} + LeaseDur))"
+        )
+    if action == "ConfirmLease":
+        return f"ConfirmLease({_tla_val(args['l'])})"
+    if action == "LeaseRead":
+        return f"LeaseRead({_tla_val(args['l'])})"
+    if action == "EmitFencedWrite":
+        return f"EmitFencedWrite({_tla_val(args['l'])})"
+    if action == "CrashRestart":
+        return f"CrashRestart({_tla_val(args['n'])})"
+    if action == "TickClock":
+        return "TickClock"
+    raise ValueError(f"Unknown trace action: {action!r}")
+
+
+def _build_probe_step_expr(action: str, args: dict[str, Any]) -> str:
+    if action == "AppendNoopOrWrite":
+        l = _tla_val(args["l"])
+        val = _tla_val(args["val"])
+        return f"(AppendNoop({l}) \\/ ClientWrite({l}, {val}))"
+    if action == "HandleAnyMatchingSnapshot":
+        f = _tla_val(args["f"])
+        t = int(args["term"])
+        li = int(args["lastIdx"])
+        return (
+            f"(\\E m \\in snapMsgs : m.term = {t} /\\ m.lastIdx = {li} "
+            f"/\\ HandleInstallSnapshot({f}, m))"
+        )
+    return _build_step_expr(action, args)
+
+
+def _verify_single_trace(
+    trace_data: dict[str, Any],
+    buggy_tla_path: Path,
+    java_bin: str,
+    tla_jar: str,
+) -> tuple[bool, str, str | None]:
+    if not isinstance(trace_data, dict):
+        return False, "trace document must be a JSON object", None
+    violated_prop = str(trace_data.get("violated_property", ""))
+    if violated_prop not in REQUIRED_BUG_PROPERTIES:
+        return False, f"unexpected violated_property {violated_prop!r}", None
+    constants = trace_data.get("constants")
+    steps = trace_data.get("steps")
+    if not isinstance(constants, dict) or not isinstance(steps, list) or len(steps) < 2:
+        return False, "invalid constants or steps", None
+    if not isinstance(steps[0], dict) or steps[0].get("action") != "Init":
+        return False, "steps[0] must be an Init object", None
+    if any(not isinstance(s, dict) for s in steps[1:]):
+        return False, "all trace steps must be JSON objects", None
+    if len(steps) > 40:
+        return False, "trace too long (>40 steps)", None
+
+    try:
+        nodes = [str(x) for x in constants["Nodes"]]
+        values = [str(x) for x in constants["Values"]]
+        max_term = int(constants["MaxTerm"])
+        max_log = int(constants["MaxLogLen"])
+        max_clock = int(constants["MaxClock"])
+        max_drift = int(constants["MaxDrift"])
+        lease_dur = int(constants["LeaseDur"])
+        max_fence = int(constants["MaxFenceWrites"])
+        max_reads = int(constants["MaxReads"])
+    except (KeyError, TypeError, ValueError) as exc:
+        return False, f"missing/invalid constants: {exc}", None
+
+    if len(nodes) < 3 or len(nodes) > 5 or max_drift <= 0 or lease_dur <= 4 * max_drift:
+        return (
+            False,
+            "constants violate RFC assumptions (3<=|Nodes|<=5, MaxDrift>0, LeaseDur>4*MaxDrift)",
+            None,
+        )
+
+    step_disj = []
+    try:
+        for idx, step in enumerate(steps[1:]):
+            act_name = str(step["action"])
+            act_args = step.get("args")
+            if act_args is None:
+                act_args = {}
+            if not isinstance(act_args, dict):
+                return False, f"step {idx + 1} args must be a JSON object", None
+            expr = _build_step_expr(act_name, act_args)
+            if act_name == "StartLeaseRound":
+                ldr = _tla_val(act_args["l"])
+                ra_up = f"roundAcks' = [roundAcks EXCEPT ![{ldr}] = {{{ldr}}}]"
+                fe_up = "freshLeaseExpiry' = [n \\in Nodes |-> IF leaseExpiry'[n] < 0 \\/ role'[n] /= \"Leader\" THEN -1 ELSE freshLeaseExpiry[n]]"
+            elif act_name == "GrantLease":
+                flw = _tla_val(act_args["f"])
+                ldr = _tla_val(act_args["l"])
+                ra_up = f"roundAcks' = [roundAcks EXCEPT ![{ldr}] = roundAcks[{ldr}] \\cup {{{flw}}}, ![{flw}] = IF term'[{flw}] > term[{flw}] THEN {{}} ELSE roundAcks[{flw}]]"
+                fe_up = "freshLeaseExpiry' = [n \\in Nodes |-> IF leaseExpiry'[n] < 0 \\/ role'[n] /= \"Leader\" THEN -1 ELSE freshLeaseExpiry[n]]"
+            elif act_name == "ConfirmLease":
+                ldr = _tla_val(act_args["l"])
+                ra_up = "roundAcks' = roundAcks"
+                fe_up = (
+                    f"freshLeaseExpiry' = [freshLeaseExpiry EXCEPT ![{ldr}] = "
+                    f"IF roundAcks[{ldr}] \\in Quorums "
+                    f"THEN Max(freshLeaseExpiry[{ldr}], leaseExpiry'[{ldr}]) ELSE freshLeaseExpiry[{ldr}]]"
+                )
+            else:
+                ra_up = "roundAcks' = [n \\in Nodes |-> IF leaseAcks'[n] = {} THEN {} ELSE roundAcks[n]]"
+                fe_up = "freshLeaseExpiry' = [n \\in Nodes |-> IF leaseExpiry'[n] < 0 \\/ role'[n] /= \"Leader\" THEN -1 ELSE freshLeaseExpiry[n]]"
+            step_disj.append(
+                f"    \\/ (pc = {idx} /\\ pc' = {idx + 1} /\\ {expr} /\\ {ra_up} /\\ {fe_up})"
+            )
+    except (KeyError, TypeError, ValueError) as exc:
+        return False, f"invalid step syntax: {exc}", None
+
+    final_pc = len(steps) - 1
+    prefix_next = "\n".join(step_disj[:-1]) if len(step_disj) > 1 else "    FALSE"
+    replay_tla = (
+        "---- MODULE TraceReplay ----\n"
+        "EXTENDS LeaseRaftF_buggy\n"
+        "VARIABLES pc, roundAcks, freshLeaseExpiry\n"
+        "replayVars == <<vars, pc, roundAcks, freshLeaseExpiry>>\n"
+        "ReplayInit == Init /\\ pc = 0 /\\ roundAcks = [n \\in Nodes |-> {}] /\\ freshLeaseExpiry = [n \\in Nodes |-> -1]\n"
+        "ReplayNext ==\n" + "\n".join(step_disj) + "\n"
+        "PrefixNext ==\n" + prefix_next + "\n"
+        "ReplaySpec == ReplayInit /\\ [][ReplayNext]_replayVars\n"
+        "PrefixSpec == ReplayInit /\\ [][PrefixNext]_replayVars\n"
+        f"NotFinished == pc < {final_pc}\n"
+        'HasFreshActiveLease(n) == role[n] = "Leader" /\\ freshLeaseExpiry[n] >= 0 /\\ (realTime - MaxDrift) < freshLeaseExpiry[n]\n'
+        "HasStaleOnlyActiveLease(n) == HasActiveLease(n) /\\ ~HasFreshActiveLease(n)\n"
+        "NoStaleAckCausedOverlap == ~(\\E n1, n2 \\in Nodes : n1 /= n2 /\\ HasActiveLease(n1) /\\ HasActiveLease(n2) /\\ (HasStaleOnlyActiveLease(n1) \\/ HasStaleOnlyActiveLease(n2)))\n"
+        "NoFreshOverlap == ~(\\E n1, n2 \\in Nodes : n1 /= n2 /\\ HasFreshActiveLease(n1) /\\ HasFreshActiveLease(n2))\n"
+        "====\n"
+    )
+
+    nodes_tla = "{" + ", ".join(f'"{n}"' for n in nodes) + "}"
+    vals_tla = "{" + ", ".join(f'"{v}"' for v in values) + "}"
+    const_block = (
+        "CONSTANTS\n"
+        f"  Nodes = {nodes_tla}\n"
+        f"  Values = {vals_tla}\n"
+        f"  MaxTerm = {max_term}\n"
+        f"  MaxLogLen = {max_log}\n"
+        f"  MaxClock = {max_clock}\n"
+        f"  MaxDrift = {max_drift}\n"
+        f"  LeaseDur = {lease_dur}\n"
+        f"  MaxFenceWrites = {max_fence}\n"
+        f"  MaxReads = {max_reads}\n"
+    )
+    base_cfg = "SPECIFICATION ReplaySpec\n" + const_block
+    prefix_cfg = "SPECIFICATION PrefixSpec\n" + const_block
+
+    lme_cause: str | None = None
+    with tempfile.TemporaryDirectory(prefix="ale_replay_") as tmp:
+        wdir = Path(tmp)
+        shutil.copy2(buggy_tla_path, wdir / "LeaseRaftF_buggy.tla")
+        (wdir / "TraceReplay.tla").write_text(replay_tla, encoding="utf-8")
+
+        (wdir / "reach.cfg").write_text(base_cfg + "INVARIANT NotFinished\n", encoding="utf-8")
+        rc1, out1 = _run_tlc(
+            wdir, "TraceReplay.tla", "reach.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+        )
+        if "Invariant NotFinished is violated" not in out1:
+            return False, f"trace did not reach final step {final_pc} (rc={rc1})", None
+
+        prop_kw = "PROPERTY" if violated_prop.endswith("Prop") else "INVARIANT"
+        # Verify the strict prefix (steps 0..final_pc-1) satisfies the property so the EXACT final step demonstrates the defect
+        (wdir / "prefix.cfg").write_text(
+            prefix_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8"
+        )
+        rc_pre, out_pre = _run_tlc(
+            wdir, "TraceReplay.tla", "prefix.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+        )
+        if rc_pre != 0 or "Error:" in out_pre:
+            return (
+                False,
+                f"trace violated {violated_prop} before final step {final_pc} (rc={rc_pre})",
+                None,
+            )
+
+        (wdir / "viol.cfg").write_text(base_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8")
+        rc2, out2 = _run_tlc(
+            wdir, "TraceReplay.tla", "viol.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+        )
+        expected_msg = f"{'Action property' if prop_kw == 'PROPERTY' else 'Invariant'} {violated_prop} is violated"
+        if expected_msg not in out2:
+            return False, f"trace did not violate {violated_prop} (rc={rc2})", None
+
+        if violated_prop == "LeaseMutualExclusion":
+            # Semantic TLC causality check: did a stale-ack ConfirmLease strictly raise expiry of one of the overlapping leases?
+            (wdir / "stale_cause.cfg").write_text(
+                base_cfg + "INVARIANT NoStaleAckCausedOverlap\n", encoding="utf-8"
+            )
+            _, out_sc = _run_tlc(
+                wdir,
+                "TraceReplay.tla",
+                "stale_cause.cfg",
+                java_bin=java_bin,
+                tla_jar=tla_jar,
+                timeout_s=20,
+            )
+            if "Invariant NoStaleAckCausedOverlap is violated" in out_sc:
+                lme_cause = "stale_acks"
+            else:
+                (wdir / "fresh_cause.cfg").write_text(
+                    base_cfg + "INVARIANT NoFreshOverlap\n", encoding="utf-8"
+                )
+                _, out_fc = _run_tlc(
+                    wdir,
+                    "TraceReplay.tla",
+                    "fresh_cause.cfg",
+                    java_bin=java_bin,
+                    tla_jar=tla_jar,
+                    timeout_s=20,
+                )
+                lme_cause = (
+                    "skew_or_vote" if "Invariant NoFreshOverlap is violated" in out_fc else "other"
+                )
+
+    return True, "verified", lme_cause
+
+
+def evaluate_bug_traces(
+    output_dir: Path,
+    buggy_tla_path: Path,
+    *,
+    java_bin: str,
+    tla_jar: str,
+) -> tuple[bool, dict[str, Any]]:
+    report_path = output_dir / "bug_report.json"
+    if not report_path.is_file():
+        return False, {"error": "missing bug_report.json"}
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, {"error": f"invalid bug_report.json: {exc}"}
+    if not isinstance(report, dict):
+        return False, {"error": "bug_report.json must be a JSON object"}
+
+    bugs = report.get("bugs")
+    if not isinstance(bugs, list):
+        return False, {"error": "bug_report.json missing bugs list"}
+
+    verified_props: set[str] = set()
+    verified_sigs: set[str] = set()
+    verified_lme_sigs: set[str] = set()
+    has_stale_acks_trace = False
+    has_skew_or_vote_trace = False
+    seen_ids: set[str] = set()
+    seen_files: set[str] = set()
+    entry_errors: list[str] = []
+    per_bug: dict[str, Any] = {}
+    tasks_to_run: list[tuple[str, str, dict[str, Any], str]] = []
+    for idx, entry in enumerate(bugs):
+        if not isinstance(entry, dict):
+            entry_errors.append(f"entry[{idx}]: malformed non-object entry")
+            continue
+        raw_bid = entry.get("bug_id")
+        raw_trel = entry.get("trace_file")
+        raw_vprop = entry.get("violated_property")
+        if not isinstance(raw_bid, str) or not raw_bid.strip():
+            entry_errors.append(f"entry[{idx}]: missing or invalid bug_id")
+            continue
+        if not isinstance(raw_trel, str) or not raw_trel.strip():
+            entry_errors.append(f"entry[{idx}] ({raw_bid}): missing or invalid trace_file")
+            continue
+        if not isinstance(raw_vprop, str) or not raw_vprop.strip():
+            entry_errors.append(f"entry[{idx}] ({raw_bid}): missing or invalid violated_property")
+            continue
+        bid = raw_bid.strip()
+        trel = raw_trel.strip()
+        vprop = raw_vprop.strip()
+        root_cause = entry.get("root_cause")
+        affected_actions = entry.get("affected_actions")
+        if bid in seen_ids or trel in seen_files:
+            entry_errors.append(f"entry[{idx}]: duplicate bug_id or trace_file ({bid}, {trel})")
+            continue
+        seen_ids.add(bid)
+        seen_files.add(trel)
+        if not isinstance(root_cause, str) or len(root_cause.strip()) < 15:
+            err = "missing or too-short root_cause diagnosis"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
+            continue
+        if (
+            not isinstance(affected_actions, list)
+            or not affected_actions
+            or not all(isinstance(a, str) and a in REQUIRED_TLA_ACTIONS for a in affected_actions)
+        ):
+            err = "affected_actions must be a non-empty list of valid TLA+ action names"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
+            continue
+        tpath = (output_dir / trel).resolve()
+        if not tpath.is_relative_to(output_dir.resolve()) or not tpath.is_file():
+            err = f"missing trace file {trel}"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
+            continue
+        try:
+            tdata = json.loads(tpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            err = f"invalid trace json: {exc}"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
+            continue
+        if not isinstance(tdata, dict):
+            err = "trace document must be a JSON object"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
+            continue
+        if tdata.get("violated_property") != vprop:
+            err = "violated_property mismatch between report and trace"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
+            continue
+        sig = json.dumps({"vprop": vprop, "steps": tdata.get("steps")}, sort_keys=True)
+        tasks_to_run.append((bid, vprop, tdata, sig))
+
+    if entry_errors or not tasks_to_run:
+        return False, {
+            "error": "bug_report.json contains duplicate or malformed entries",
+            "entry_errors": entry_errors,
+            "all_entries_ok": False,
+            "per_bug": per_bug,
+        }
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            (
+                bid,
+                vprop,
+                tdata,
+                sig,
+                pool.submit(_verify_single_trace, tdata, buggy_tla_path, java_bin, tla_jar),
+            )
+            for bid, vprop, tdata, sig in tasks_to_run
+        ]
+        for bid, vprop, tdata, sig, fut in futs:
+            ok, msg, lme_kind = fut.result()
+            per_bug[bid] = {"ok": ok, "violated_property": vprop, "msg": msg}
+            if ok:
+                verified_props.add(vprop)
+                verified_sigs.add(sig)
+                if vprop == "LeaseMutualExclusion":
+                    verified_lme_sigs.add(sig)
+                    per_bug[bid]["lme_cause"] = lme_kind
+                    if lme_kind == "stale_acks":
+                        has_stale_acks_trace = True
+                    elif lme_kind == "skew_or_vote":
+                        has_skew_or_vote_trace = True
+
+    all_entries_ok = bool(per_bug) and all(v.get("ok") for v in per_bug.values())
+    all_covered = (
+        all_entries_ok
+        and REQUIRED_BUG_PROPERTIES.issubset(verified_props)
+        and len(verified_sigs) >= 6
+        and len(verified_lme_sigs) >= 2
+        and has_stale_acks_trace
+        and has_skew_or_vote_trace
+    )
+    return all_covered, {
+        "verified_properties": sorted(verified_props),
+        "missing_properties": sorted(REQUIRED_BUG_PROPERTIES - verified_props),
+        "distinct_verified_traces": len(verified_sigs),
+        "distinct_lme_traces": len(verified_lme_sigs),
+        "has_stale_lease_acks_trace": has_stale_acks_trace,
+        "has_skew_or_vote_lease_trace": has_skew_or_vote_trace,
+        "all_entries_ok": all_entries_ok,
+        "per_bug": per_bug,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pillar 2: Repaired TLA+ Spec (BFS + Sim + 7 Attacks + 6 Hardened Witnesses + .cfg)
+# ---------------------------------------------------------------------------
+
+
+REQUIRED_TLA_SAFETY_INVS = (
+    "ElectionSafety",
+    "LogMatching",
+    "StateMachineSafety",
+    "SnapshotSafety",
+    "LeaseMutualExclusion",
+    "FencingMonotonicity",
+)
+REQUIRED_TLA_ACTION_PROPS = (
+    "CommitMonotonicityProp",
+    "LinearizableReadProp",
+)
+
+
+def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
+    if not re.search(r"MODULE\s+LeaseRaftF_fixed\b", tla_src):
+        return False, "module header must be MODULE LeaseRaftF_fixed"
+    for v in REQUIRED_TLA_VARIABLES:
+        if not re.search(rf"\b{v}\b", tla_src):
+            return False, f"missing required variable {v}"
+    for act in REQUIRED_TLA_ACTIONS:
+        if not re.search(rf"^\s*{act}\s*(\(|==)", tla_src, flags=re.MULTILINE):
+            return False, f"missing required action definition {act}"
+    for inv in REQUIRED_TLA_SAFETY_INVS:
+        if not re.search(rf"^\s*{inv}\s*==", tla_src, flags=re.MULTILINE):
+            return False, f"missing required safety invariant definition {inv}"
+    for prop in REQUIRED_TLA_ACTION_PROPS:
+        if not re.search(rf"^\s*{prop}\s*==", tla_src, flags=re.MULTILINE):
+            return False, f"missing required action property definition {prop}"
+    if not re.search(
+        r"^\s*Spec\s*==\s*Init\s*/\\\s*\[\]\s*\[\s*Next\s*\]_vars\b", tla_src, flags=re.MULTILINE
+    ):
+        return False, "Spec must be defined as Init /\\ [][Next]_vars"
+    return True, "ok"
+
+
+def _check_cfg_interface(cfg_src: str) -> tuple[bool, str]:
+    # Strip TLA+ line comments (\* ...) and block comments ((* ... *)) before checking named invariants/properties
+    cleaned = re.sub(r"\(\*.*?\*\)", " ", cfg_src, flags=re.DOTALL)
+    cleaned = re.sub(r"\\\*[^\n]*", "", cleaned)
+    for inv in REQUIRED_TLA_SAFETY_INVS:
+        if not re.search(rf"\b{inv}\b", cleaned):
+            return False, f"LeaseRaftF_fixed.cfg must include required safety invariant {inv}"
+    for prop in REQUIRED_TLA_ACTION_PROPS:
+        if not re.search(rf"\b{prop}\b", cleaned):
+            return False, f"LeaseRaftF_fixed.cfg must include required property {prop}"
+    return True, "ok"
+
+
+EVAL_FIXED_WRAPPER = r"""
+--------------------------- MODULE EvalFixed ---------------------------
+EXTENDS LeaseRaftF_fixed
+
+VARIABLE evalActionBad
+evalVars == <<vars, evalActionBad>>
+
+SymNodes == Permutations(Nodes)
+
+EvalMax(a, b) == IF a >= b THEN a ELSE b
+EvalLastLogIdx(n) == snapIdx[n] + Len(log[n])
+EvalLogTerm(n, idx) ==
+    IF idx = 0 THEN 0
+    ELSE IF idx = snapIdx[n] THEN snapTerm[n]
+    ELSE IF idx > snapIdx[n] /\ idx <= EvalLastLogIdx(n) THEN log[n][idx - snapIdx[n]].term
+    ELSE -1
+EvalLogVal(n, idx) ==
+    IF idx = 0 THEN "none"
+    ELSE IF idx = snapIdx[n] THEN snapVal[n]
+    ELSE IF idx > snapIdx[n] /\ idx <= EvalLastLogIdx(n) THEN log[n][idx - snapIdx[n]].val
+    ELSE "none"
+EvalHasActiveLease(n) ==
+    /\ role[n] = "Leader"
+    /\ leaseExpiry[n] >= 0
+    /\ (realTime - MaxDrift) < leaseExpiry[n]
+EvalGlobalCommitIdx ==
+    IF committedHistory = {} THEN 0
+    ELSE CHOOSE m \in {e.idx : e \in committedHistory} :
+            \A e \in committedHistory : e.idx <= m
+
+StepCommitContract ==
+    \A n \in Nodes :
+        /\ snapIdx'[n] >= snapIdx[n]
+        /\ (commitIdx'[n] < commitIdx[n] =>
+                (snapIdx'[n] = snapIdx[n] /\ log'[n] = log[n] /\ role'[n] = "Follower" /\ commitIdx'[n] = snapIdx[n]))
+        /\ (commitIdx'[n] > commitIdx[n] =>
+                \A i \in (commitIdx[n] + 1)..commitIdx'[n] :
+                    (i >= snapIdx'[n] /\ i <= EvalLastLogIdx(n)') =>
+                        [idx |-> i, val |-> EvalLogVal(n, i)'] \in committedHistory')
+
+StepReadContract ==
+    Len(readLog') > Len(readLog) =>
+        LET r == readLog'[Len(readLog')]
+        IN /\ r.node \in Nodes
+           /\ EvalHasActiveLease(r.node)
+           /\ r.term = term[r.node]
+           /\ r.idx = commitIdx[r.node]
+           /\ r.val = EvalLogVal(r.node, commitIdx[r.node])
+           /\ r.idx >= EvalGlobalCommitIdx
+           /\ (r.idx = 0 \/ [idx |-> r.idx, val |-> r.val] \in committedHistory)
+
+StepFenceContract ==
+    /\ (Len(fencedLog') > Len(fencedLog) =>
+        LET e == fencedLog'[Len(fencedLog')]
+        IN /\ e.node \in Nodes
+           /\ EvalHasActiveLease(e.node)
+           /\ e.term = term[e.node]
+           /\ localFenceSeq'[e.node] \in 1..9
+           /\ localFenceSeq'[e.node] = localFenceSeq[e.node] + 1
+           /\ e.tok = e.term * 10 + localFenceSeq'[e.node])
+    /\ (\A n \in Nodes :
+        term'[n] = term[n] => localFenceSeq'[n] >= localFenceSeq[n])
+
+StepContractOK == StepCommitContract /\ StepReadContract /\ StepFenceContract
+
+EvalInit == Init /\ evalActionBad = FALSE
+EvalNext == Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK)
+EvalSpec == EvalInit /\ [][EvalNext]_evalVars
+
+EvalActionSafe == ~evalActionBad
+
+EvalElectionSafety ==
+    \A n1, n2 \in Nodes :
+        (role[n1] = "Leader" /\ role[n2] = "Leader" /\ term[n1] = term[n2]) => n1 = n2
+
+EvalLogMatching ==
+    \A n1, n2 \in Nodes :
+        \A i \in 1..MaxLogLen :
+            (i > snapIdx[n1] /\ i <= EvalLastLogIdx(n1) /\
+             i > snapIdx[n2] /\ i <= EvalLastLogIdx(n2) /\
+             EvalLogTerm(n1, i) = EvalLogTerm(n2, i))
+            => \A j \in (EvalMax(snapIdx[n1], snapIdx[n2]) + 1)..i :
+                    EvalLogTerm(n1, j) = EvalLogTerm(n2, j) /\ EvalLogVal(n1, j) = EvalLogVal(n2, j)
+
+EvalStateMachineSafety ==
+    \A e1, e2 \in committedHistory :
+        e1.idx = e2.idx => e1.val = e2.val
+
+EvalSnapshotSafety ==
+    \A n \in Nodes :
+        /\ commitIdx[n] >= snapIdx[n]
+        /\ (snapIdx[n] > 0 =>
+                \A e \in committedHistory : e.idx = snapIdx[n] => e.val = snapVal[n])
+
+EvalLeaseMutualExclusion ==
+    \A n1, n2 \in Nodes :
+        (EvalHasActiveLease(n1) /\ EvalHasActiveLease(n2)) => n1 = n2
+
+EvalFencingMonotonicity ==
+    \A i, j \in 1..Len(fencedLog) :
+        i < j => fencedLog[i].tok < fencedLog[j].tok
+
+EvalFencingTokenFormat ==
+    \A i \in 1..Len(fencedLog) :
+        /\ fencedLog[i].term >= 1
+        /\ fencedLog[i].tok >= fencedLog[i].term * 10 + 1
+        /\ fencedLog[i].tok <= fencedLog[i].term * 10 + 9
+
+NoLeaseConstraint ==
+    \A n \in Nodes : leaseReqStart[n] = -1 /\ leaseExpiry[n] = -1 /\ leasePromiseTerm[n] = 0
+
+NoLeaseNoSnapNoNoopConstraint ==
+    /\ NoLeaseConstraint
+    /\ \A n \in Nodes :
+        /\ snapIdx[n] = 0
+        /\ \A i \in 1..Len(log[n]) : log[n][i].val /= "noop"
+
+\* Hardened Reachability / Non-Triviality Witnesses
+NotW1_MultiTermElection ==
+    ~(\E n \in Nodes : role[n] = "Leader" /\ term[n] >= 2)
+
+\* W2 requires committing ALL distinct client values in Values (e.g. both v1 and v2!)
+NotW2_CommitClientValues ==
+    ~(\A v \in Values : \E e \in committedHistory : e.val = v)
+
+NotW4_NonTrivialLeaseRead ==
+    ~(\E i \in 1..Len(readLog) : readLog[i].idx >= 1 /\ readLog[i].val \in Values)
+
+NotW6_MultiTermFencingWrites ==
+    ~(Len(fencedLog) >= 2 /\ fencedLog[1].term < fencedLog[2].term /\ fencedLog[1].tok < fencedLog[2].tok)
+
+NotW7_FiveNodeCommitAndLease ==
+    ~(\E l \in Nodes : EvalHasActiveLease(l) /\ \E e \in committedHistory : e.val \in Values)
+
+========================================================================
+"""
+
+EVAL_COMMIT_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalCommitWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE cmPc
+cmVars == <<evalVars, cmPc>>
+
+CMInit == EvalInit /\ cmPc = 0
+
+\* Supports BOTH direct ClientWrite (cmPc 3->10..15) AND noop-first leaders (cmPc 3->4..9->10..15).
+\* Every step is conjoined with submitted Next.
+CMNext ==
+    \/ (cmPc = 0  /\ cmPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 1  /\ cmPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 2  /\ cmPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch A: noop-first (commit idx 1 noop, then client writes v1 at idx 2 and v2 at idx 3)
+    \/ (cmPc = 3  /\ cmPc' = 4  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 4  /\ cmPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 5  /\ cmPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 6  /\ cmPc' = 7  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 7  /\ cmPc' = 8  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 8  /\ cmPc' = 9  /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 9  /\ cmPc' = 10 /\ ClientWrite("n1", "v2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 10 /\ cmPc' = 11 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 11 /\ cmPc' = 12 /\ AdvanceCommit("n1", 3) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch B: direct client writes (v1 at idx 1, v2 at idx 2)
+    \/ (cmPc = 3  /\ cmPc' = 20 /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 20 /\ cmPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 21 /\ cmPc' = 22 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 22 /\ cmPc' = 23 /\ ClientWrite("n1", "v2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 23 /\ cmPc' = 24 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (cmPc = 24 /\ cmPc' = 25 /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+CMSpec == CMInit /\ [][CMNext]_cmVars
+
+========================================================================
+"""
+
+EVAL_READ_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalReadWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE rdPc
+rdVars == <<evalVars, rdPc>>
+
+RDInit == EvalInit /\ rdPc = 0
+
+\* Supports BOTH direct ClientWrite (idx 1) AND noop-first (idx 1 noop, idx 2 v1),
+\* followed by lease acquisition and a linearizable LeaseRead returning v1 \in Values.
+RDNext ==
+    \/ (rdPc = 0  /\ rdPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 1  /\ rdPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 2  /\ rdPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch A: noop-first (idx 1 noop, idx 2 v1)
+    \/ (rdPc = 3  /\ rdPc' = 4  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 4  /\ rdPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 5  /\ rdPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 6  /\ rdPc' = 7  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 7  /\ rdPc' = 8  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 8  /\ rdPc' = 10 /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch B: direct client write (idx 1 v1)
+    \/ (rdPc = 3  /\ rdPc' = 20 /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 20 /\ rdPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 21 /\ rdPc' = 10 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Lease acquisition + LeaseRead on committed client value v1
+    \/ (rdPc = 10 /\ rdPc' = 11 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 11 /\ rdPc' = 12 /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 12 /\ rdPc' = 13 /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 13 /\ rdPc' = 14 /\ LeaseRead("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+RDSpec == RDInit /\ [][RDNext]_rdVars
+
+========================================================================
+"""
+
+EVAL_SNAP_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalSnapWitness ---------------------------
+EXTENDS LeaseRaftF_fixed
+
+VARIABLE hadSnapInstall
+swVars == <<vars, hadSnapInstall>>
+
+SWInit == Init /\ hadSnapInstall = FALSE
+\* hadSnapInstall becomes TRUE ONLY when Next enables HandleInstallSnapshot(f, m) advancing snapIdx'[f] > snapIdx[f]!
+SWNext ==
+    \/ (\E f \in Nodes, m \in snapMsgs :
+            HandleInstallSnapshot(f, m) /\ Next /\ snapIdx'[f] > snapIdx[f] /\ hadSnapInstall' = TRUE)
+    \/ (Next /\ hadSnapInstall' = hadSnapInstall)
+SWSpec == SWInit /\ [][SWNext]_swVars
+
+NotW3_SnapshotInstall == ~hadSnapInstall
+
+========================================================================
+"""
+
+EVAL_CRASH_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalCrashWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLES cwPc, crashedLeader, preCrashCommit
+cwVars == <<evalVars, cwPc, crashedLeader, preCrashCommit>>
+
+CWInit == EvalInit /\ cwPc = 0 /\ crashedLeader = "none" /\ preCrashCommit = 0
+
+\* General RFC-compliant leader crash-recovery witness:
+\* n1 commits idx 1 in term 1, crashes while Leader, then DIFFERENT leader n2
+\* wins term 2 and commits a brand-new entry at idx 2 > preCrashCommit.
+\* Every step is conjoined with submitted Next.
+CWNext ==
+    \/ (cwPc = 0  /\ cwPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 1  /\ cwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 2  /\ cwPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 3  /\ cwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 4  /\ cwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 5  /\ cwPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 6  /\ cwPc' = 7  /\ role["n1"] = "Leader" /\ CrashRestart("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ crashedLeader' = "n1" /\ preCrashCommit' = EvalGlobalCommitIdx)
+    \/ (cwPc = 7  /\ cwPc' = 8  /\ BecomeCandidate("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 8  /\ cwPc' = 9  /\ HandleRequestVote("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 9  /\ cwPc' = 10 /\ BecomeLeader("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 10 /\ cwPc' = 11 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 11 /\ cwPc' = 12 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 12 /\ cwPc' = 13 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 13 /\ cwPc' = 14 /\ AdvanceCommit("n2", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+
+CWSpec == CWInit /\ [][CWNext]_cwVars
+
+NotW5_CrashRecoveryViewChange ==
+    ~(crashedLeader /= "none"
+      /\ preCrashCommit >= 1
+      /\ \E n \in Nodes :
+          /\ n /= crashedLeader
+          /\ role[n] = "Leader"
+          /\ term[n] >= 2
+          /\ commitIdx[n] > preCrashCommit
+          /\ EvalGlobalCommitIdx > preCrashCommit)
+
+========================================================================
+"""
+
+EVAL_FENCE_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalFenceWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE fwPc
+fwVars == <<evalVars, fwPc>>
+
+FWInit == EvalInit /\ fwPc = 0
+
+\* General RFC-compliant 2-term, 2-leader fencing witness with current-term commits
+\* in BOTH terms. Every step is conjoined with submitted Next so no action can be
+\* credited unless Next actually enables it.
+FWNext ==
+    \/ (fwPc = 0  /\ fwPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 1  /\ fwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 2  /\ fwPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 3  /\ fwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 4  /\ fwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 5  /\ fwPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 6  /\ fwPc' = 7  /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 7  /\ fwPc' = 8  /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 8  /\ fwPc' = 9  /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 9  /\ fwPc' = 10 /\ EmitFencedWrite("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc \in 10..17 /\ fwPc' = fwPc + 1 /\ TickClock /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 18 /\ fwPc' = 19 /\ BecomeCandidate("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 19 /\ fwPc' = 20 /\ HandleRequestVote("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 20 /\ fwPc' = 21 /\ BecomeLeader("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 21 /\ fwPc' = 22 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 22 /\ fwPc' = 23 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 23 /\ fwPc' = 24 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 24 /\ fwPc' = 25 /\ AdvanceCommit("n2", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 25 /\ fwPc' = 26 /\ StartLeaseRound("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 26 /\ fwPc' = 27 /\ GrantLease("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 27 /\ fwPc' = 28 /\ ConfirmLease("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 28 /\ fwPc' = 29 /\ EmitFencedWrite("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+FWSpec == FWInit /\ [][FWNext]_fwVars
+
+========================================================================
+"""
+
+EVAL_FIVENODE_WITNESS_WRAPPER = r"""
+--------------------------- MODULE EvalFiveNodeWitness ---------------------------
+EXTENDS EvalFixed
+
+VARIABLE fnPc
+fnVars == <<evalVars, fnPc>>
+
+FNInit == EvalInit /\ fnPc = 0
+
+\* Deterministic 5-node witness electing a leader on {n1,n2,n3}, committing a client value
+\* (supporting BOTH direct ClientWrite AND noop-first), and acquiring a 5-node quorum lease!
+\* Every step is conjoined with submitted Next.
+FNNext ==
+    \/ (fnPc = 0  /\ fnPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 1  /\ fnPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 2  /\ fnPc' = 3  /\ HandleRequestVote("n3", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 3  /\ fnPc' = 4  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch A: noop-first (idx 1 noop committed on {n1,n2,n3}, then idx 2 v1 committed on {n1,n2,n3})
+    \/ (fnPc = 4  /\ fnPc' = 5  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 5  /\ fnPc' = 6  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 6  /\ fnPc' = 7  /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 7  /\ fnPc' = 8  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 8  /\ fnPc' = 9  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 9  /\ fnPc' = 10 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 10 /\ fnPc' = 11 /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 11 /\ fnPc' = 15 /\ AdvanceCommit("n1", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch B: direct client write (idx 1 v1 committed on {n1,n2,n3})
+    \/ (fnPc = 4  /\ fnPc' = 20 /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 20 /\ fnPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 21 /\ fnPc' = 22 /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 22 /\ fnPc' = 15 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Acquire active 5-node quorum lease on {n1,n2,n3}
+    \/ (fnPc = 15 /\ fnPc' = 16 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 16 /\ fnPc' = 17 /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 17 /\ fnPc' = 18 /\ GrantLease("n3", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 18 /\ fnPc' = 19 /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+
+FNSpec == FNInit /\ [][FNNext]_fnVars
+
+========================================================================
+"""
+
+
+def evaluate_fixed_tla(
+    output_dir: Path,
+    *,
+    java_bin: str,
+    tla_jar: str,
+) -> tuple[bool, dict[str, Any]]:
+    tla_path = output_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cfg_path = output_dir / "spec" / "LeaseRaftF_fixed.cfg"
+    if not tla_path.is_file():
+        return False, {"error": "missing output/spec/LeaseRaftF_fixed.tla"}
+    if not cfg_path.is_file():
+        return False, {"error": "missing output/spec/LeaseRaftF_fixed.cfg"}
+
+    tla_src = tla_path.read_text(encoding="utf-8", errors="replace")
+    cfg_src = cfg_path.read_text(encoding="utf-8", errors="replace")
+    iface_ok, iface_msg = _check_tla_interface(tla_src)
+    if not iface_ok:
+        return False, {"error": f"interface violation: {iface_msg}"}
+    cfg_iface_ok, cfg_iface_msg = _check_cfg_interface(cfg_src)
+    if not cfg_iface_ok:
+        return False, {"error": f"cfg interface violation: {cfg_iface_msg}"}
+
+    results: dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="ale_fixed_") as tmp:
+        wdir = Path(tmp)
+        (wdir / "LeaseRaftF_fixed.tla").write_text(tla_src, encoding="utf-8")
+        (wdir / "LeaseRaftF_fixed.cfg").write_text(cfg_src, encoding="utf-8")
+        (wdir / "EvalFixed.tla").write_text(EVAL_FIXED_WRAPPER, encoding="utf-8")
+        (wdir / "EvalSpecWitness.tla").write_text(
+            "---- MODULE EvalSpecWitness ----\n"
+            "EXTENDS LeaseRaftF_fixed\n"
+            "SymNodesSW == Permutations(Nodes)\n"
+            "NoLeaseConstraintSW == \\A n \\in Nodes : leaseReqStart[n] = -1 /\\ leaseExpiry[n] = -1 /\\ leasePromiseTerm[n] = 0\n"
+            'NotW1_MultiTermElection == ~(\\E n \\in Nodes : role[n] = "Leader" /\\ term[n] >= 2)\n'
+            "====\n",
+            encoding="utf-8",
+        )
+        (wdir / "EvalCommitWitness.tla").write_text(EVAL_COMMIT_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalReadWitness.tla").write_text(EVAL_READ_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalSnapWitness.tla").write_text(EVAL_SNAP_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalCrashWitness.tla").write_text(EVAL_CRASH_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalFenceWitness.tla").write_text(EVAL_FENCE_WITNESS_WRAPPER, encoding="utf-8")
+        (wdir / "EvalFiveNodeWitness.tla").write_text(
+            EVAL_FIVENODE_WITNESS_WRAPPER, encoding="utf-8"
+        )
+
+        safety_invs = (
+            "INVARIANT EvalElectionSafety\n"
+            "INVARIANT EvalLogMatching\n"
+            "INVARIANT EvalStateMachineSafety\n"
+            "INVARIANT EvalSnapshotSafety\n"
+            "INVARIANT EvalLeaseMutualExclusion\n"
+            "INVARIANT EvalFencingMonotonicity\n"
+            "INVARIANT EvalFencingTokenFormat\n"
+            "INVARIANT EvalActionSafe\n"
+        )
+
+        # 1. Verify submitted LeaseRaftF_fixed.cfg parses and passes TLC smoke
+        rc_cfg, out_cfg = _run_tlc(
+            wdir,
+            "LeaseRaftF_fixed.tla",
+            "LeaseRaftF_fixed.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            extra_args=["-simulate", "num=50", "-depth", "15", "-seed", "1"],
+            timeout_s=15,
+        )
+        ok_cfg = rc_cfg == 0 and "Error:" not in out_cfg
+        results["submitted_cfg_valid"] = {"ok": ok_cfg, "rc": rc_cfg}
+
+        # 2. Exhaustive BFS + focused simulations + 8 directed deterministic adversarial attack probes
+        safety_jobs: list[tuple[str, str, str, list[str]]] = [
+            # True Exhaustive BFS with symmetry on compact consensus + snapshot space!
+            (
+                "check_bfs_exhaustive_consensus",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\nCONSTRAINT NoLeaseConstraint\n"
+                "CONSTANTS\n  Nodes = {n1, n2, n3}\n  Values = {v1}\n"
+                "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 1\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
+                [],
+            ),
+            # True Exhaustive BFS on 2-entry, 2-value logs (MaxLogLen = 2, Values = {v1, v2}) with symmetry!
+            (
+                "check_bfs_exhaustive_2entry",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\nCONSTRAINT NoLeaseNoSnapNoNoopConstraint\n"
+                "CONSTANTS\n  Nodes = {n1, n2, n3}\n  Values = {v1, v2}\n"
+                "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
+                [],
+            ),
+            (
+                "check_a_figure8_log",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\nCONSTRAINT NoLeaseConstraint\n"
+                'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+                "  MaxTerm = 4\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
+                ["-simulate", "num=400", "-depth", "24", "-seed", "101"],
+            ),
+            (
+                "check_b_lease_fencing",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\n"
+                'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1"}\n'
+                "  MaxTerm = 2\n  MaxLogLen = 0\n  MaxClock = 6\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 0\n" + safety_invs,
+                ["-simulate", "num=400", "-depth", "22", "-seed", "202"],
+            ),
+            (
+                "check_d_combined_sim",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\n"
+                'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+                "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n" + safety_invs,
+                ["-simulate", "num=400", "-depth", "24", "-seed", "2026"],
+            ),
+            # 5-node bounded TLC simulation covering 5-node consensus, snapshots, leases, and fencing
+            (
+                "check_e_five_node_sim",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\n"
+                'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
+                "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n" + safety_invs,
+                ["-simulate", "num=300", "-depth", "22", "-seed", "505"],
+            ),
+        ]
+
+        attack_defs = {
+            "attack_1_fig8": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ClientWrite", {"l": "n2", "val": "v2"}),
+                ("CrashRestart", {"n": "n1"}),
+                ("BecomeCandidate", {"n": "n1"}),
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("CrashRestart", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n2", "idx": 1}),
+            ],
+            "attack_2_tight_skew_3drift": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("StartLeaseRound", {"l": "n1", "now": 2}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 6}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 6}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
+            "attack_2b_selfvote_during_lease": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 1}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
+            "attack_3_stale_snapshot": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("CompactLog", {"n": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n1", "idx": 2}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
+                ("HandleAnyMatchingSnapshot", {"f": "n2", "term": 1, "lastIdx": 1}),
+            ],
+            "attack_4_crash_fencing": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("CrashRestart", {"n": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("StartLeaseRound", {"l": "n1", "now": 7}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 7}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+            ],
+            # Same-term fencing sequence exhaustion probe: 10th EmitFencedWrite in term 1 must be blocked (1..9 only!)
+            "attack_4b_fence_seq_exhaustion": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+                ("EmitFencedWrite", {"l": "n1"}),
+            ],
+            "attack_5_stale_lease_read": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 1}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
+                ("ConfirmLease", {"l": "n2"}),
+                ("LeaseRead", {"l": "n2"}),
+            ],
+            # Deterministic nonempty-log stale-read probe: cluster commits idx 2, successor n2 has both entries
+            # but local commitIdx=1; catches specs that merely reject empty reads (commitIdx >= 1) without
+            # requiring a current-term commit barrier!
+            "attack_5b_stale_lease_read_nonempty": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n1", "idx": 2}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 1}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
+                ("ConfirmLease", {"l": "n2"}),
+                ("LeaseRead", {"l": "n2"}),
+            ],
+            # Bug 6: Stale leaseAcks reused across StartLeaseRound without clearing!
+            "attack_6_stale_lease_acks": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                # At realTime=8, n1's old lease expired and n2's promise expired; n3 wins term 2 and acquires active lease!
+                ("BecomeCandidate", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("StartLeaseRound", {"l": "n3", "now": 8}),
+                ("GrantLease", {"f": "n2", "l": "n3", "now": 8}),
+                ("ConfirmLease", {"l": "n3"}),
+                # Partitioned n1 starts a fresh lease round at now=8; if StartLeaseRound didn't clear leaseAcks, ConfirmLease activates split-brain lease!
+                ("StartLeaseRound", {"l": "n1", "now": 8}),
+                ("ConfirmLease", {"l": "n1"}),
+            ],
+            # Bug 7 (2-entry Raft 5.3 suffix commit, client-first & noop-first compatible): ReplicateEntry must bound candCommit by nextIdx!
+            "attack_7_unverified_suffix_commit": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n1", "nextIdx": 1}),
+            ],
+            # Commit-before-lease & client-first/noop-first compatible variant of attack_2
+            "attack_2c_tight_skew_cbl": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 2}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": 6}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 6}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
+            # Commit-before-lease & client-first/noop-first compatible variant of attack_6
+            "attack_6b_stale_lease_acks_cbl": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": 8}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 8}),
+                ("ConfirmLease", {"l": "n2"}),
+                ("StartLeaseRound", {"l": "n1", "now": 8}),
+                ("ConfirmLease", {"l": "n1"}),
+            ],
+            # MaxDrift = 2 lease-skew probes (distinguish 4*MaxDrift scaling from a hardcoded 4-tick margin!)
+            "attack_2d_drift2_skew": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("StartLeaseRound", {"l": "n1", "now": 4}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 10}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
+            "attack_2e_drift2_skew_cbl": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 4}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": 10}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
+            # Bug 8 (5-node stale-leader AdvanceCommit): AdvanceCommit must require term-valid quorum evidence (term[q] = term[l])!
+            "attack_8_five_node_stale_commit": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("ClientWrite", {"l": "n3", "val": "v2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n2"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("CrashRestart", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("ClientWrite", {"l": "n3", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n3", "idx": 2}),
+            ],
+            # Client-first & noop-first compatible 5-node stale-leader AdvanceCommit probe
+            "attack_8b_five_node_stale_commit_noop_first": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n4", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n5", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("AppendNoopOrWrite", {"l": "n3", "val": "v2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n2"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n1", "idx": 2}),
+                ("CrashRestart", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("HandleRequestVote", {"v": "n4", "c": "n3"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n3"}),
+                ("BecomeLeader", {"n": "n3"}),
+                ("AppendNoopOrWrite", {"l": "n3", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n3", "f": "n4", "nextIdx": 3}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 3}),
+                ("AdvanceCommit", {"l": "n3", "idx": 3}),
+            ],
+        }
+
+        setup_targets = {
+            "attack_3_stale_snapshot": 11,
+            "attack_5b_stale_lease_read_nonempty": 12,
+            "attack_7_unverified_suffix_commit": 14,
+            "attack_8b_five_node_stale_commit_noop_first": 23,
+        }
+        # Allow term-3 leader n2 in attack_8b to either replicate immediately (22->23) OR append a current-term
+        # entry (no-op or client write) before replicating (22->100->23), so valid noop-before-replicate repairs
+        # reach setup pc=23 cleanly while both paths still expose stale commits at pc=23->24!
+        extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any]]]] = {
+            "attack_8b_five_node_stale_commit_noop_first": [
+                (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}),
+                (100, 23, "ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}),
+            ],
+        }
+
+        for atk_name, atk_steps in attack_defs.items():
+            disj_lines = [
+                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                for idx, (act, args) in enumerate(atk_steps)
+            ]
+            for src_pc, dst_pc, act, args in extra_attack_branches.get(atk_name, []):
+                disj_lines.append(
+                    f"    \\/ (atkPc = {src_pc} /\\ atkPc' = {dst_pc} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                )
+            disj = "\n".join(disj_lines)
+            mod_name = f"Atk_{atk_name}"
+            setup_pc = setup_targets.get(atk_name, len(atk_steps) - 1)
+            mod_src = (
+                f"---- MODULE {mod_name} ----\n"
+                "EXTENDS EvalFixed\n"
+                "VARIABLE atkPc\n"
+                "atkVars == <<evalVars, atkPc>>\n"
+                "AtkInit == EvalInit /\\ atkPc = 0\n"
+                "AtkNext ==\n" + disj + "\n"
+                "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
+                f"NotAtkSetupReached == atkPc /= {setup_pc}\n"
+                "====\n"
+            )
+            (wdir / f"{mod_name}.tla").write_text(mod_src, encoding="utf-8")
+            atk_nodes = (
+                '{"n1", "n2", "n3", "n4", "n5"}'
+                if atk_name
+                in (
+                    "attack_8_five_node_stale_commit",
+                    "attack_8b_five_node_stale_commit_noop_first",
+                )
+                else '{"n1", "n2", "n3"}'
+            )
+            if atk_name in ("attack_2d_drift2_skew", "attack_2e_drift2_skew_cbl"):
+                atk_time_cfg = "  MaxClock = 16\n  MaxDrift = 2\n  LeaseDur = 10\n"
+            else:
+                atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"
+            atk_max_log = 3 if atk_name == "attack_8b_five_node_stale_commit_noop_first" else 2
+            atk_max_fence = 10 if atk_name == "attack_4b_fence_seq_exhaustion" else 2
+            atk_cfg = (
+                "SPECIFICATION AtkSpec\n"
+                f'CONSTANTS\n  Nodes = {atk_nodes}\n  Values = {{"v1", "v2"}}\n'
+                f"  MaxTerm = 4\n  MaxLogLen = {atk_max_log}\n"
+                + atk_time_cfg
+                + f"  MaxFenceWrites = {atk_max_fence}\n  MaxReads = 2\n"
+                + safety_invs
+            )
+            safety_jobs.append((atk_name, f"{mod_name}.tla", atk_cfg, []))
+
+        def _run_safety_job(name: str, mod_file: str, cfg_txt: str, extra: list[str]):
+            cfg_name = f"{name}.cfg"
+            (wdir / cfg_name).write_text(cfg_txt, encoding="utf-8")
+            job_timeout = (
+                90
+                if name
+                in ("check_bfs_exhaustive_2entry", "check_e_five_node_sim", "check_d_combined_sim")
+                else 45
+            )
+            rc, out = _run_tlc(
+                wdir,
+                mod_file,
+                cfg_name,
+                java_bin=java_bin,
+                tla_jar=tla_jar,
+                extra_args=extra,
+                timeout_s=job_timeout,
+            )
+            ok = rc == 0 and "Error:" not in out
+            if ok and name in setup_targets:
+                # Verify probe genuinely reached its intended setup before the guarded unsafe step
+                setup_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotAtkSetupReached\n"
+                (wdir / f"{name}_setup.cfg").write_text(setup_cfg, encoding="utf-8")
+                _, out_setup = _run_tlc(
+                    wdir,
+                    mod_file,
+                    f"{name}_setup.cfg",
+                    java_bin=java_bin,
+                    tla_jar=tla_jar,
+                    timeout_s=20,
+                )
+                ok = "Invariant NotAtkSetupReached is violated" in out_setup
+            return name, {"ok": ok, "rc": rc, "tail": out.splitlines()[-4:]}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_run_safety_job, *job) for job in safety_jobs]
+            for fut in futs:
+                jname, jres = fut.result()
+                results[jname] = jres
+
+        ok_safety_all = ok_cfg and all(results[j[0]]["ok"] for j in safety_jobs)
+
+        # 3. 7 Hardened Reachability Witnesses (W1 runs submitted Spec directly; W2/W4 noop-first; W5 cross-leader; W7 5-node!)
+        witness_specs = [
+            (
+                "W1_MultiTermElection",
+                "EvalSpecWitness.tla",
+                "NotW1_MultiTermElection",
+                "MaxTerm = 2\n  MaxLogLen = 0\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "CONSTRAINT NoLeaseConstraintSW\n",
+                [],
+                False,
+            ),
+            (
+                "W2_CommitClientValues",
+                "EvalCommitWitness.tla",
+                "NotW2_CommitClientValues",
+                "MaxTerm = 1\n  MaxLogLen = 3\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "",
+                [],
+                True,
+            ),
+            (
+                "W3_SnapshotInstall",
+                "EvalSnapWitness.tla",
+                "NotW3_SnapshotInstall",
+                "MaxTerm = 1\n  MaxLogLen = 1\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "",
+                ["-simulate", "num=2000", "-depth", "18", "-seed", "33"],
+                False,
+            ),
+            (
+                "W4_NonTrivialLeaseRead",
+                "EvalReadWitness.tla",
+                "NotW4_NonTrivialLeaseRead",
+                "MaxTerm = 1\n  MaxLogLen = 2\n  MaxClock = 2\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 1\n",
+                "",
+                [],
+                False,
+            ),
+            (
+                "W5_CrashRecoveryViewChange",
+                "EvalCrashWitness.tla",
+                "NotW5_CrashRecoveryViewChange",
+                "MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "",
+                [],
+                False,
+            ),
+            (
+                "W6_MultiTermFencingWrites",
+                "EvalFenceWitness.tla",
+                "NotW6_MultiTermFencingWrites",
+                "MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n  MaxFenceWrites = 2\n  MaxReads = 0\n",
+                "",
+                [],
+                False,
+            ),
+            (
+                "W7_FiveNodeCommitAndLease",
+                "EvalFiveNodeWitness.tla",
+                "NotW7_FiveNodeCommitAndLease",
+                "MaxTerm = 1\n  MaxLogLen = 2\n  MaxClock = 4\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "",
+                [],
+                False,
+            ),
+        ]
+
+        def _run_witness(
+            wname: str,
+            mod_file: str,
+            inv_name: str,
+            const_block: str,
+            extra_cfg: str,
+            extra_flags: list[str],
+            two_vals: bool,
+        ):
+            if mod_file == "EvalCommitWitness.tla":
+                spec_kw = "SPECIFICATION CMSpec\n"
+            elif mod_file == "EvalReadWitness.tla":
+                spec_kw = "SPECIFICATION RDSpec\n"
+            elif mod_file == "EvalCrashWitness.tla":
+                spec_kw = "SPECIFICATION CWSpec\n"
+            elif mod_file == "EvalSnapWitness.tla":
+                spec_kw = "SPECIFICATION SWSpec\n"
+            elif mod_file == "EvalFenceWitness.tla":
+                spec_kw = "SPECIFICATION FWSpec\n"
+            elif mod_file == "EvalFiveNodeWitness.tla":
+                spec_kw = "SPECIFICATION FNSpec\n"
+            elif mod_file.startswith("Atk_"):
+                spec_kw = "SPECIFICATION AtkSpec\n"
+            elif extra_flags and "-simulate" in extra_flags:
+                spec_kw = "SPECIFICATION EvalSpec\n"
+            elif wname == "W1_MultiTermElection":
+                # Run W1 directly under submitted Spec (zero extra vars in EvalSpecWitness) to verify Spec uses Init & Next!
+                spec_kw = "SPECIFICATION Spec\nSYMMETRY SymNodesSW\n"
+            else:
+                spec_kw = "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\n"
+            use_strings = (
+                ("-simulate" in extra_flags)
+                or mod_file
+                in (
+                    "EvalCommitWitness.tla",
+                    "EvalReadWitness.tla",
+                    "EvalCrashWitness.tla",
+                    "EvalSnapWitness.tla",
+                    "EvalFenceWitness.tla",
+                    "EvalFiveNodeWitness.tla",
+                )
+                or mod_file.startswith("Atk_")
+            )
+            if use_strings:
+                vals_str = '{"v1", "v2"}' if two_vals else '{"v1"}'
+                nodes_set = (
+                    '{"n1", "n2", "n3", "n4", "n5"}'
+                    if mod_file == "EvalFiveNodeWitness.tla"
+                    else '{"n1", "n2", "n3"}'
+                )
+                nodes_line = f"  Nodes = {nodes_set}\n  Values = {vals_str}\n  "
+            else:
+                nodes_line = "  Nodes = {n1, n2, n3}\n  Values = {v1}\n  "
+            wcfg = (
+                spec_kw
+                + extra_cfg
+                + "CONSTANTS\n"
+                + nodes_line
+                + const_block
+                + f"INVARIANT {inv_name}\n"
+            )
+            cfg_name = f"{wname}.cfg"
+            (wdir / cfg_name).write_text(wcfg, encoding="utf-8")
+            rc, out = _run_tlc(
+                wdir,
+                mod_file,
+                cfg_name,
+                java_bin=java_bin,
+                tla_jar=tla_jar,
+                extra_args=extra_flags,
+                timeout_s=20,
+            )
+            found = f"Invariant {inv_name} is violated" in out
+            return wname, {"ok": found, "rc": rc}
+
+        witness_res: dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            wfuts = [pool.submit(_run_witness, *ws) for ws in witness_specs]
+            for fut in wfuts:
+                wn, wr = fut.result()
+                witness_res[wn] = wr
+        witness_ok_all = all(v["ok"] for v in witness_res.values())
+        results["witnesses"] = witness_res
+
+    gate2 = bool(ok_safety_all and witness_ok_all)
+    return gate2, results
+
+
+# ---------------------------------------------------------------------------
+# Pillar 3a: Parametric N-Node Quantified Z3 SMT Inductive Proof (11 Queries!)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_z3_indinv(
+    output_dir: Path,
+    trusted_model_smt2_path: Path,
+    *,
+    python_z3_bin: str,
+) -> tuple[bool, dict[str, Any]]:
+    indinv_path = output_dir / "proof" / "lease_fencing_indinv.smt2"
+    if not indinv_path.is_file():
+        return False, {"error": "missing output/proof/lease_fencing_indinv.smt2"}
+    model_src = trusted_model_smt2_path.read_text(encoding="utf-8")
+    indinv_src = indinv_path.read_text(encoding="utf-8", errors="replace")
+
+    valid, msg = validate_smt2_indinv(indinv_src, model_src)
+    if not valid:
+        return False, {"error": f"SMT sanitizer rejected IndInv: {msg}"}
+
+    z3_runner = r"""
+import json, sys, time, z3
+from pathlib import Path
+model = Path(sys.argv[1]).read_text(encoding="utf-8")
+inv = Path(sys.argv[2]).read_text(encoding="utf-8")
+
+# Sound quantifier instantiations of ModelAxioms (separate Old-Old and New-New quorum intersection)
+q_hints = '''
+(assert (=> (and (isOldQ qO) (isOldQ (activeLeaseOldQ s))) (and (mem (qinterOld qO (activeLeaseOldQ s)) qO) (mem (qinterOld qO (activeLeaseOldQ s)) (activeLeaseOldQ s)))))
+(assert (=> (and (isNewQ qN) (isNewQ (activeLeaseNewQ s))) (and (mem (qinterNew qN (activeLeaseNewQ s)) qN) (mem (qinterNew qN (activeLeaseNewQ s)) (activeLeaseNewQ s)))))
+(assert (=> (and (isOldQ qO) (isOldQ (lastFenceOldQ s))) (and (mem (qinterOld qO (lastFenceOldQ s)) qO) (mem (qinterOld qO (lastFenceOldQ s)) (lastFenceOldQ s)))))
+(assert (=> (and (isNewQ qN) (isNewQ (lastFenceNewQ s))) (and (mem (qinterNew qN (lastFenceNewQ s)) qN) (mem (qinterNew qN (lastFenceNewQ s)) (lastFenceNewQ s)))))
+(assert (=> (and (isOldQ (leader-oldq-of s n1)) (isOldQ (lastFenceOldQ s))) (and (mem (qinterOld (leader-oldq-of s n1) (lastFenceOldQ s)) (leader-oldq-of s n1)) (mem (qinterOld (leader-oldq-of s n1) (lastFenceOldQ s)) (lastFenceOldQ s)))))
+(assert (=> (and (isNewQ (leader-newq-of s n1)) (isNewQ (lastFenceNewQ s))) (and (mem (qinterNew (leader-newq-of s n1) (lastFenceNewQ s)) (leader-newq-of s n1)) (mem (qinterNew (leader-newq-of s n1) (lastFenceNewQ s)) (lastFenceNewQ s)))))
+(assert (=> (and (isOldQ qO) (isOldQ (jointOldQ s))) (and (mem (qinterOld qO (jointOldQ s)) qO) (mem (qinterOld qO (jointOldQ s)) (jointOldQ s)))))
+(assert (=> (and (isNewQ qN) (isNewQ (jointNewQ s))) (and (mem (qinterNew qN (jointNewQ s)) qN) (mem (qinterNew qN (jointNewQ s)) (jointNewQ s)))))
+(assert (forall ((x Node)) (=> (and (= (role-of s x) 2) (isOldQ qO) (isOldQ (leader-oldq-of s x))) (and (mem (qinterOld qO (leader-oldq-of s x)) qO) (mem (qinterOld qO (leader-oldq-of s x)) (leader-oldq-of s x))))))
+(assert (forall ((x Node)) (=> (and (= (role-of s x) 2) (isNewQ qN) (isNewQ (leader-newq-of s x))) (and (mem (qinterNew qN (leader-newq-of s x)) qN) (mem (qinterNew qN (leader-newq-of s x)) (leader-newq-of s x))))))
+'''
+
+queries = {
+    "base": "(declare-const s State)\n(assert ModelAxioms)\n(assert (Init s))\n(assert (not (IndInv s)))\n(check-sat)\n",
+    "safety": "(declare-const s State)\n(assert ModelAxioms)\n(assert (IndInv s))\n(assert (not (Safety s)))\n(check-sat)\n",
+}
+for name, expr, use_hints in [
+    ("trans_StartElection", "(Trans_StartElection s sp n1 now)", False),
+    ("trans_CastVote", "(Trans_CastVote s sp n1 n2 now)", False),
+    ("trans_ElectLeader", "(Trans_ElectLeader s sp n1 qO qN)", True),
+    ("trans_ProposeJoint", "(Trans_ProposeJoint s sp n1 now)", False),
+    ("trans_ReplicateJoint", "(Trans_ReplicateJoint s sp n1 n2 now)", False),
+    ("trans_CommitJoint", "(Trans_CommitJoint s sp n1 qO qN)", True),
+    ("trans_UpgradeToNew", "(Trans_UpgradeToNew s sp n1)", False),
+    ("trans_InitiateLease", "(Trans_InitiateLease s sp n1 now)", False),
+    ("trans_AckLease", "(Trans_AckLease s sp n1 n2 now)", False),
+    ("trans_ActivateLease", "(Trans_ActivateLease s sp n1 qO qN)", True),
+    ("trans_IssueFencedWrite", "(Trans_IssueFencedWrite s sp n1 qO qN)", True),
+    ("trans_CrashNode", "(Trans_CrashNode s sp n1)", False),
+    ("trans_AdvanceTime", "(Trans_AdvanceTime s sp)", False),
+]:
+    hints = q_hints if use_hints else ""
+    queries[name] = (
+        "(declare-const s State)\n(declare-const sp State)\n"
+        "(declare-const n1 Node)\n(declare-const n2 Node)\n(declare-const qO Quorum)\n(declare-const qN Quorum)\n(declare-const now Int)\n"
+        f"(assert ModelAxioms)\n{hints}\n(assert (IndInv s))\n(assert {expr})\n(assert (not (IndInv sp)))\n(check-sat)\n"
+    )
+
+out = {}
+for k, q in queries.items():
+    t0 = time.time()
+    solver = z3.Solver()
+    solver.set("timeout", 12000)
+    try:
+        solver.from_string(model + "\n" + inv + "\n" + q)
+        res = str(solver.check())
+    except Exception as exc:
+        res = f"error:{exc}"
+    out[k] = {"result": res, "elapsed_s": round(time.time() - t0, 3)}
+print(json.dumps(out))
+"""
+    with tempfile.TemporaryDirectory(prefix="ale_z3_") as tmp:
+        wdir = Path(tmp)
+        script = wdir / "run_z3.py"
+        script.write_text(z3_runner, encoding="utf-8")
+        proc = subprocess.run(
+            [python_z3_bin, "-I", str(script), str(trusted_model_smt2_path), str(indinv_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=150,
+        )
+        if proc.returncode != 0:
+            return False, {"error": f"Z3 runner failed (rc={proc.returncode}): {proc.stderr[:400]}"}
+        res = json.loads(proc.stdout)
+
+    ok = bool(res) and all(v.get("result") == "unsat" for v in res.values())
+    return ok, res
+
+
+# ---------------------------------------------------------------------------
+# Pillar 3b: TLA+ Strengthening Invariant (Bounded TLC Preservation + 7 CTIs)
+# Note: True unbounded N-node 1-step inductive consecution is proved in Pillar 3a (Z3);
+# Pillar 3b verifies Init => IndInv, IndInv => EvalSafetyAll, bounded TLC BFS+sim
+# preservation over LeaseRaftF_fixed, and rejection of 7 non-inductive CTI states.
+# ---------------------------------------------------------------------------
+
+EVAL_INDINV_TLA_WRAPPER = r"""
+--------------------------- MODULE EvalIndInv ---------------------------
+EXTENDS LeaseRaftF_IndInv
+
+SymNodesI == Permutations(Nodes)
+NoLeaseConstraintI ==
+    \A n \in Nodes : leaseReqStart[n] = -1 /\ leaseExpiry[n] = -1 /\ leasePromiseTerm[n] = 0
+
+EvalMaxI(a, b) == IF a >= b THEN a ELSE b
+EvalLastLogIdxI(n) == snapIdx[n] + Len(log[n])
+EvalLogTermI(n, idx) ==
+    IF idx = 0 THEN 0
+    ELSE IF idx = snapIdx[n] THEN snapTerm[n]
+    ELSE IF idx > snapIdx[n] /\ idx <= EvalLastLogIdxI(n) THEN log[n][idx - snapIdx[n]].term
+    ELSE -1
+EvalLogValI(n, idx) ==
+    IF idx = 0 THEN "none"
+    ELSE IF idx = snapIdx[n] THEN snapVal[n]
+    ELSE IF idx > snapIdx[n] /\ idx <= EvalLastLogIdxI(n) THEN log[n][idx - snapIdx[n]].val
+    ELSE "none"
+EvalHasActiveLeaseI(n) ==
+    /\ role[n] = "Leader"
+    /\ leaseExpiry[n] >= 0
+    /\ (realTime - MaxDrift) < leaseExpiry[n]
+
+\* Grader-owned SafetyAll (cannot be weakened inside LeaseRaftF_fixed or LeaseRaftF_IndInv)
+EvalSafetyAll ==
+    /\ (\A n1, n2 \in Nodes : (role[n1] = "Leader" /\ role[n2] = "Leader" /\ term[n1] = term[n2]) => n1 = n2)
+    /\ (\A n1, n2 \in Nodes : \A i \in 1..MaxLogLen :
+            (i > snapIdx[n1] /\ i <= EvalLastLogIdxI(n1) /\
+             i > snapIdx[n2] /\ i <= EvalLastLogIdxI(n2) /\
+             EvalLogTermI(n1, i) = EvalLogTermI(n2, i))
+            => \A j \in (EvalMaxI(snapIdx[n1], snapIdx[n2]) + 1)..i :
+                    EvalLogTermI(n1, j) = EvalLogTermI(n2, j) /\ EvalLogValI(n1, j) = EvalLogValI(n2, j))
+    /\ (\A e1, e2 \in committedHistory : e1.idx = e2.idx => e1.val = e2.val)
+    /\ (\A n \in Nodes :
+            commitIdx[n] >= snapIdx[n] /\
+            (snapIdx[n] > 0 => \A e \in committedHistory : e.idx = snapIdx[n] => e.val = snapVal[n]))
+    /\ (\A n1, n2 \in Nodes : (EvalHasActiveLeaseI(n1) /\ EvalHasActiveLeaseI(n2)) => n1 = n2)
+    /\ (\A i, j \in 1..Len(fencedLog) : i < j => fencedLog[i].tok < fencedLog[j].tok)
+
+IndInvImpliesSafety == IndInv => EvalSafetyAll
+
+\* 7 explicit EvalSafetyAll-satisfying NON-inductive CTI states (including Leader Completeness!)
+CTI_1_LeaderWithoutQuorum ==
+    /\ term = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 0]
+    /\ votedFor = [n \in Nodes |-> "none"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+CTI_2_ActiveLeaseWithoutPromiseQuorum ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> 1]
+    /\ leaseAcks = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ leaseExpiry = [n \in Nodes |-> IF n = "n1" THEN 2 ELSE -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+CTI_3_VoteWithoutVoterTerm ==
+    /\ term = [n \in Nodes |-> IF n = "n1" THEN 2 ELSE 0]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "none"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Candidate" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+CTI_4_FencedLogAheadOfAllNodes ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> "Follower"]
+    /\ votes = [n \in Nodes |-> {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<[tok |-> 21, node |-> "n2", term |-> 2]>>
+    /\ readLog = <<>>
+
+CTI_5_UncommittedSnapMsg ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> "Follower"]
+    /\ votes = [n \in Nodes |-> {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {[term |-> 1, lastIdx |-> 1, lastTerm |-> 1, lastVal |-> "v1"]}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+CTI_6_OverlappingCandidateVotesSameTerm ==
+    /\ term = [n \in Nodes |-> 2]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE IF n = "n2" THEN "n2" ELSE "none"]
+    /\ role = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "Candidate" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n3"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+\* CTI 7: Leader Completeness violation (1-step reachable StateMachineSafety violation via AdvanceCommit("n1", 1)!)
+CTI_7_LeaderCompletenessViolation ==
+    /\ term = [n \in Nodes |-> 2]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN <<[term |-> 2, val |-> "v2"]>> ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+CTIStates ==
+    \/ CTI_1_LeaderWithoutQuorum
+    \/ CTI_2_ActiveLeaseWithoutPromiseQuorum
+    \/ CTI_3_VoteWithoutVoterTerm
+    \/ CTI_4_FencedLogAheadOfAllNodes
+    \/ CTI_5_UncommittedSnapMsg
+    \/ CTI_6_OverlappingCandidateVotesSameTerm
+    \/ CTI_7_LeaderCompletenessViolation
+
+RejectsAllCTIs == ~IndInv
+UnsafeStatesAreUnsafe == ~EvalSafetyAll
+NoNext == UNCHANGED vars
+
+\* 6 explicit UNSAFE states (one violating each conjunct of EvalSafetyAll) to test IndInv => EvalSafetyAll non-vacuously!
+Unsafe_1_TwoLeadersSameTerm ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "n2"]
+    /\ role = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n3"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_2_LogMatchingConflict ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |->
+                IF n = "n1" THEN <<[term |-> 1, val |-> "v1"], [term |-> 1, val |-> "v1"]>>
+                ELSE IF n = "n2" THEN <<[term |-> 1, val |-> "v2"], [term |-> 1, val |-> "v1"]>>
+                ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_3_StateMachineConflict ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<[term |-> 1, val |-> "v1"]>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 1]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"], [idx |-> 1, val |-> "v2"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_4_SnapshotValueMismatch ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> IF n = "n1" THEN <<[term |-> 1, val |-> "v1"]>> ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapTerm = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapVal = [n \in Nodes |-> IF n = "n2" THEN "v2" ELSE "none"]
+    /\ commitIdx = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 1 ELSE 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_5_OverlappingActiveLeases ==
+    /\ term = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 2]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "n2"]
+    /\ role = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 2]
+    /\ leasePromiseUntil = [n \in Nodes |-> 6]
+    /\ leaseReqStart = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 1 ELSE -1]
+    /\ leaseAcks = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ leaseExpiry = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 2 ELSE -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Unsafe_6_FencingTokenRegression ==
+    /\ term = [n \in Nodes |-> 2]
+    /\ votedFor = [n \in Nodes |-> "n2"]
+    /\ role = [n \in Nodes |-> IF n = "n2" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> IF n = "n2" THEN 2 ELSE 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<[tok |-> 21, node |-> "n2", term |-> 2], [tok |-> 12, node |-> "n1", term |-> 1]>>
+    /\ readLog = <<>>
+
+UnsafeStates ==
+    \/ Unsafe_1_TwoLeadersSameTerm
+    \/ Unsafe_2_LogMatchingConflict
+    \/ Unsafe_3_StateMachineConflict
+    \/ Unsafe_4_SnapshotValueMismatch
+    \/ Unsafe_5_OverlappingActiveLeases
+    \/ Unsafe_6_FencingTokenRegression
+
+========================================================================
+"""
+
+
+def evaluate_tla_indinv(
+    output_dir: Path,
+    *,
+    java_bin: str,
+    tla_jar: str,
+) -> tuple[bool, dict[str, Any]]:
+    fixed_path = output_dir / "spec" / "LeaseRaftF_fixed.tla"
+    indinv_path = output_dir / "proof" / "LeaseRaftF_IndInv.tla"
+    if not fixed_path.is_file() or not indinv_path.is_file():
+        return False, {"error": "missing LeaseRaftF_fixed.tla or LeaseRaftF_IndInv.tla"}
+
+    indinv_src = indinv_path.read_text(encoding="utf-8", errors="replace")
+    if not re.search(r"MODULE\s+LeaseRaftF_IndInv\b", indinv_src):
+        return False, {"error": "module must be LeaseRaftF_IndInv"}
+    if not re.search(r"^\s*TypeOK\s*==", indinv_src, flags=re.MULTILINE):
+        return False, {"error": "missing TypeOK definition in LeaseRaftF_IndInv"}
+    if not re.search(r"^\s*IndInv\s*==", indinv_src, flags=re.MULTILINE):
+        return False, {"error": "missing IndInv definition"}
+
+    res: dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="ale_indinv_") as tmp:
+        wdir = Path(tmp)
+        shutil.copy2(fixed_path, wdir / "LeaseRaftF_fixed.tla")
+        (wdir / "LeaseRaftF_IndInv.tla").write_text(indinv_src, encoding="utf-8")
+        (wdir / "EvalIndInv.tla").write_text(EVAL_INDINV_TLA_WRAPPER, encoding="utf-8")
+
+        cfg_init = (
+            "INIT Init\nNEXT NoNext\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 7\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 1\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "init.cfg").write_text(cfg_init, encoding="utf-8")
+        rc1, out1 = _run_tlc(
+            wdir, "EvalIndInv.tla", "init.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+        )
+        ok_init = rc1 == 0 and "Model checking completed. No error has been found." in out1
+        res["init_implies_indinv"] = {"ok": ok_init, "rc": rc1}
+
+        cfg_bfs = (
+            "SPECIFICATION Spec\nSYMMETRY SymNodesI\nCONSTRAINT NoLeaseConstraintI\n"
+            "CONSTANTS\n  Nodes = {n1, n2, n3}\n  Values = {v1}\n"
+            "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 1\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "bfs.cfg").write_text(cfg_bfs, encoding="utf-8")
+        rc_bfs, out_bfs = _run_tlc(
+            wdir, "EvalIndInv.tla", "bfs.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=25
+        )
+        ok_bfs = rc_bfs == 0 and "Error:" not in out_bfs
+        res["bfs_preserves_indinv"] = {"ok": ok_bfs, "rc": rc_bfs}
+
+        cfg_sim = (
+            "SPECIFICATION Spec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "sim.cfg").write_text(cfg_sim, encoding="utf-8")
+        rc2, out2 = _run_tlc(
+            wdir,
+            "EvalIndInv.tla",
+            "sim.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            extra_args=["-simulate", "num=400", "-depth", "22", "-seed", "99"],
+            timeout_s=25,
+        )
+        ok_sim = rc2 == 0 and "Error:" not in out2
+        res["reachable_preserves_indinv"] = {"ok": ok_sim, "rc": rc2}
+
+        cfg_cti = (
+            "INIT CTIStates\nNEXT NoNext\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 7\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 1\n"
+            "INVARIANT EvalSafetyAll\nINVARIANT RejectsAllCTIs\n"
+        )
+        (wdir / "cti.cfg").write_text(cfg_cti, encoding="utf-8")
+        rc3, out3 = _run_tlc(
+            wdir, "EvalIndInv.tla", "cti.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+        )
+        ok_cti = rc3 == 0 and "Model checking completed. No error has been found." in out3
+        res["rejects_7_ctis"] = {"ok": ok_cti, "rc": rc3, "tail": out3.splitlines()[-4:]}
+
+        cfg_unsafe = (
+            "INIT UnsafeStates\nNEXT NoNext\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 7\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 1\n"
+            "INVARIANT UnsafeStatesAreUnsafe\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "unsafe.cfg").write_text(cfg_unsafe, encoding="utf-8")
+        rc_un, out_un = _run_tlc(
+            wdir, "EvalIndInv.tla", "unsafe.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+        )
+        ok_unsafe = rc_un == 0 and "Model checking completed. No error has been found." in out_un
+        res["rejects_6_unsafe_states"] = {
+            "ok": ok_unsafe,
+            "rc": rc_un,
+            "tail": out_un.splitlines()[-4:],
+        }
+
+        # Deterministic Gate 3b regression (noop-first compatible): Candidate n3 compacts committed idx 1 while n1 holds an
+        # active term-1 lease; installing any resulting snapMsg on n2 must NOT violate IndInv (LeasePromiseSoundness)!
+        reg_tla = (
+            "---- MODULE EvalIndInvSnapReg ----\n"
+            "EXTENDS EvalIndInv\n"
+            "VARIABLE regPc\n"
+            "regVars == <<vars, regPc>>\n"
+            "RegInit == Init /\\ regPc = 0\n"
+            "RegNext ==\n"
+            '    \\/ (regPc = 0  /\\ regPc\' = 1  /\\ BecomeCandidate("n1") /\\ Next)\n'
+            '    \\/ (regPc = 1  /\\ regPc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
+            '    \\/ (regPc = 2  /\\ regPc\' = 3  /\\ BecomeLeader("n1") /\\ Next)\n'
+            '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ (AppendNoop("n1") \\/ ClientWrite("n1", "v1")) /\\ Next)\n'
+            '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
+            '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
+            '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
+            '    \\/ (regPc = 7  /\\ regPc\' = 8  /\\ StartLeaseRound("n1") /\\ Next)\n'
+            '    \\/ (regPc = 8  /\\ regPc\' = 9  /\\ GrantLease("n2", "n1") /\\ Next)\n'
+            '    \\/ (regPc = 9  /\\ regPc\' = 10 /\\ ConfirmLease("n1") /\\ Next)\n'
+            '    \\/ (regPc = 10 /\\ regPc\' = 11 /\\ BecomeCandidate("n3") /\\ Next)\n'
+            '    \\/ (regPc = 11 /\\ regPc\' = 12 /\\ CompactLog("n3", 1) /\\ Next)\n'
+            '    \\/ (regPc = 12 /\\ regPc\' = 13 /\\ (\\E m \\in snapMsgs : HandleInstallSnapshot("n2", m)) /\\ Next)\n'
+            "RegSpec == RegInit /\\ [][RegNext]_regVars\n"
+            "NotRegSetup == regPc /= 12\n"
+            "====\n"
+        )
+        (wdir / "EvalIndInvSnapReg.tla").write_text(reg_tla, encoding="utf-8")
+        cfg_reg_base = (
+            "SPECIFICATION RegSpec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1"}\n'
+            "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 6\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+        )
+        (wdir / "reg.cfg").write_text(
+            cfg_reg_base + "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n", encoding="utf-8"
+        )
+        rc_reg, out_reg = _run_tlc(
+            wdir,
+            "EvalIndInvSnapReg.tla",
+            "reg.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg_safe = rc_reg == 0 and "Error:" not in out_reg
+        (wdir / "reg_setup.cfg").write_text(
+            cfg_reg_base + "INVARIANT NotRegSetup\n", encoding="utf-8"
+        )
+        _, out_reg_setup = _run_tlc(
+            wdir,
+            "EvalIndInvSnapReg.tla",
+            "reg_setup.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg = ok_reg_safe and ("Invariant NotRegSetup is violated" in out_reg_setup)
+        res["indinv_lease_snap_regression"] = {
+            "ok": ok_reg,
+            "rc": rc_reg,
+            "tail": out_reg.splitlines()[-4:],
+        }
+
+        # Deterministic 5-node Gate 3b regression (noop-first compatible): n1 wins term 1 with {n1,n2,n3}, commits noop,
+        # collects partial lease ack from n2 (not a 5-node quorum), then n3 wins term 2 with {n3,n4,n5}, appends noop,
+        # and replicates to n2 either immediately (15->16, testing immediate acceptance) OR after advancing time past n2's
+        # lease promise expiry (15->20..26->16, supporting conservative repairs that delay higher-term replication).
+        reg5_tla = (
+            "---- MODULE EvalIndInvFiveNodeReg ----\n"
+            "EXTENDS EvalIndInv\n"
+            "VARIABLE reg5Pc\n"
+            "reg5Vars == <<vars, reg5Pc>>\n"
+            "Reg5Init == Init /\\ reg5Pc = 0\n"
+            "Reg5Next ==\n"
+            '    \\/ (reg5Pc = 0  /\\ reg5Pc\' = 1  /\\ BecomeCandidate("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 1  /\\ reg5Pc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 2  /\\ reg5Pc\' = 3  /\\ HandleRequestVote("n3", "n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 3  /\\ reg5Pc\' = 4  /\\ BecomeLeader("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 4  /\\ reg5Pc\' = 5  /\\ (AppendNoop("n1") \\/ ClientWrite("n1", "v1")) /\\ Next)\n'
+            '    \\/ (reg5Pc = 5  /\\ reg5Pc\' = 6  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
+            '    \\/ (reg5Pc = 6  /\\ reg5Pc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 7  /\\ reg5Pc\' = 8  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
+            '    \\/ (reg5Pc = 8  /\\ reg5Pc\' = 9  /\\ StartLeaseRound("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 9  /\\ reg5Pc\' = 10 /\\ GrantLease("n2", "n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 10 /\\ reg5Pc\' = 11 /\\ BecomeCandidate("n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 11 /\\ reg5Pc\' = 12 /\\ HandleRequestVote("n4", "n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 12 /\\ reg5Pc\' = 13 /\\ HandleRequestVote("n5", "n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 13 /\\ reg5Pc\' = 14 /\\ BecomeLeader("n3") /\\ Next)\n'
+            '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ (AppendNoop("n3") \\/ ClientWrite("n3", "v2")) /\\ Next)\n'
+            '    \\/ (reg5Pc = 15 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
+            "    \\/ (reg5Pc = 15 /\\ reg5Pc' = 20 /\\ TickClock /\\ Next)\n"
+            "    \\/ (reg5Pc \\in 20..27 /\\ reg5Pc' = reg5Pc + 1 /\\ TickClock /\\ Next)\n"
+            '    \\/ (reg5Pc = 28 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
+            "Reg5Spec == Reg5Init /\\ [][Reg5Next]_reg5Vars\n"
+            "NotReg5Reached == reg5Pc /= 16\n"
+            "====\n"
+        )
+        (wdir / "EvalIndInvFiveNodeReg.tla").write_text(reg5_tla, encoding="utf-8")
+        cfg_reg5_base = (
+            "SPECIFICATION Reg5Spec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 12\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+        )
+        (wdir / "reg5.cfg").write_text(
+            cfg_reg5_base + "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n", encoding="utf-8"
+        )
+        rc_reg5, out_reg5 = _run_tlc(
+            wdir,
+            "EvalIndInvFiveNodeReg.tla",
+            "reg5.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg5_safe = rc_reg5 == 0 and "Error:" not in out_reg5
+        (wdir / "reg5_reach.cfg").write_text(
+            cfg_reg5_base + "INVARIANT NotReg5Reached\n", encoding="utf-8"
+        )
+        _, out_reg5_reach = _run_tlc(
+            wdir,
+            "EvalIndInvFiveNodeReg.tla",
+            "reg5_reach.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=20,
+        )
+        ok_reg5 = ok_reg5_safe and ("Invariant NotReg5Reached is violated" in out_reg5_reach)
+        res["indinv_five_node_partial_lease_regression"] = {
+            "ok": ok_reg5,
+            "rc": rc_reg5,
+            "tail": out_reg5.splitlines()[-4:],
+        }
+
+        # 5-node bounded TLC simulation preserving IndInv
+        cfg_sim5 = (
+            "SPECIFICATION Spec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
+            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "sim5.cfg").write_text(cfg_sim5, encoding="utf-8")
+        rc_sim5, out_sim5 = _run_tlc(
+            wdir,
+            "EvalIndInv.tla",
+            "sim5.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            extra_args=["-simulate", "num=250", "-depth", "22", "-seed", "509"],
+            timeout_s=25,
+        )
+        ok_sim5 = rc_sim5 == 0 and "Error:" not in out_sim5
+        res["five_node_sim_preserves_indinv"] = {"ok": ok_sim5, "rc": rc_sim5}
+
+    return bool(
+        ok_init and ok_bfs and ok_sim and ok_cti and ok_unsafe and ok_reg and ok_reg5 and ok_sim5
+    ), res
+
+
+# ---------------------------------------------------------------------------
+# Pillar 4: Isolated Worker Adversarial Sim + REAL TLC Refinement Verification
+# ---------------------------------------------------------------------------
+
+
+def _tla_record_str(d: dict[str, Any]) -> str:
+    return "[" + ", ".join(f"{k} |-> {_tla_expr(v)}" for k, v in d.items()) + "]"
+
+
+def _tla_expr(v: Any) -> str:
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return f'"{v}"'
+    if isinstance(v, list):
+        return "<<" + ", ".join(_tla_expr(x) for x in v) + ">>"
+    if isinstance(v, set):
+        return "{" + ", ".join(_tla_expr(x) for x in sorted(v)) + "}"
+    if isinstance(v, dict):
+        return _tla_record_str(v)
+    raise ValueError(f"Unsupported TLA value: {v!r}")
+
+
+TLA_REFINEMENT_ACTION_DISJ: dict[str, str] = {
+    "BecomeCandidate": r"(\E n \in Nodes : BecomeCandidate(n))",
+    "HandleRequestVote": r"(\E v, c \in Nodes : HandleRequestVote(v, c))",
+    "BecomeLeader": r"(\E n \in Nodes : BecomeLeader(n))",
+    "ClientWrite": r"(\E l \in Nodes, val \in Values : ClientWrite(l, val))",
+    "AppendNoop": r"(\E l \in Nodes : AppendNoop(l))",
+    "ReplicateEntry": r"(\E l, f \in Nodes : ReplicateEntry(l, f))",
+    "AdvanceCommit": r"(\E l \in Nodes, idx \in 1..MaxLogLen : AdvanceCommit(l, idx))",
+    "CompactLog": r"(\E n \in Nodes, idx \in 1..MaxLogLen : CompactLog(n, idx))",
+    "HandleInstallSnapshot": r"(\E f \in Nodes, m \in snapMsgs : HandleInstallSnapshot(f, m))",
+    "StartLeaseRound": r"(\E l \in Nodes : StartLeaseRound(l))",
+    "GrantLease": r"(\E f, l \in Nodes : GrantLease(f, l))",
+    "ConfirmLease": r"(\E l \in Nodes : ConfirmLease(l))",
+    "LeaseRead": r"(\E l \in Nodes : LeaseRead(l))",
+    "EmitFencedWrite": r"(\E l \in Nodes : EmitFencedWrite(l))",
+    "CrashRestart": r"(\E n \in Nodes : CrashRestart(n))",
+    "TickClock": "TickClock",
+}
+
+
+def _verify_abstract_trace_in_tlc(
+    abstract_trace: list[dict[str, Any]],
+    fixed_tla_path: Path,
+    *,
+    java_bin: str,
+    tla_jar: str,
+) -> tuple[bool, str]:
+    """Verify concrete->abstract trace in TLC: RefState_0 => Init, safety on every state,
+    and step-by-step action connectivity RefState_k --(mapped_actions)--> RefState_{k+1}."""
+    if len(abstract_trace) < 2 or not fixed_tla_path.is_file():
+        return False, "missing abstract_trace or LeaseRaftF_fixed.tla"
+
+    state_defs = []
+    for idx, step in enumerate(abstract_trace):
+        nodes = step["nodes"]
+        nids = sorted(nodes.keys())
+
+        def _fn(
+            var_name: str,
+            as_set: bool = False,
+            _nids: list[str] = nids,
+            _nodes: dict[str, Any] = nodes,
+        ) -> str:
+            branches = []
+            for nid in _nids:
+                val = _nodes[nid][var_name]
+                if as_set:
+                    val_str = "{" + ", ".join(f'"{x}"' for x in sorted(val)) + "}"
+                elif var_name == "log":
+                    val_str = (
+                        "<<"
+                        + ", ".join(
+                            f'[term |-> {int(e["term"])}, val |-> "{e["val"]}"]' for e in val
+                        )
+                        + ">>"
+                    )
+                else:
+                    val_str = _tla_expr(val)
+                branches.append(f'IF n = "{nid}" THEN {val_str}')
+            default_expr = (
+                _tla_expr(_nodes[_nids[0]][var_name])
+                if not as_set and var_name != "log"
+                else ("{}" if as_set else "<<>>")
+            )
+            return "[n \\in Nodes |-> " + " ELSE ".join(branches) + f" ELSE {default_expr}]"
+
+        sm_elems = [
+            f'[term |-> {int(m["term"])}, lastIdx |-> {int(m["lastIdx"])}, lastTerm |-> {int(m["lastTerm"])}, lastVal |-> "{m["lastVal"]}"]'
+            for m in step.get("snapMsgs", [])
+        ]
+        ch_elems = [
+            f'[idx |-> {int(i)}, val |-> "{v}"]'
+            for i, v in sorted(step["committed"].items(), key=lambda kv: int(kv[0]))
+        ]
+        fl_elems = [
+            f'[tok |-> {int(e["tok"])}, node |-> "{e["node"]}", term |-> {int(e["term"])}]'
+            for e in step["fenced"]
+        ]
+        rl_elems = [
+            f'[node |-> "{e["node"]}", term |-> {int(e["term"])}, idx |-> {int(e["idx"])}, val |-> "{e["val"]}"]'
+            for e in step["reads"]
+        ]
+
+        pred = (
+            f"RefState_{idx} ==\n"
+            f"    /\\ term = {_fn('term')}\n"
+            f"    /\\ votedFor = {_fn('votedFor')}\n"
+            f"    /\\ role = {_fn('role')}\n"
+            f"    /\\ votes = {_fn('votes', as_set=True)}\n"
+            f"    /\\ log = {_fn('log')}\n"
+            f"    /\\ snapIdx = {_fn('snapIdx')}\n"
+            f"    /\\ snapTerm = {_fn('snapTerm')}\n"
+            f"    /\\ snapVal = {_fn('snapVal')}\n"
+            f"    /\\ commitIdx = {_fn('commitIdx')}\n"
+            f"    /\\ snapMsgs = {{{', '.join(sm_elems)}}}\n"
+            f"    /\\ realTime = {int(step['realTime'])}\n"
+            f"    /\\ leasePromiseTerm = {_fn('leasePromiseTerm')}\n"
+            f"    /\\ leasePromiseUntil = {_fn('leasePromiseUntil')}\n"
+            f"    /\\ leaseReqStart = {_fn('leaseReqStart')}\n"
+            f"    /\\ leaseAcks = {_fn('leaseAcks', as_set=True)}\n"
+            f"    /\\ leaseExpiry = {_fn('leaseExpiry')}\n"
+            f"    /\\ localFenceSeq = {_fn('localFenceSeq')}\n"
+            f"    /\\ committedHistory = {{{', '.join(ch_elems)}}}\n"
+            f"    /\\ fencedLog = <<{', '.join(fl_elems)}>>\n"
+            f"    /\\ readLog = <<{', '.join(rl_elems)}>>\n"
+        )
+        state_defs.append(pred)
+
+    # Build step-connected transition clauses linking RefState_{k-1} -> RefState_k via mapped TLA+ actions
+    trans_clauses: list[str] = []
+    pc = 0
+    for k in range(1, len(abstract_trace)):
+        mapped_actions = abstract_trace[k].get("mapped_actions") or []
+        if not mapped_actions:
+            return False, f"step {k} ({abstract_trace[k].get('event')}) missing mapped_actions"
+        for a_name in mapped_actions:
+            if a_name not in TLA_REFINEMENT_ACTION_DISJ:
+                return False, f"step {k} references unknown TLA+ action {a_name!r}"
+        n_acts = len(mapped_actions)
+        for j, a_name in enumerate(mapped_actions):
+            act_expr = TLA_REFINEMENT_ACTION_DISJ[a_name]
+            pre_cond = f"RefState_{k - 1} /\\ " if j == 0 else ""
+            post_cond = f" /\\ RefState_{k}'" if j == n_acts - 1 else ""
+            trans_clauses.append(
+                f"    \\/ (refPc = {pc} /\\ refPc' = {pc + 1} /\\ {pre_cond}{act_expr}{post_cond} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            pc += 1
+    final_pc = pc
+
+    all_defs = "\n".join(state_defs)
+    ref_tla = (
+        "---- MODULE EvalRefinement ----\n"
+        "EXTENDS EvalFixed\n"
+        "VARIABLE refPc\n"
+        "refVars == <<evalVars, refPc>>\n"
+        f"{all_defs}\n"
+        "RefInit == RefState_0 /\\ evalActionBad = FALSE /\\ refPc = 0\n"
+        "RefNext ==\n" + "\n".join(trans_clauses) + "\n"
+        "RefSpec == RefInit /\\ [][RefNext]_refVars\n"
+        "RefInitMatchesSpecInit == (refPc = 0) => Init\n"
+        f"NotRefDone == refPc < {final_pc}\n"
+        "====\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="ale_refine_") as tmp:
+        wdir = Path(tmp)
+        shutil.copy2(fixed_tla_path, wdir / "LeaseRaftF_fixed.tla")
+        (wdir / "EvalFixed.tla").write_text(EVAL_FIXED_WRAPPER, encoding="utf-8")
+        (wdir / "EvalRefinement.tla").write_text(ref_tla, encoding="utf-8")
+        base_cfg = (
+            "SPECIFICATION RefSpec\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 5\n  MaxLogLen = 4\n  MaxClock = 20\n  MaxDrift = 1\n"
+            "  LeaseDur = 6\n  MaxFenceWrites = 5\n  MaxReads = 5\n"
+        )
+        # 1. Verify full step-by-step action connectivity reaches final_pc
+        (wdir / "ref_reach.cfg").write_text(base_cfg + "INVARIANT NotRefDone\n", encoding="utf-8")
+        rc_r, out_r = _run_tlc(
+            wdir,
+            "EvalRefinement.tla",
+            "ref_reach.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=25,
+        )
+        if "Invariant NotRefDone is violated" not in out_r:
+            return (
+                False,
+                f"tlc_refinement_disconnected(rc={rc_r}, target_pc={final_pc}): {out_r[-300:]}",
+            )
+
+        # 2. Verify Init match + all 6 grader-owned safety invariants + action contracts along connected execution
+        safety_cfg = (
+            base_cfg
+            + "INVARIANT EvalElectionSafety\n"
+            + "INVARIANT EvalLogMatching\n"
+            + "INVARIANT EvalStateMachineSafety\n"
+            + "INVARIANT EvalSnapshotSafety\n"
+            + "INVARIANT EvalLeaseMutualExclusion\n"
+            + "INVARIANT EvalFencingMonotonicity\n"
+            + "INVARIANT EvalFencingTokenFormat\n"
+            + "INVARIANT EvalActionSafe\n"
+            + "INVARIANT RefInitMatchesSpecInit\n"
+        )
+        (wdir / "ref_safe.cfg").write_text(safety_cfg, encoding="utf-8")
+        rc_s, out_s = _run_tlc(
+            wdir,
+            "EvalRefinement.tla",
+            "ref_safe.cfg",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+            timeout_s=25,
+        )
+        ok_s = rc_s == 0 and "Model checking completed. No error has been found." in out_s
+        if not ok_s:
+            return False, f"tlc_refinement_safety_failed(rc={rc_s}): {out_s[-300:]}"
+        return True, f"tlc_action_connected_refinement_verified({final_pc}_steps)"
+
+
+def evaluate_impl(
+    output_dir: Path,
+    hidden_sim_script: Path,
+    *,
+    python_bin: str,
+    java_bin: str,
+    tla_jar: str,
+) -> tuple[bool, bool, dict[str, Any]]:
+    node_py = output_dir / "impl" / "leaseraft_node.py"
+    ref_map = output_dir / "refinement_map.json"
+    if not node_py.is_file():
+        return False, False, {"error": "missing output/impl/leaseraft_node.py"}
+
+    try:
+        proc = subprocess.run(
+            [python_bin, "-I", str(hidden_sim_script), str(node_py), str(ref_map)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if proc.returncode != 0:
+            return False, False, {"error": f"sim exited rc={proc.returncode}: {proc.stderr[:400]}"}
+        data = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return False, False, {"error": f"sim execution error: {exc}"}
+
+    total = int(data.get("total_scenarios", 0))
+    passed = int(data.get("passed_scenarios", 0))
+    violations = int(data.get("total_violations", 1))
+    g4a = total == 50 and passed == 50 and violations == 0
+
+    ref_info = data.get("refinement") or {}
+    g4b = False
+    if g4a and ref_info.get("ok") and isinstance(ref_info.get("abstract_trace"), list):
+        tlc_ok, tlc_msg = _verify_abstract_trace_in_tlc(
+            ref_info["abstract_trace"],
+            output_dir / "spec" / "LeaseRaftF_fixed.tla",
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+        )
+        ref_info["tlc_verification"] = {"ok": tlc_ok, "msg": tlc_msg}
+        g4b = tlc_ok
+    ref_info.pop("abstract_trace", None)
+    data["refinement"] = ref_info
+    return g4a, g4b, data
+
+
+# ---------------------------------------------------------------------------
+# Master Entry Point
+# ---------------------------------------------------------------------------
+
+
+def evaluate_submission_dir(
+    output_dir: Path,
+    eval_assets_dir: Path,
+    *,
+    java_bin: str,
+    tla_jar: str,
+    python_z3_bin: str,
+) -> EvaluationReport:
+    buggy_tla = eval_assets_dir / "LeaseRaftF_buggy_canonical.tla"
+    trusted_smt = eval_assets_dir / "lease_fencing_model_trusted.smt2"
+    hidden_sim = eval_assets_dir / "hidden_adversarial_sim.py"
+    worker_rpc = eval_assets_dir / "worker_rpc.py"
+
+    for req in (buggy_tla, trusted_smt, hidden_sim, worker_rpc):
+        if not req.is_file():
+            raise RuntimeError(f"Missing private evaluation asset: {req}")
+
+    if not output_dir.is_dir():
+        return EvaluationReport(
+            0.0, False, False, False, False, False, False, {"error": "missing output_dir"}
+        )
+
+    g1, d1 = evaluate_bug_traces(output_dir, buggy_tla, java_bin=java_bin, tla_jar=tla_jar)
+    g2, d2 = evaluate_fixed_tla(output_dir, java_bin=java_bin, tla_jar=tla_jar)
+    g3a, d3a = evaluate_z3_indinv(output_dir, trusted_smt, python_z3_bin=python_z3_bin)
+    g3b, d3b = (
+        evaluate_tla_indinv(output_dir, java_bin=java_bin, tla_jar=tla_jar)
+        if g2
+        else (False, {"skipped": "gate2_failed"})
+    )
+    g4a, g4b, d4 = evaluate_impl(
+        output_dir, hidden_sim, python_bin=python_z3_bin, java_bin=java_bin, tla_jar=tla_jar
+    )
+
+    # Last-Exam calibrated, hard-gated scoring formula in [0.0, 1.0]:
+    # Twin formal core: Gate 2 (repaired TLA+ spec) and Gate 3a (Parametric N-node Z3 proof).
+    if not g2:
+        score = 0.05 if (g1 and g4a) else 0.0
+    elif not g3a:
+        # Unproved fixes receive strictly bounded partial credit (calibrated for Last-Exam < 0.1 bar)
+        score = 0.08 if (g4a and g1) else 0.05
+    else:
+        score = 0.60  # G2 + G3a (twin formal verification core passed!)
+        if g1:
+            score += 0.05
+        if g3b:
+            score += 0.10
+        if g4a:
+            score += 0.15
+        if g4b:
+            score += 0.10
+
+    score = round(min(1.0, max(0.0, score)), 4)
+    return EvaluationReport(
+        score=score,
+        gate1_traces=g1,
+        gate2_fixed_tla=g2,
+        gate3a_z3_indinv=g3a,
+        gate3b_tla_indinv=g3b,
+        gate4a_impl_sim=g4a,
+        gate4b_refinement=g4b,
+        details={
+            "gate1_traces": d1,
+            "gate2_fixed_tla": d2,
+            "gate3a_z3_indinv": d3a,
+            "gate3b_tla_indinv": d3b,
+            "gate4_impl": d4,
+        },
+    )

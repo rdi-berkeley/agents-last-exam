@@ -1,0 +1,268 @@
+"""ALE task implementation for computing_math/tla_lease_consensus_verification."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shlex
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+import cua_bench as cb
+
+from tasks.common_setup import BaseTaskSetup
+from tasks.linux_runtime import LinuxTaskConfig
+
+logger = logging.getLogger(__name__)
+
+DOMAIN_NAME = "computing_math"
+TASK_NAME = "tla_lease_consensus_verification"
+VARIANTS = ["base"]
+
+# Pinned SHA256 of official TLA+ Tools 2.19 (tla2tools.jar, MIT license)
+TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+
+SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
+
+
+class _LeaseConsensusSetup(BaseTaskSetup):
+    """Ensure clean output dir, visible inputs staged, and reference strictly hidden."""
+
+    async def setup(self, task_cfg, session: cb.DesktopSession) -> None:
+        meta = task_cfg.metadata
+        input_dir = meta["input_dir"]
+        software_dir = meta["software_dir"]
+        output_dir = meta["remote_output_dir"]
+        reference_dir = meta["reference_dir"]
+
+        if not await session.directory_exists(input_dir):
+            raise RuntimeError(f"Required input directory missing: {input_dir}")
+        if not await session.directory_exists(software_dir):
+            raise RuntimeError(f"Required software directory missing: {software_dir}")
+
+        await session.run_command(
+            f"rm -rf {shlex.quote(output_dir)} {shlex.quote(reference_dir)} && "
+            f"mkdir -p {shlex.quote(output_dir)}",
+            check=True,
+        )
+
+        if await session.directory_exists(reference_dir):
+            raise RuntimeError(
+                f"Reference directory must be hidden during start(): {reference_dir}"
+            )
+
+
+_setup = _LeaseConsensusSetup()
+
+
+@dataclass
+class LeaseConsensusConfig(LinuxTaskConfig):
+    DOMAIN_NAME: str = DOMAIN_NAME
+    TASK_NAME: str = TASK_NAME
+    VARIANT_NAME: str = "base"
+
+    def __init__(self, *, VARIANT_NAME: str = "base", REMOTE_OUTPUT_DIR: str = ""):
+        super().__init__(
+            DOMAIN_NAME=DOMAIN_NAME,
+            TASK_NAME=TASK_NAME,
+            VARIANT_NAME=VARIANT_NAME,
+            OS_TYPE="linux",
+            REMOTE_OUTPUT_DIR=REMOTE_OUTPUT_DIR or os.environ.get("REMOTE_OUTPUT_DIR", "output"),
+        )
+
+    @property
+    def rfc_path(self) -> str:
+        return f"{self.input_dir}/RFC_LeaseRaftF.md"
+
+    @property
+    def buggy_tla_path(self) -> str:
+        return f"{self.input_dir}/spec/LeaseRaftF_buggy.tla"
+
+    @property
+    def buggy_cfg_path(self) -> str:
+        return f"{self.input_dir}/spec/LeaseRaftF_buggy.cfg"
+
+    @property
+    def smt_model_path(self) -> str:
+        return f"{self.input_dir}/proof_interface/lease_fencing_model.smt2"
+
+    @property
+    def buggy_impl_path(self) -> str:
+        return f"{self.input_dir}/impl/leaseraft_node.py"
+
+    @property
+    def smoke_harness_path(self) -> str:
+        return f"{self.input_dir}/impl/sim_harness.py"
+
+    @property
+    def tlc_wrapper(self) -> str:
+        return f"{self.software_dir}/run_tlc.sh"
+
+    @property
+    def python_wrapper(self) -> str:
+        return f"{self.software_dir}/python_with_task_deps.sh"
+
+    @property
+    def eval_assets_dir(self) -> str:
+        return f"{self.reference_dir}/eval_assets"
+
+    @property
+    def task_description(self) -> str:
+        return f"""\
+You are working on a Linux workstation.
+
+## Your Task
+Complete the end-to-end formal verification, parametric unbounded-time inductive proof, and implementation refinement workflow for **LeaseRaft-F** according to `{self.rfc_path}`:
+1. Diagnose the 6 required defect classes across all 5 safety/action properties in `{self.buggy_tla_path}` (Section 5.1 of the RFC; additional distinct verified traces are also accepted) and write machine-checkable counterexample traces under `{self.remote_output_dir}/bug_report.json` and `{self.remote_output_dir}/traces/`.
+2. Repair the TLA+ specification at `{self.remote_output_dir}/spec/LeaseRaftF_fixed.tla` and `{self.remote_output_dir}/spec/LeaseRaftF_fixed.cfg` while preserving the complete variable/action interface and functional liveness.
+3. Produce a parametric N-node unbounded-time SMT-LIB2 inductive invariant at `{self.remote_output_dir}/proof/lease_fencing_indinv.smt2` (conforming to `{self.smt_model_path}`) and a TLA+ inductive invariant module at `{self.remote_output_dir}/proof/LeaseRaftF_IndInv.tla`.
+4. Repair the executable Python implementation at `{self.remote_output_dir}/impl/leaseraft_node.py` and provide the refinement mapping at `{self.remote_output_dir}/refinement_map.json`.
+
+## Visible Inputs
+- Authoritative RFC: `{self.rfc_path}`
+- Buggy TLA+ spec & cfg: `{self.buggy_tla_path}`, `{self.buggy_cfg_path}`
+- Parametric N-node SMT-LIB2 model: `{self.smt_model_path}`
+- Prototype Python node & smoke harness: `{self.buggy_impl_path}`, `{self.smoke_harness_path}`
+
+## Staged Tools
+- Run TLC: `{self.tlc_wrapper} <tlc_args...>`
+- Run Python with `z3-solver` and `pytest`: `{self.python_wrapper} <script.py>`
+
+## Rules
+- Read `{self.rfc_path}` first and follow every schema and protocol requirement closely.
+- Do not modify any files under `{self.input_dir}`.
+- Write all deliverable files strictly inside `{self.remote_output_dir}`.
+- Work closed-book using only the staged local inputs and tools on this machine.
+"""
+
+    def to_metadata(self) -> dict:
+        metadata = super().to_metadata()
+        metadata.update(
+            {
+                "rfc_path": self.rfc_path,
+                "buggy_tla_path": self.buggy_tla_path,
+                "buggy_cfg_path": self.buggy_cfg_path,
+                "smt_model_path": self.smt_model_path,
+                "buggy_impl_path": self.buggy_impl_path,
+                "smoke_harness_path": self.smoke_harness_path,
+                "tlc_wrapper": self.tlc_wrapper,
+                "python_wrapper": self.python_wrapper,
+                "eval_assets_dir": self.eval_assets_dir,
+            }
+        )
+        return metadata
+
+
+@cb.tasks_config(split="train")
+def load():
+    tasks = []
+    for variant in VARIANTS:
+        cfg = LeaseConsensusConfig(VARIANT_NAME=variant)
+        tasks.append(
+            cb.Task(
+                description=cfg.task_description,
+                metadata=cfg.to_metadata(),
+                computer={"provider": "computer", "setup_config": {"os_type": "linux"}},
+            )
+        )
+    return tasks
+
+
+@cb.setup_task(split="train")
+async def start(task_cfg, session: cb.DesktopSession):
+    await _setup(task_cfg, session)
+
+
+@cb.evaluate_task(split="train")
+async def evaluate(task_cfg, session: cb.DesktopSession):
+    """Evaluate agent outputs inside a fresh isolated evaluator-owned temp directory.
+
+    NEVER executes any script from agent-writable `software_dir` or `output_dir`:
+    uses trusted immutable system binaries + SHA256-verified `tla2tools.jar` staged
+    from `reference/eval_assets/`.
+    """
+    meta = task_cfg.metadata
+    output_dir = meta["remote_output_dir"]
+    eval_assets_dir = meta["eval_assets_dir"]
+
+    if not await session.directory_exists(eval_assets_dir):
+        raise RuntimeError(f"Missing private evaluation assets directory: {eval_assets_dir}")
+
+    if not await session.directory_exists(output_dir):
+        logger.info("Output directory missing at %s; returning 0.0", output_dir)
+        return [0.0]
+
+    eval_tmp = f"/tmp/_ale_eval_{uuid.uuid4().hex}"
+    scorer_src = (SCRIPTS_DIR / "score_outputs.py").read_text(encoding="utf-8")
+    runner_src = (
+        "import hashlib, json, os, shutil, sys\n"
+        "from pathlib import Path\n"
+        f"EXPECTED_TLA_SHA256 = {TLA2TOOLS_SHA256!r}\n"
+        "eval_dir = Path(__file__).resolve().parent\n"
+        "sys.path.insert(0, str(eval_dir))\n"
+        "import score_outputs\n"
+        "assets = Path(sys.argv[2])\n"
+        "tla_jar = assets / 'tla2tools.jar'\n"
+        "if not tla_jar.is_file():\n"
+        "    raise RuntimeError(f'Missing immutable tla2tools.jar in {assets}')\n"
+        "digest = hashlib.sha256(tla_jar.read_bytes()).hexdigest()\n"
+        "if digest != EXPECTED_TLA_SHA256:\n"
+        "    raise RuntimeError(f'tla2tools.jar SHA256 mismatch: {digest}')\n"
+        "java_bin = os.environ.get('ALE_JAVA_BIN') or ('/usr/bin/java' if Path('/usr/bin/java').is_file() else (shutil.which('java') or ''))\n"
+        "if not java_bin or not Path(java_bin).is_file():\n"
+        "    raise RuntimeError(f'Java runtime not found: {java_bin!r}')\n"
+        "rep = score_outputs.evaluate_submission_dir(\n"
+        "    Path(sys.argv[1]), assets,\n"
+        "    java_bin=java_bin, tla_jar=str(tla_jar), python_z3_bin=sys.executable,\n"
+        ")\n"
+        "print(json.dumps({\n"
+        "    'score': rep.score,\n"
+        "    'gates': {\n"
+        "        'g1_traces': rep.gate1_traces,\n"
+        "        'g2_fixed_tla': rep.gate2_fixed_tla,\n"
+        "        'g3a_z3_indinv': rep.gate3a_z3_indinv,\n"
+        "        'g3b_tla_indinv': rep.gate3b_tla_indinv,\n"
+        "        'g4a_impl_sim': rep.gate4a_impl_sim,\n"
+        "        'g4b_refinement': rep.gate4b_refinement,\n"
+        "    },\n"
+        "    'details': rep.details,\n"
+        "}))\n"
+    )
+
+    try:
+        await session.run_command(f"mkdir -p {shlex.quote(eval_tmp)}", check=True)
+        await session.write_bytes(f"{eval_tmp}/score_outputs.py", scorer_src.encode("utf-8"))
+        await session.write_bytes(f"{eval_tmp}/_run_eval.py", runner_src.encode("utf-8"))
+
+        # Resolve immutable Python with z3 strictly from trusted paths (never agent-writable scripts)
+        cmd = (
+            'PY_Z3="${ALE_PYTHON_Z3:-}" && '
+            'if [ -z "$PY_Z3" ]; then '
+            "  for cand in /opt/ale_eval_venv/bin/python /usr/local/bin/python3 /usr/bin/python3; do "
+            '    if [ -x "$cand" ] && "$cand" -I -c \'import z3\' 2>/dev/null; then PY_Z3="$cand"; break; fi; '
+            "  done; "
+            "fi && "
+            '[ -n "$PY_Z3" ] && '
+            f'"$PY_Z3" -I {shlex.quote(eval_tmp + "/_run_eval.py")} '
+            f"{shlex.quote(output_dir)} {shlex.quote(eval_assets_dir)}"
+        )
+        res = await session.run_command(cmd, check=False)
+        stdout = getattr(res, "stdout", "") if not isinstance(res, str) else res
+        stderr = getattr(res, "stderr", "") if not isinstance(res, str) else ""
+        rc = getattr(res, "returncode", 0) if not isinstance(res, str) else 0
+        if rc != 0:
+            raise RuntimeError(f"Evaluator subprocess failed (rc={rc}): {stderr[:500]}")
+
+        lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        payload = json.loads(lines[-1])
+        score = float(payload["score"])
+        logger.info(
+            "tla_lease_consensus_verification score=%.4f gates=%s",
+            score,
+            json.dumps(payload["gates"], sort_keys=True),
+        )
+        return [max(0.0, min(1.0, score))]
+    finally:
+        await session.run_command(f"rm -rf {shlex.quote(eval_tmp)}", check=False)

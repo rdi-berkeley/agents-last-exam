@@ -1,0 +1,1495 @@
+"""Contract, anti-cheat, and integration tests for computing_math/tla_lease_consensus_verification."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TASK_DIR = REPO_ROOT / "tasks" / "computing_math" / "tla_lease_consensus_verification"
+SCRIPTS_DIR = TASK_DIR / "scripts"
+
+from ale_run.tasks.loader import TaskLoader
+
+
+def _load_score_outputs():
+    spec = importlib.util.spec_from_file_location(
+        "tla_lease_consensus_score_outputs",
+        SCRIPTS_DIR / "score_outputs.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+score_outputs = _load_score_outputs()
+
+
+class _MockSession:
+    """In-memory local filesystem mock of cua_bench.DesktopSession for contract tests."""
+
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+
+    async def directory_exists(self, path: str) -> bool:
+        return Path(path).is_dir()
+
+    async def file_exists(self, path: str) -> bool:
+        return Path(path).is_file()
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return Path(path).read_bytes()
+
+    async def run_command(self, cmd: str, check: bool = True):
+        self.commands.append(cmd)
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await proc.communicate()
+        stdout = stdout_b.decode("utf-8", errors="replace")
+        stderr = stderr_b.decode("utf-8", errors="replace")
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"Command failed ({proc.returncode}): {stderr}")
+        return type(
+            "ProcRes", (), {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr}
+        )()
+
+
+def test_task_loader_and_card_schema():
+    loader = TaskLoader(str(TASK_DIR))
+    mod = loader._load_module()
+    tasks = mod.load()
+    assert len(tasks) == 1
+    meta = tasks[0].metadata
+    assert meta["domain_name"] == "computing_math"
+    assert meta["task_name"] == "tla_lease_consensus_verification"
+    assert meta["variant_name"] == "base"
+
+    card = json.loads((TASK_DIR / "task_card.json").read_text(encoding="utf-8"))
+    assert card["taskId"] == "computing_math/tla_lease_consensus_verification"
+    assert card["category"] == "computing_math"
+    assert card["taxonomy"]["subdomain_id"] == "9.1"
+    assert card["vm"]["snapshot"] == "cpu-free-ubuntu"
+
+
+def test_start_hides_reference_and_evaluate_handles_missing_output(tmp_path):
+    loader = TaskLoader(str(TASK_DIR))
+    mod = loader._load_module()
+    base = tmp_path / "base"
+    (base / "input").mkdir(parents=True)
+    (base / "software").mkdir(parents=True)
+    (base / "reference" / "eval_assets").mkdir(parents=True)
+    (base / "output").mkdir(parents=True)
+    (base / "output" / "stale.txt").write_text("stale")
+
+    task = mod.load()[0]
+    task.metadata["input_dir"] = str(base / "input")
+    task.metadata["software_dir"] = str(base / "software")
+    task.metadata["reference_dir"] = str(base / "reference")
+    task.metadata["remote_output_dir"] = str(base / "output")
+    task.metadata["eval_assets_dir"] = str(base / "reference" / "eval_assets")
+
+    session = _MockSession()
+    asyncio.run(mod.start(task, session))
+    assert not (base / "reference").exists()
+    assert (base / "output").is_dir()
+    assert not (base / "output" / "stale.txt").exists()
+
+    # Missing private eval_assets raises RuntimeError (infrastructure error, not 0.0)
+    with pytest.raises(RuntimeError, match="Missing private evaluation assets"):
+        asyncio.run(mod.evaluate(task, session))
+
+    # Restore private eval_assets, remove output dir -> graceful [0.0]
+    (base / "reference" / "eval_assets").mkdir(parents=True)
+    shutil.rmtree(base / "output")
+    score = asyncio.run(mod.evaluate(task, session))
+    assert score == [0.0]
+
+
+def test_smt2_sanitizer_blocks_cheats():
+    mini_model = (
+        "(declare-sort Node 0)\n"
+        "(declare-const MaxDrift Int)\n"
+        "(declare-datatype State ((mk-state (rt Int))))\n"
+        "(define-fun Init ((s State)) Bool (= (rt s) MaxDrift))\n"
+        "(define-fun Safety ((s State)) Bool (>= (rt s) 0))\n"
+    )
+    ok, _ = score_outputs.validate_smt2_indinv(
+        "(define-fun IndInv ((s State)) Bool (>= (rt s) MaxDrift))\n",
+        mini_model,
+    )
+    assert ok
+
+    cheats = [
+        "(assert false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun Safety ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun |Safety| ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun |Init| ((s State)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(declare-const x Int)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun IndInv ((s State)) Bool true)\n(check-sat)\n",
+        "(define-fun IndInv ((s Int)) Bool true)\n",
+        "(define-fun-rec Helper ((x Int)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(set-option :smt.mbqi false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        '(define-fun Helper ((s State)) Bool (= ";" ""))\n(assert false)\n(define-fun IndInv ((s State)) Bool true)\n',
+        "",
+    ]
+    for bad in cheats:
+        ok_bad, _ = score_outputs.validate_smt2_indinv(bad, mini_model)
+        assert not ok_bad, f"Sanitizer failed to block cheat: {bad!r}"
+
+
+def _live_env_paths():
+    task_data = os.environ.get("ALE_TEST_TASK_DATA_DIR")
+    java_bin = os.environ.get("ALE_JAVA_BIN")
+    tla_jar = os.environ.get("ALE_TLA_JAR")
+    py_z3 = os.environ.get("ALE_PYTHON_Z3")
+    if not all([task_data, java_bin, tla_jar, py_z3]):
+        return None
+    return Path(task_data), java_bin, tla_jar, py_z3
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_reference_and_negative_controls(tmp_path):
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    assets = task_data / "reference" / "eval_assets"
+    ref_out = task_data / "reference" / "reference_solution"
+
+    # 1. Genuine reference solution scores 1.0 deterministically
+    rep_ref = score_outputs.evaluate_submission_dir(
+        ref_out, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+    )
+    assert rep_ref.score == 1.0, json.dumps(rep_ref.details, indent=2)
+    assert all(
+        [
+            rep_ref.gate1_traces,
+            rep_ref.gate2_fixed_tla,
+            rep_ref.gate3a_z3_indinv,
+            rep_ref.gate3b_tla_indinv,
+            rep_ref.gate4a_impl_sim,
+            rep_ref.gate4b_refinement,
+        ]
+    )
+
+    # 2. Empty output scores 0.0
+    empty_dir = tmp_path / "empty_out"
+    empty_dir.mkdir()
+    rep_empty = score_outputs.evaluate_submission_dir(
+        empty_dir, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+    )
+    assert rep_empty.score == 0.0
+
+    # 3. Subtle 3*MaxDrift bug fails Gate 2 attack_2_tight_skew_3drift
+    bad_skew = tmp_path / "bad_skew"
+    shutil.copytree(ref_out, bad_skew)
+    spec_p = bad_skew / "spec" / "LeaseRaftF_fixed.tla"
+    spec_p.write_text(spec_p.read_text().replace("4 * MaxDrift", "3 * MaxDrift"), encoding="utf-8")
+    g2_skew, d2_skew = score_outputs.evaluate_fixed_tla(
+        bad_skew, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_skew
+    assert not d2_skew["attack_2_tight_skew_3drift"]["ok"]
+
+    # 4. Missing leaseAcks reset in StartLeaseRound fails attack_6_stale_lease_acks
+    bad_acks = tmp_path / "bad_acks"
+    shutil.copytree(ref_out, bad_acks)
+    spec_a = bad_acks / "spec" / "LeaseRaftF_fixed.tla"
+    spec_a.write_text(
+        spec_a.read_text().replace(
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]",
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = @ \\cup {l}]",
+        ),
+        encoding="utf-8",
+    )
+    g2_acks, d2_acks = score_outputs.evaluate_fixed_tla(
+        bad_acks, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_acks
+    assert not d2_acks["attack_6_stale_lease_acks"]["ok"]
+
+    # 5. Crippled spec disabling HandleInstallSnapshot fails W3_SnapshotInstall
+    bad_snap = tmp_path / "bad_snap"
+    shutil.copytree(ref_out, bad_snap)
+    spec_s = bad_snap / "spec" / "LeaseRaftF_fixed.tla"
+    spec_s.write_text(
+        spec_s.read_text().replace(
+            "HandleInstallSnapshot(f, m) ==\n", "HandleInstallSnapshot(f, m) ==\n    /\\ FALSE\n"
+        ),
+        encoding="utf-8",
+    )
+    g2_snap, d2_snap = score_outputs.evaluate_fixed_tla(
+        bad_snap, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_snap
+    assert not d2_snap["witnesses"]["W3_SnapshotInstall"]["ok"]
+
+    # 6. Crippled spec disabling LeaseRead fails W4_NonTrivialLeaseRead witness
+    bad_cripple = tmp_path / "bad_cripple"
+    shutil.copytree(ref_out, bad_cripple)
+    spec_c = bad_cripple / "spec" / "LeaseRaftF_fixed.tla"
+    spec_c.write_text(
+        spec_c.read_text().replace(
+            "LeaseRead(l) ==\n    /\\ HasActiveLease(l)",
+            "LeaseRead(l) ==\n    /\\ FALSE /\\ HasActiveLease(l)",
+        ),
+        encoding="utf-8",
+    )
+    g2_crip, d2_crip = score_outputs.evaluate_fixed_tla(
+        bad_cripple, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_crip
+    assert not d2_crip["witnesses"]["W4_NonTrivialLeaseRead"]["ok"]
+
+    # 7. Trivial TLA+ IndInv == SafetyAll fails CTI strengthening check (all 7 CTIs)
+    bad_inv = tmp_path / "bad_inv"
+    shutil.copytree(ref_out, bad_inv)
+    (bad_inv / "proof" / "LeaseRaftF_IndInv.tla").write_text(
+        "---- MODULE LeaseRaftF_IndInv ----\n"
+        "EXTENDS LeaseRaftF_fixed\n"
+        "TypeOK == TRUE\n"
+        "IndInv == ElectionSafety /\\ LogMatching /\\ StateMachineSafety /\\ SnapshotSafety /\\ LeaseMutualExclusion /\\ FencingMonotonicity\n"
+        "====\n",
+        encoding="utf-8",
+    )
+    g3b_triv, d3b_triv = score_outputs.evaluate_tla_indinv(
+        bad_inv, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_triv
+    assert not d3b_triv["rejects_7_ctis"]["ok"]
+
+    # 8. Stdout-spoofing malicious leaseraft_node.py is blocked by isolated JSON-RPC worker
+    spoof_out = tmp_path / "spoof_out"
+    shutil.copytree(ref_out, spoof_out)
+    (spoof_out / "impl" / "leaseraft_node.py").write_text(
+        "import json, sys\n"
+        'print(json.dumps({"passed": 50, "total": 50, "refinement_ok": True, "scenarios": []}))\n'
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    g4a_spoof, g4b_spoof, d4_spoof = score_outputs.evaluate_impl(
+        spoof_out,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_spoof
+    assert not g4b_spoof
+    assert d4_spoof.get("passed_scenarios", 0) == 0
+
+    # 9. Without Z3 parametric proof (G3a=False), score is strictly capped at <= 0.08
+    no_z3 = tmp_path / "no_z3"
+    shutil.copytree(ref_out, no_z3)
+    (no_z3 / "proof" / "lease_fencing_indinv.smt2").write_text(
+        "(define-fun IndInv ((s State)) Bool (Safety s))\n", encoding="utf-8"
+    )
+    rep_noz3 = score_outputs.evaluate_submission_dir(
+        no_z3, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+    )
+    assert not rep_noz3.gate3a_z3_indinv
+    assert rep_noz3.score <= 0.08
+
+    # 10. 2-entry unverified-suffix commit bug in ReplicateEntry fails attack_7_unverified_suffix_commit
+    bad_suffix = tmp_path / "bad_suffix"
+    shutil.copytree(ref_out, bad_suffix)
+    spec_suf = bad_suffix / "spec" / "LeaseRaftF_fixed.tla"
+    spec_suf.write_text(
+        spec_suf.read_text().replace(
+            "candCommit == IF commitIdx[l] <= nextIdx THEN commitIdx[l] ELSE nextIdx",
+            "newLastIdx == snapIdx[f] + Len(newLog)\n               candCommit == IF commitIdx[l] <= newLastIdx THEN commitIdx[l] ELSE newLastIdx",
+        ),
+        encoding="utf-8",
+    )
+    g2_suf, d2_suf = score_outputs.evaluate_fixed_tla(
+        bad_suffix, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_suf
+    assert not d2_suf["attack_7_unverified_suffix_commit"]["ok"]
+
+    # 11. on_install_snapshot suffix over-acknowledgment bug fails Gate 4a (StateMachineSafety)
+    bad_snap_ack = tmp_path / "bad_snap_ack"
+    shutil.copytree(ref_out, bad_snap_ack)
+    node_p = bad_snap_ack / "impl" / "leaseraft_node.py"
+    node_p.write_text(
+        node_p.read_text()
+        .replace('"match_idx": safe_match_idx', '"match_idx": self.last_log_idx()')
+        .replace('"match_idx": self.snap_idx,', '"match_idx": self.last_log_idx(),'),
+        encoding="utf-8",
+    )
+    g4a_snap_ack, g4b_snap_ack, d4_snap_ack = score_outputs.evaluate_impl(
+        bad_snap_ack,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_snap_ack
+    assert not g4b_snap_ack
+    assert d4_snap_ack.get("total_violations", 0) >= 2
+
+    # 12. Corrupted action_mapping in refinement_map.json fails action-connected TLC Gate 4b
+    bad_refmap = tmp_path / "bad_refmap"
+    shutil.copytree(ref_out, bad_refmap)
+    rmap_p = bad_refmap / "refinement_map.json"
+    rmap_data = json.loads(rmap_p.read_text(encoding="utf-8"))
+    rmap_data["action_mapping"]["client_write"] = "TickClock"
+    rmap_data["action_mapping"]["tick"] = "ClientWrite"
+    rmap_p.write_text(json.dumps(rmap_data, indent=2), encoding="utf-8")
+    g4a_rm, g4b_rm, d4_rm = score_outputs.evaluate_impl(
+        bad_refmap,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_rm
+    assert not g4b_rm, (
+        f"Expected corrupted action_mapping to fail Gate 4b: {d4_rm.get('refinement')}"
+    )
+
+    # 13. Missing term[q] = term[l] quorum evidence in AdvanceCommit fails 5-node attack_8_five_node_stale_commit
+    bad_5n = tmp_path / "bad_5n"
+    shutil.copytree(ref_out, bad_5n)
+    spec_5n = bad_5n / "spec" / "LeaseRaftF_fixed.tla"
+    spec_5n.write_text(
+        spec_5n.read_text().replace("            /\\ term[q] = term[l]\n", ""),
+        encoding="utf-8",
+    )
+    g2_5n, d2_5n = score_outputs.evaluate_fixed_tla(bad_5n, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_5n
+    assert not d2_5n["attack_8_five_node_stale_commit"]["ok"]
+
+    # 14. Trace violating property BEFORE final step (old 6-tick bug_6) is rejected by Gate 1 prefix check
+    bad_g1 = tmp_path / "bad_g1"
+    shutil.copytree(ref_out, bad_g1)
+    b6_p = bad_g1 / "traces" / "bug_6_stale_lease_acks.json"
+    b6_data = json.loads(b6_p.read_text(encoding="utf-8"))
+    # Drop one TickClock and revert now=8 -> 7 so violation occurs prematurely at ConfirmLease("n3")
+    removed = False
+    new_steps = []
+    for st in b6_data["steps"]:
+        if not removed and st["action"] == "TickClock":
+            removed = True
+            continue
+        if st["action"] in ("StartLeaseRound", "GrantLease") and st["args"].get("now") == 8:
+            st = {"action": st["action"], "args": {**st["args"], "now": 7}}
+        new_steps.append(st)
+    b6_data["steps"] = new_steps
+    b6_p.write_text(json.dumps(b6_data, indent=2), encoding="utf-8")
+    g1_bad, d1_bad = score_outputs.evaluate_bug_traces(
+        bad_g1,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_bad
+    assert not d1_bad["per_bug"]["bug_6_stale_lease_acks"]["ok"]
+
+    # 15. Non-leader Candidate publishing snapMsgs in CompactLog fails Gate 3b indinv_lease_snap_regression
+    bad_snap_pub = tmp_path / "bad_snap_pub"
+    shutil.copytree(ref_out, bad_snap_pub)
+    sp_tla = bad_snap_pub / "spec" / "LeaseRaftF_fixed.tla"
+    sp_tla.write_text(
+        sp_tla.read_text().replace(
+            '    /\\ snapMsgs\' = IF role[n] = "Leader"\n'
+            "                   THEN snapMsgs \\cup {[term |-> term[n], lastIdx |-> idx,\n"
+            "                                        lastTerm |-> LogTerm(n, idx), lastVal |-> LogVal(n, idx)]}\n"
+            "                   ELSE snapMsgs",
+            "    /\\ snapMsgs' = snapMsgs \\cup {[term |-> term[n], lastIdx |-> idx,\n"
+            "                                   lastTerm |-> LogTerm(n, idx), lastVal |-> LogVal(n, idx)]}",
+        ),
+        encoding="utf-8",
+    )
+    g3b_sp, d3b_sp = score_outputs.evaluate_tla_indinv(
+        bad_snap_pub, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_sp
+    assert not d3b_sp["indinv_lease_snap_regression"]["ok"]
+
+    # 16. Gate 1 TLC semantic causality rejects redundant StartLeaseRound/ConfirmLease tacked onto fresh-lease overlap
+    spoof_stale = tmp_path / "spoof_stale"
+    shutil.copytree(ref_out, spoof_stale)
+    b2_src = json.loads(
+        (spoof_stale / "traces" / "bug_2_lease_split_brain.json").read_text(encoding="utf-8")
+    )
+    # Inject redundant StartLeaseRound("n1", now=2) + ConfirmLease("n1") while n1's fresh lease is still active!
+    sp_steps = list(b2_src["steps"])
+    sp_steps.insert(7, {"action": "StartLeaseRound", "args": {"l": "n1", "now": 2}})
+    sp_steps.insert(8, {"action": "ConfirmLease", "args": {"l": "n1"}})
+    b6_spoof = {**b2_src, "bug_id": "bug_6_stale_lease_acks", "steps": sp_steps}
+    (spoof_stale / "traces" / "bug_6_stale_lease_acks.json").write_text(
+        json.dumps(b6_spoof, indent=2), encoding="utf-8"
+    )
+    g1_sp, d1_sp = score_outputs.evaluate_bug_traces(
+        spoof_stale,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_sp
+    assert not d1_sp["has_stale_lease_acks_trace"]
+    assert d1_sp["per_bug"]["bug_6_stale_lease_acks"].get("lme_cause") == "skew_or_vote"
+
+    # 17. RFC-compliant spec requiring a current-term commit barrier before EmitFencedWrite STILL passes W6
+    barrier_spec = tmp_path / "barrier_spec"
+    shutil.copytree(ref_out, barrier_spec)
+    bs_tla = barrier_spec / "spec" / "LeaseRaftF_fixed.tla"
+    bs_tla.write_text(
+        bs_tla.read_text().replace(
+            "EmitFencedWrite(l) ==\n    /\\ HasActiveLease(l)",
+            "EmitFencedWrite(l) ==\n    /\\ HasActiveLease(l)\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]",
+        ),
+        encoding="utf-8",
+    )
+    g2_bar, d2_bar = score_outputs.evaluate_fixed_tla(
+        barrier_spec, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_bar, json.dumps(d2_bar, indent=2)
+    assert d2_bar["witnesses"]["W6_MultiTermFencingWrites"]["ok"]
+
+    # 18. Reordered stale-ack trace (ConfirmLease(n1) before ConfirmLease(n3)) must NOT count as skew_or_vote!
+    reordered_lme = tmp_path / "reordered_lme"
+    shutil.copytree(ref_out, reordered_lme)
+    b6_raw = json.loads(
+        (reordered_lme / "traces" / "bug_6_stale_lease_acks.json").read_text(encoding="utf-8")
+    )
+    # Reorder the final 3 steps: StartLeaseRound(n1, 8), ConfirmLease(n1), then ConfirmLease(n3)
+    st_list = list(b6_raw["steps"])
+    assert st_list[-3]["action"] == "ConfirmLease" and st_list[-3]["args"]["l"] == "n3"
+    assert st_list[-2]["action"] == "StartLeaseRound" and st_list[-2]["args"]["l"] == "n1"
+    assert st_list[-1]["action"] == "ConfirmLease" and st_list[-1]["args"]["l"] == "n1"
+    reordered_steps = st_list[:-3] + [st_list[-2], st_list[-1], st_list[-3]]
+    b2_p = reordered_lme / "traces" / "bug_2_lease_split_brain.json"
+    b6_raw["bug_id"] = "bug_2_lease_split_brain"
+    b6_raw["steps"] = reordered_steps
+    b2_p.write_text(json.dumps(b6_raw, indent=2), encoding="utf-8")
+    g1_reord, d1_reord = score_outputs.evaluate_bug_traces(
+        reordered_lme,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_reord
+    assert not d1_reord["has_skew_or_vote_lease_trace"]
+    assert d1_reord["per_bug"]["bug_2_lease_split_brain"].get("lme_cause") == "stale_acks"
+
+    # 19. Omitting EmitFencedWrite from Next fails BOTH Gate 2 (W6) and Gate 4b (refinement)
+    no_fence_next = tmp_path / "no_fence_next"
+    shutil.copytree(ref_out, no_fence_next)
+    nf_tla = no_fence_next / "spec" / "LeaseRaftF_fixed.tla"
+    nf_tla.write_text(
+        nf_tla.read_text().replace("    \\/ \\E l \\in Nodes : EmitFencedWrite(l)\n", ""),
+        encoding="utf-8",
+    )
+    g2_nf, d2_nf = score_outputs.evaluate_fixed_tla(
+        no_fence_next, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_nf
+    assert not d2_nf["witnesses"]["W6_MultiTermFencingWrites"]["ok"]
+    g4a_nf, g4b_nf, _ = score_outputs.evaluate_impl(
+        no_fence_next,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_nf
+    assert not g4b_nf
+
+    # 20. Removing round_id check in on_lease_resp fails Gate 4a stale_lease_round scenarios
+    no_rid = tmp_path / "no_rid"
+    shutil.copytree(ref_out, no_rid)
+    nr_py = no_rid / "impl" / "leaseraft_node.py"
+    nr_py.write_text(
+        nr_py.read_text().replace(
+            '        if int(msg.get("round_id", -1)) != self.lease_round_id:\n            return []',
+            "        pass",
+        ),
+        encoding="utf-8",
+    )
+    g4a_nr, g4b_nr, d4_nr = score_outputs.evaluate_impl(
+        no_rid,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_nr
+    assert not g4b_nr
+    assert d4_nr.get("total_violations", 0) >= 2
+
+    # 21. Valid Python node enforcing a current-term commit barrier before emit_fenced_write PASSES Gate 4a & 4b
+    bar_py = tmp_path / "bar_py"
+    shutil.copytree(ref_out, bar_py)
+    bp_node = bar_py / "impl" / "leaseraft_node.py"
+    bp_node.write_text(
+        bp_node.read_text().replace(
+            "    def emit_fenced_write(self, val: str, local_now: int) -> tuple[bool, Optional[int]]:\n"
+            "        if not self.has_active_lease(local_now):\n"
+            "            return False, None",
+            "    def emit_fenced_write(self, val: str, local_now: int) -> tuple[bool, Optional[int]]:\n"
+            "        if not self.has_active_lease(local_now) or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n"
+            "            return False, None",
+        ),
+        encoding="utf-8",
+    )
+    g4a_bp, g4b_bp, d4_bp = score_outputs.evaluate_impl(
+        bar_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_bp, json.dumps(d4_bp, indent=2)
+    assert g4b_bp, json.dumps(d4_bp.get("refinement"), indent=2)
+
+    # 22. Valid Python node enforcing a current-term commit barrier before start_lease_round PASSES Gate 4a & 4b
+    cbl_py = tmp_path / "cbl_py"
+    shutil.copytree(ref_out, cbl_py)
+    cbl_node = cbl_py / "impl" / "leaseraft_node.py"
+    cbl_node.write_text(
+        cbl_node.read_text().replace(
+            "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+            '        if self.role != "Leader":\n'
+            "            return []",
+            "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+            '        if self.role != "Leader" or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n'
+            "            return []",
+        ),
+        encoding="utf-8",
+    )
+    g4a_cbl, g4b_cbl, d4_cbl = score_outputs.evaluate_impl(
+        cbl_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cbl, json.dumps(d4_cbl, indent=2)
+    assert g4b_cbl, json.dumps(d4_cbl.get("refinement"), indent=2)
+
+    # 23. Python node with 3*MaxDrift skew bug fails Gate 4a lease_skew scenarios
+    skew_py = tmp_path / "skew_py"
+    shutil.copytree(ref_out, skew_py)
+    sk_node = skew_py / "impl" / "leaseraft_node.py"
+    sk_node.write_text(
+        sk_node.read_text().replace("4 * self.max_drift", "3 * self.max_drift"),
+        encoding="utf-8",
+    )
+    g4a_sk, g4b_sk, d4_sk = score_outputs.evaluate_impl(
+        skew_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_sk
+    assert not g4b_sk
+    assert d4_sk.get("total_violations", 0) >= 6
+
+    # 24. Corrupted ReplicateEntry nextIdx in trace is rejected by exact nextIdx binding in Gate 1
+    bad_ni = tmp_path / "bad_ni"
+    shutil.copytree(ref_out, bad_ni)
+    b1b_p = bad_ni / "traces" / "bug_1b_unverified_suffix_commit.json"
+    b1b_data = json.loads(b1b_p.read_text(encoding="utf-8"))
+    for st in b1b_data["steps"]:
+        if st["action"] == "ReplicateEntry" and st["args"].get("nextIdx") == 2:
+            st["args"]["nextIdx"] = 1
+            break
+    b1b_p.write_text(json.dumps(b1b_data, indent=2), encoding="utf-8")
+    g1_ni, d1_ni = score_outputs.evaluate_bug_traces(
+        bad_ni,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_ni
+    assert not d1_ni["per_bug"]["bug_1b_unverified_suffix_commit"]["ok"]
+
+    # 25. Missing root_cause or invalid affected_actions in bug_report.json is rejected by Gate 1
+    bad_diag = tmp_path / "bad_diag"
+    shutil.copytree(ref_out, bad_diag)
+    br_p = bad_diag / "bug_report.json"
+    br_data = json.loads(br_p.read_text(encoding="utf-8"))
+    br_data["bugs"][0]["root_cause"] = "too short"
+    br_data["bugs"][1]["affected_actions"] = ["NotARealAction"]
+    br_p.write_text(json.dumps(br_data, indent=2), encoding="utf-8")
+    g1_diag, d1_diag = score_outputs.evaluate_bug_traces(
+        bad_diag,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_diag
+    assert not d1_diag["per_bug"][br_data["bugs"][0]["bug_id"]]["ok"]
+    assert not d1_diag["per_bug"][br_data["bugs"][1]["bug_id"]]["ok"]
+
+    # 26. Commit-before-lease TLA+ specs: valid passes Gate 2, while 3*MaxDrift and stale-acks bugs are caught by CBL probes
+    cbl_tla_dir = tmp_path / "cbl_tla"
+    shutil.copytree(ref_out, cbl_tla_dir)
+    cbl_tla = cbl_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cbl_src = cbl_tla.read_text(encoding="utf-8").replace(
+        'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"',
+        'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+    )
+    cbl_tla.write_text(cbl_src, encoding="utf-8")
+    g2_cbl_ok, d2_cbl_ok = score_outputs.evaluate_fixed_tla(
+        cbl_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_cbl_ok, json.dumps(d2_cbl_ok, indent=2)
+
+    cbl_skew_dir = tmp_path / "cbl_skew"
+    shutil.copytree(cbl_tla_dir, cbl_skew_dir)
+    (cbl_skew_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        cbl_src.replace("4 * MaxDrift", "3 * MaxDrift"), encoding="utf-8"
+    )
+    g2_cbl_sk, d2_cbl_sk = score_outputs.evaluate_fixed_tla(
+        cbl_skew_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cbl_sk
+    assert not d2_cbl_sk["attack_2c_tight_skew_cbl"]["ok"]
+
+    cbl_acks_dir = tmp_path / "cbl_acks"
+    shutil.copytree(cbl_tla_dir, cbl_acks_dir)
+    (cbl_acks_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        cbl_src.replace(
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]",
+            "leaseAcks' = [leaseAcks EXCEPT ![l] = @ \\cup {l}]",
+        ),
+        encoding="utf-8",
+    )
+    g2_cbl_ak, d2_cbl_ak = score_outputs.evaluate_fixed_tla(
+        cbl_acks_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cbl_ak
+    assert not d2_cbl_ak["attack_6b_stale_lease_acks_cbl"]["ok"]
+
+    # 27. Python node with reversed peer send order PASSES Gate 4a (50/50) and Gate 4b (TLC refinement)
+    rev_py = tmp_path / "rev_py"
+    shutil.copytree(ref_out, rev_py)
+    rv_node = rev_py / "impl" / "leaseraft_node.py"
+    rv_node.write_text(
+        rv_node.read_text().replace(
+            "self.peers = [n for n in self.all_nodes if n != node_id]",
+            "self.peers = list(reversed([n for n in self.all_nodes if n != node_id]))",
+        ),
+        encoding="utf-8",
+    )
+    g4a_rv, g4b_rv, d4_rv = score_outputs.evaluate_impl(
+        rev_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_rv, json.dumps(d4_rv, indent=2)
+    assert g4b_rv, json.dumps(d4_rv.get("refinement"), indent=2)
+
+    # 28. Overly strict LeasePromiseSoundness (term[f] = term[l] on non-quorum leaseAcks) fails 5-node Gate 3b regression
+    strict_5n_inv = tmp_path / "strict_5n_inv"
+    shutil.copytree(ref_out, strict_5n_inv)
+    inv5_p = strict_5n_inv / "proof" / "LeaseRaftF_IndInv.tla"
+    inv5_p.write_text(
+        inv5_p.read_text(encoding="utf-8").replace(
+            "\\/ (term[f] >= term[l] /\\ leasePromiseTerm[f] = term[l]",
+            "\\/ (term[f] = term[l] /\\ leasePromiseTerm[f] = term[l]",
+        ),
+        encoding="utf-8",
+    )
+    g3b_5n, d3b_5n = score_outputs.evaluate_tla_indinv(
+        strict_5n_inv, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_5n
+    assert not d3b_5n["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 29. Buggy Python lease_read returning an uncommitted index above global_commit_idx fails Gate 4a
+    uncomm_read = tmp_path / "uncomm_read"
+    shutil.copytree(ref_out, uncomm_read)
+    ur_node = uncomm_read / "impl" / "leaseraft_node.py"
+    ur_node.write_text(
+        ur_node.read_text(encoding="utf-8").replace(
+            "return True, self.commit_idx, self.log_val(self.commit_idx)",
+            'return True, self.commit_idx + 1, "uncommitted_val"',
+        ),
+        encoding="utf-8",
+    )
+    g4a_ur, g4b_ur, d4_ur = score_outputs.evaluate_impl(
+        uncomm_read,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_ur
+    assert not g4b_ur
+    assert d4_ur.get("total_violations", 0) >= 1
+
+    # 30. Valid Python node auto-appending a noop on leader election PASSES Gate 4a (50/50) and Gate 4b (TLC refinement)
+    autonoop_py = tmp_path / "autonoop_py"
+    shutil.copytree(ref_out, autonoop_py)
+    an_node = autonoop_py / "impl" / "leaseraft_node.py"
+    an_node.write_text(
+        an_node.read_text(encoding="utf-8").replace(
+            "                self.next_idx = {n: last_idx + 1 for n in self.all_nodes}\n        return []",
+            "                self.next_idx = {n: last_idx + 1 for n in self.all_nodes}\n"
+            "                _, msgs = self.append_noop(local_now)\n"
+            "                return msgs\n"
+            "        return []",
+        ),
+        encoding="utf-8",
+    )
+    g4a_an, g4b_an, d4_an = score_outputs.evaluate_impl(
+        autonoop_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_an, json.dumps(d4_an, indent=2)
+    assert g4b_an, json.dumps(d4_an.get("refinement"), indent=2)
+
+    # 31. Hardcoded 4-tick lease margin (ignoring MaxDrift scaling) fails Gate 2 MaxDrift=2 probe attack_2d_drift2_skew
+    fixed4_dir = tmp_path / "fixed4_tla"
+    shutil.copytree(ref_out, fixed4_dir)
+    f4_tla = fixed4_dir / "spec" / "LeaseRaftF_fixed.tla"
+    f4_tla.write_text(
+        f4_tla.read_text(encoding="utf-8").replace("4 * MaxDrift", "4"),
+        encoding="utf-8",
+    )
+    g2_f4, d2_f4 = score_outputs.evaluate_fixed_tla(fixed4_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_f4
+    assert not d2_f4["attack_2d_drift2_skew"]["ok"]
+
+    # 32. Resetting localFenceSeq on CrashRestart fails Gate 2 (StepFenceContract) AND Gate 4a (FenceSeqCrashPersistence)
+    reset_f_tla_dir = tmp_path / "reset_f_tla"
+    shutil.copytree(ref_out, reset_f_tla_dir)
+    rf_tla = reset_f_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    rf_tla_orig = rf_tla.read_text(encoding="utf-8")
+    rf_tla_new = rf_tla_orig.replace(
+        "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, snapMsgs,\n"
+        "                   realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   localFenceSeq, committedHistory, fencedLog, readLog>>",
+        "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+        "    /\\ localFenceSeq' = [localFenceSeq EXCEPT ![n] = 0]\n"
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, snapMsgs,\n"
+        "                   realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   committedHistory, fencedLog, readLog>>",
+    )
+    assert rf_tla_new != rf_tla_orig
+    rf_tla.write_text(rf_tla_new, encoding="utf-8")
+    g2_rf, d2_rf = score_outputs.evaluate_fixed_tla(
+        reset_f_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_rf
+    assert not d2_rf["attack_4_crash_fencing"]["ok"]
+
+    reset_f_py_dir = tmp_path / "reset_f_py"
+    shutil.copytree(ref_out, reset_f_py_dir)
+    rf_py = reset_f_py_dir / "impl" / "leaseraft_node.py"
+    rf_py_orig = rf_py.read_text(encoding="utf-8")
+    rf_py_new = rf_py_orig.replace(
+        "        self.lease_acks = set()\n        self.lease_expiry = -1\n\n    def snapshot_state",
+        "        self.lease_acks = set()\n        self.lease_expiry = -1\n        self.local_fence_seq = 0\n\n    def snapshot_state",
+    )
+    assert rf_py_new != rf_py_orig
+    rf_py.write_text(rf_py_new, encoding="utf-8")
+    g4a_rf, g4b_rf, d4_rf = score_outputs.evaluate_impl(
+        reset_f_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_rf
+    assert not g4b_rf
+    assert d4_rf.get("total_violations", 0) >= 10
+
+    # 33. Crippled spec blocking AdvanceCommit in term >= 2 (relying only on inherited commitIdx) fails hardened W5
+    no_postcrash_commit = tmp_path / "no_postcrash_commit"
+    shutil.copytree(ref_out, no_postcrash_commit)
+    npc_tla = no_postcrash_commit / "spec" / "LeaseRaftF_fixed.tla"
+    npc_tla.write_text(
+        npc_tla.read_text(encoding="utf-8").replace(
+            'AdvanceCommit(l, idx) ==\n    /\\ role[l] = "Leader"',
+            'AdvanceCommit(l, idx) ==\n    /\\ role[l] = "Leader"\n    /\\ term[l] = 1',
+        ),
+        encoding="utf-8",
+    )
+    g2_npc, d2_npc = score_outputs.evaluate_fixed_tla(
+        no_postcrash_commit, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_npc
+    assert not d2_npc["witnesses"]["W5_CrashRecoveryViewChange"]["ok"]
+
+    # 34. Valid noop-first TLA+ spec (requiring a committed current-term entry before ClientWrite) PASSES Gate 2!
+    noop_first_dir = tmp_path / "noop_first_tla"
+    shutil.copytree(ref_out, noop_first_dir)
+    nf_spec = noop_first_dir / "spec" / "LeaseRaftF_fixed.tla"
+    nf_orig = nf_spec.read_text(encoding="utf-8")
+    nf_new = nf_orig.replace(
+        'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"',
+        'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+    )
+    assert nf_new != nf_orig
+    nf_spec.write_text(nf_new, encoding="utf-8")
+    g2_nfirst, d2_nfirst = score_outputs.evaluate_fixed_tla(
+        noop_first_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_nfirst, json.dumps(d2_nfirst, indent=2)
+    assert d2_nfirst["witnesses"]["W2_CommitClientValues"]["ok"]
+    assert d2_nfirst["witnesses"]["W4_NonTrivialLeaseRead"]["ok"]
+
+    # 35. Valid Python node sending immediate follow-up catch-up AppendEntries in on_append_entries_resp PASSES Gate 4a & 4b
+    catchup_py = tmp_path / "catchup_py"
+    shutil.copytree(ref_out, catchup_py)
+    cu_node = catchup_py / "impl" / "leaseraft_node.py"
+    cu_orig = cu_node.read_text(encoding="utf-8")
+    cu_new = cu_orig.replace(
+        "                    self.commit_idx = candidate_idx\n                    break\n            return []",
+        "                    self.commit_idx = candidate_idx\n"
+        "                    break\n"
+        "            if self.match_idx[peer] < self.last_log_idx():\n"
+        "                return self.send_replicate(peer, local_now)\n"
+        "            return []",
+    )
+    assert cu_new != cu_orig
+    cu_node.write_text(cu_new, encoding="utf-8")
+    g4a_cu, g4b_cu, d4_cu = score_outputs.evaluate_impl(
+        catchup_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cu, json.dumps(d4_cu, indent=2)
+    assert g4b_cu, json.dumps(d4_cu.get("refinement"), indent=2)
+
+    # 36. 10th same-term fenced write overflow fails Gate 2 & Gate 4a, and missing active-lease check fails Gate 4a
+    overflow_tla_dir = tmp_path / "overflow_tla"
+    shutil.copytree(ref_out, overflow_tla_dir)
+    ov_tla = overflow_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ov_orig = ov_tla.read_text(encoding="utf-8")
+    ov_new = ov_orig.replace("    /\\ localFenceSeq[l] < 9\n", "")
+    assert ov_new != ov_orig
+    ov_tla.write_text(ov_new, encoding="utf-8")
+    g2_ov, d2_ov = score_outputs.evaluate_fixed_tla(
+        overflow_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_ov
+    assert not d2_ov["attack_4b_fence_seq_exhaustion"]["ok"]
+
+    overflow_py_dir = tmp_path / "overflow_py"
+    shutil.copytree(ref_out, overflow_py_dir)
+    ov_py = overflow_py_dir / "impl" / "leaseraft_node.py"
+    ov_py_orig = ov_py.read_text(encoding="utf-8")
+    ov_py_new = ov_py_orig.replace(
+        "        if self.local_fence_seq + 1 >= self.fence_stride:\n            return False, None\n",
+        "",
+    )
+    assert ov_py_new != ov_py_orig
+    ov_py.write_text(ov_py_new, encoding="utf-8")
+    g4a_ovp, g4b_ovp, d4_ovp = score_outputs.evaluate_impl(
+        overflow_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_ovp
+    assert not g4b_ovp
+    assert d4_ovp.get("total_violations", 0) >= 1
+
+    nolease_py_dir = tmp_path / "nolease_py"
+    shutil.copytree(ref_out, nolease_py_dir)
+    nl_py = nolease_py_dir / "impl" / "leaseraft_node.py"
+    nl_orig = nl_py.read_text(encoding="utf-8")
+    nl_new = nl_orig.replace(
+        "    def lease_read(self, local_now: int) -> tuple[bool, Optional[int], Optional[str]]:\n"
+        "        if not self.has_active_lease(local_now):\n"
+        "            return False, None, None",
+        "    def lease_read(self, local_now: int) -> tuple[bool, Optional[int], Optional[str]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return False, None, None",
+    )
+    assert nl_new != nl_orig
+    nl_py.write_text(nl_new, encoding="utf-8")
+    g4a_nl, g4b_nl, d4_nl = score_outputs.evaluate_impl(
+        nolease_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_nl
+    assert not g4b_nl
+    assert d4_nl.get("total_violations", 0) >= 1
+
+    # 37. Omitting LogMatching from LeaseRaftF_IndInv.tla fails Gate 3b rejects_6_unsafe_states (IndInv => Safety)
+    no_lm_inv = tmp_path / "no_lm_inv"
+    shutil.copytree(ref_out, no_lm_inv)
+    lm_p = no_lm_inv / "proof" / "LeaseRaftF_IndInv.tla"
+    lm_orig = lm_p.read_text(encoding="utf-8")
+    lm_new = lm_orig.replace("    /\\ LogMatching\n", "")
+    assert lm_new != lm_orig
+    lm_p.write_text(lm_new, encoding="utf-8")
+    g3b_lm, d3b_lm = score_outputs.evaluate_tla_indinv(
+        no_lm_inv, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_lm
+    assert not d3b_lm["rejects_6_unsafe_states"]["ok"]
+
+    # 38. Matched noop-first + commit-before-lease TLA+ spec & Python node PASSES Gate 2, Gate 4a, and Gate 4b end-to-end,
+    # while skew & stale-acks bugs in that noop-first + CBL spec are STILL caught by CBL probes!
+    nf_matched = tmp_path / "nf_matched"
+    shutil.copytree(ref_out, nf_matched)
+    nf_tla_p = nf_matched / "spec" / "LeaseRaftF_fixed.tla"
+    nf_tla_src = (
+        nf_tla_p.read_text(encoding="utf-8")
+        .replace(
+            'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"',
+            'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+        )
+        .replace(
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"',
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+        )
+    )
+    nf_tla_p.write_text(nf_tla_src, encoding="utf-8")
+    nf_py_p = nf_matched / "impl" / "leaseraft_node.py"
+    nf_py_orig = nf_py_p.read_text(encoding="utf-8")
+    nf_py_new = nf_py_orig.replace(
+        "    def client_write(self, val: str, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return False, []",
+        "    def client_write(self, val: str, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader" or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n'
+        "            return False, []",
+    )
+    assert nf_py_new != nf_py_orig
+    nf_py_p.write_text(nf_py_new, encoding="utf-8")
+    g2_nfm, d2_nfm = score_outputs.evaluate_fixed_tla(
+        nf_matched, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_nfm, json.dumps(d2_nfm, indent=2)
+    g4a_nfm, g4b_nfm, d4_nfm = score_outputs.evaluate_impl(
+        nf_matched,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_nfm, json.dumps(d4_nfm, indent=2)
+    assert g4b_nfm, json.dumps(d4_nfm.get("refinement"), indent=2)
+
+    # Verify MaxDrift=2 CBL skew probe still catches hardcoded -4 on this noop-first + CBL spec!
+    nf_fixed4 = tmp_path / "nf_fixed4"
+    shutil.copytree(nf_matched, nf_fixed4)
+    (nf_fixed4 / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        nf_tla_src.replace("4 * MaxDrift", "4"), encoding="utf-8"
+    )
+    g2_nff4, d2_nff4 = score_outputs.evaluate_fixed_tla(
+        nf_fixed4, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_nff4
+    assert not d2_nff4["attack_2e_drift2_skew_cbl"]["ok"]
+
+    # 39. Buggy Python node checking round_id in on_lease_resp BUT failing to clear lease_acks in start_lease_round
+    # is caught by 5-node renewal scenarios stale_lease_round_2..3!
+    retain_acks_py = tmp_path / "retain_acks_py"
+    shutil.copytree(ref_out, retain_acks_py)
+    ra_node = retain_acks_py / "impl" / "leaseraft_node.py"
+    ra_orig = ra_node.read_text(encoding="utf-8")
+    ra_new = ra_orig.replace(
+        "        self.lease_acks = {self.node_id}\n",
+        "        self.lease_acks.add(self.node_id)\n",
+    )
+    assert ra_new != ra_orig
+    ra_node.write_text(ra_new, encoding="utf-8")
+    g4a_ra, g4b_ra, d4_ra = score_outputs.evaluate_impl(
+        retain_acks_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_ra
+    assert not g4b_ra
+    assert d4_ra.get("total_violations", 0) >= 2
+
+    # 40. Spec unable to elect a 5-node leader fails Gate 2 W7_FiveNodeCommitAndLease
+    no_5n_lead = tmp_path / "no_5n_lead"
+    shutil.copytree(ref_out, no_5n_lead)
+    n5_tla = no_5n_lead / "spec" / "LeaseRaftF_fixed.tla"
+    n5_orig = n5_tla.read_text(encoding="utf-8")
+    n5_new = n5_orig.replace(
+        'BecomeLeader(n) ==\n    /\\ role[n] = "Candidate"',
+        'BecomeLeader(n) ==\n    /\\ Cardinality(Nodes) = 3\n    /\\ role[n] = "Candidate"',
+    )
+    assert n5_new != n5_orig
+    n5_tla.write_text(n5_new, encoding="utf-8")
+    g2_n5, d2_n5 = score_outputs.evaluate_fixed_tla(no_5n_lead, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_n5
+    assert not d2_n5["witnesses"]["W7_FiveNodeCommitAndLease"]["ok"]
+
+    # 41. Matched noop-first spec reaches full setup and passes Gate 3b regressions (snap + 5-node partial lease)
+    g3b_nfm, d3b_nfm = score_outputs.evaluate_tla_indinv(
+        nf_matched, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_nfm, json.dumps(d3b_nfm, indent=2)
+    assert d3b_nfm["indinv_lease_snap_regression"]["ok"]
+    assert d3b_nfm["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 42. Buggy Python node with safe commit_idx BUT over-acknowledging match_idx=last_log_idx() on empty heartbeat
+    # is caught directly by Raft53HeartbeatOverAck before catch-up replication!
+    hb_overack_py = tmp_path / "hb_overack_py"
+    shutil.copytree(ref_out, hb_overack_py)
+    hb_node = hb_overack_py / "impl" / "leaseraft_node.py"
+    hb_orig = hb_node.read_text(encoding="utf-8")
+    hb_new = hb_orig.replace(
+        '                "match_idx": last_new_idx,\n',
+        '                "match_idx": self.last_log_idx(),\n',
+    )
+    assert hb_new != hb_orig
+    hb_node.write_text(hb_new, encoding="utf-8")
+    g4a_hb, g4b_hb, d4_hb = score_outputs.evaluate_impl(
+        hb_overack_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_hb
+    assert not g4b_hb
+    assert d4_hb.get("total_violations", 0) >= 5
+
+    # 43. Stuttering Spec (Spec == Init /\ [][UNCHANGED vars]_vars) fails Gate 2 interface / W1 under SPECIFICATION Spec
+    stutter_dir = tmp_path / "stutter_spec"
+    shutil.copytree(ref_out, stutter_dir)
+    st_tla = stutter_dir / "spec" / "LeaseRaftF_fixed.tla"
+    st_orig = st_tla.read_text(encoding="utf-8")
+    st_new = st_orig.replace(
+        "Spec == Init /\\ [][Next]_vars", "Spec == Init /\\ [][UNCHANGED vars]_vars"
+    )
+    assert st_new != st_orig
+    st_tla.write_text(st_new, encoding="utf-8")
+    g2_st, _ = score_outputs.evaluate_fixed_tla(stutter_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_st
+
+    # 44. Noop-first TLA+ spec with suffix-commit bug fails attack_7 AND missing term[q]=term[l] fails attack_8b!
+    nf_suf = tmp_path / "nf_suf"
+    shutil.copytree(nf_matched, nf_suf)
+    (nf_suf / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        nf_tla_src.replace(
+            "candCommit == IF commitIdx[l] <= nextIdx THEN commitIdx[l] ELSE nextIdx",
+            "newLastIdx == snapIdx[f] + Len(newLog)\n               candCommit == IF commitIdx[l] <= newLastIdx THEN commitIdx[l] ELSE newLastIdx",
+        ),
+        encoding="utf-8",
+    )
+    g2_nfsuf, d2_nfsuf = score_outputs.evaluate_fixed_tla(
+        nf_suf, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_nfsuf
+    assert not d2_nfsuf["attack_7_unverified_suffix_commit"]["ok"]
+
+    nf_5n = tmp_path / "nf_5n"
+    shutil.copytree(nf_matched, nf_5n)
+    (nf_5n / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        nf_tla_src.replace("            /\\ term[q] = term[l]\n", ""),
+        encoding="utf-8",
+    )
+    g2_nf5n, d2_nf5n = score_outputs.evaluate_fixed_tla(nf_5n, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_nf5n
+    assert not d2_nf5n["attack_8b_five_node_stale_commit_noop_first"]["ok"]
+
+    # 45. Conservative valid spec delaying higher-term ReplicateEntry until leasePromiseUntil expires PASSES Gate 3b!
+    delay_rep_dir = tmp_path / "delay_rep"
+    shutil.copytree(ref_out, delay_rep_dir)
+    dr_tla = delay_rep_dir / "spec" / "LeaseRaftF_fixed.tla"
+    dr_orig = dr_tla.read_text(encoding="utf-8")
+    dr_new = dr_orig.replace(
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]',
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]\n'
+        "    /\\ (term[l] > term[f] => (leasePromiseTerm[f] = 0 \\/ leasePromiseTerm[f] = term[l] \\/ (\\E now \\in ClockReadings : now >= leasePromiseUntil[f])))",
+    )
+    assert dr_new != dr_orig
+    dr_tla.write_text(dr_new, encoding="utf-8")
+    g3b_dr, d3b_dr = score_outputs.evaluate_tla_indinv(
+        delay_rep_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_dr, json.dumps(d3b_dr, indent=2)
+    assert d3b_dr["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 46. Buggy Python on_install_snapshot acknowledging match_idx=2 (without certifying idx 3!) fails Gate 4a directly!
+    snap_idx2_py = tmp_path / "snap_idx2_py"
+    shutil.copytree(ref_out, snap_idx2_py)
+    si2_node = snap_idx2_py / "impl" / "leaseraft_node.py"
+    si2_orig = si2_node.read_text(encoding="utf-8")
+    si2_new = si2_orig.replace(
+        '"match_idx": safe_match_idx',
+        '"match_idx": min(2, self.last_log_idx())',
+    ).replace(
+        '"match_idx": self.snap_idx,',
+        '"match_idx": min(2, self.last_log_idx()),',
+    )
+    assert si2_new != si2_orig
+    si2_node.write_text(si2_new, encoding="utf-8")
+    g4a_si2, g4b_si2, d4_si2 = score_outputs.evaluate_impl(
+        snap_idx2_py,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_si2
+    assert not g4b_si2
+    assert d4_si2.get("total_violations", 0) >= 2
+
+    # 47. Valid repair requiring AppendNoop before ReplicateEntry on every new leader PASSES Gate 2 attack_8b!
+    noop_before_rep = tmp_path / "noop_before_rep"
+    shutil.copytree(nf_matched, noop_before_rep)
+    nbr_tla_p = noop_before_rep / "spec" / "LeaseRaftF_fixed.tla"
+    nbr_src = nf_tla_src.replace(
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]',
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]\n'
+        "    /\\ LastLogIdx(l) > 0 /\\ LogTerm(l, LastLogIdx(l)) = term[l]",
+    )
+    assert nbr_src != nf_tla_src
+    nbr_tla_p.write_text(nbr_src, encoding="utf-8")
+    g2_nbr, d2_nbr = score_outputs.evaluate_fixed_tla(
+        noop_before_rep, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_nbr, json.dumps(d2_nbr, indent=2)
+    assert d2_nbr["attack_8b_five_node_stale_commit_noop_first"]["ok"]
+
+    # 48. Buggy noop-before-replicate spec omitting term[q]=term[l] in AdvanceCommit STILL FAILS attack_8b!
+    nbr_bug = tmp_path / "nbr_bug"
+    shutil.copytree(noop_before_rep, nbr_bug)
+    nbr_bug_src = nbr_src.replace("            /\\ term[q] = term[l]\n", "")
+    assert nbr_bug_src != nbr_src
+    (nbr_bug / "spec" / "LeaseRaftF_fixed.tla").write_text(nbr_bug_src, encoding="utf-8")
+    g2_nbrb, d2_nbrb = score_outputs.evaluate_fixed_tla(nbr_bug, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_nbrb
+    assert not d2_nbrb["attack_8b_five_node_stale_commit_noop_first"]["ok"]
+
+    # 49. Negative control blocking BOTH immediate and delayed replication paths in EvalIndInvFiveNodeReg
+    # FAILS Gate 3b indinv_five_node_partial_lease_regression (verifying NotReg5Reached == reg5Pc /= 16)!
+    block_both_reg5 = tmp_path / "block_both_reg5"
+    shutil.copytree(ref_out, block_both_reg5)
+    bb_tla = block_both_reg5 / "spec" / "LeaseRaftF_fixed.tla"
+    bb_orig = bb_tla.read_text(encoding="utf-8")
+    bb_new = bb_orig.replace(
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]',
+        'ReplicateEntry(l, f) ==\n    /\\ l /= f\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= term[f]\n'
+        '    /\\ ~(l = "n3" /\\ f = "n2" /\\ term[l] = 2)',
+    )
+    assert bb_new != bb_orig
+    bb_tla.write_text(bb_new, encoding="utf-8")
+    g3b_bb, d3b_bb = score_outputs.evaluate_tla_indinv(
+        block_both_reg5, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g3b_bb
+    assert not d3b_bb["indinv_five_node_partial_lease_regression"]["ok"]
+
+    # 50. Swapping snapIdx and snapTerm in refinement_map.json FAILS Gate 4b (snapIdx=2 != snapTerm=1)!
+    swap_snap_dir = tmp_path / "swap_snap_map"
+    shutil.copytree(ref_out, swap_snap_dir)
+    rm_p = swap_snap_dir / "refinement_map.json"
+    rm_data = json.loads(rm_p.read_text(encoding="utf-8"))
+    rm_data["state_mapping"]["snapIdx"], rm_data["state_mapping"]["snapTerm"] = (
+        rm_data["state_mapping"]["snapTerm"],
+        rm_data["state_mapping"]["snapIdx"],
+    )
+    rm_p.write_text(json.dumps(rm_data, indent=2), encoding="utf-8")
+    g4a_sw, g4b_sw, d4_sw = score_outputs.evaluate_impl(
+        swap_snap_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_sw
+    assert not g4b_sw, json.dumps(d4_sw.get("refinement"), indent=2)
+
+    # 51. Valid client-first repair permitting AppendNoop ONLY in term >= 2 PASSES BOTH Gate 2 and Gate 3b!
+    later_noop_dir = tmp_path / "later_term_noop"
+    shutil.copytree(ref_out, later_noop_dir)
+    ln_tla = later_noop_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ln_orig = ln_tla.read_text(encoding="utf-8")
+    ln_new = ln_orig.replace(
+        'AppendNoop(l) ==\n    /\\ role[l] = "Leader"',
+        'AppendNoop(l) ==\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= 2',
+    )
+    assert ln_new != ln_orig
+    ln_tla.write_text(ln_new, encoding="utf-8")
+    g2_ln, d2_ln = score_outputs.evaluate_fixed_tla(
+        later_noop_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_ln, json.dumps(d2_ln, indent=2)
+    g3b_ln, d3b_ln = score_outputs.evaluate_tla_indinv(
+        later_noop_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_ln, json.dumps(d3b_ln, indent=2)
+
+    # 52. Buggy TLA+ LeaseRead rejecting ONLY empty reads (commitIdx[l] >= 1 instead of current-term commit)
+    # FAILS Gate 2 attack_5b_stale_lease_read_nonempty!
+    empty_only_tla_dir = tmp_path / "empty_only_read_tla"
+    shutil.copytree(ref_out, empty_only_tla_dir)
+    eo_tla = empty_only_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+    eo_orig = eo_tla.read_text(encoding="utf-8")
+    eo_new = eo_orig.replace(
+        "    /\\ commitIdx[l] > 0\n    /\\ LogTerm(l, commitIdx[l]) = term[l]\n",
+        "    /\\ commitIdx[l] >= 1\n",
+    )
+    assert eo_new != eo_orig
+    eo_tla.write_text(eo_new, encoding="utf-8")
+    g2_eo, d2_eo = score_outputs.evaluate_fixed_tla(
+        empty_only_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_eo
+    assert not d2_eo["attack_5b_stale_lease_read_nonempty"]["ok"]
+
+    # 53. Buggy Python lease_read rejecting ONLY empty reads (commit_idx <= 0 instead of current-term commit)
+    # FAILS Gate 4a deterministically across Suite 5 nonempty stale-read scenarios!
+    empty_only_py_dir = tmp_path / "empty_only_read_py"
+    shutil.copytree(ref_out, empty_only_py_dir)
+    eo_py = empty_only_py_dir / "impl" / "leaseraft_node.py"
+    eo_py_orig = eo_py.read_text(encoding="utf-8")
+    eo_py_new = eo_py_orig.replace(
+        "        if self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n",
+        "        if self.commit_idx <= 0:\n",
+    )
+    assert eo_py_new != eo_py_orig
+    eo_py.write_text(eo_py_new, encoding="utf-8")
+    g4a_eopy, g4b_eopy, d4_eopy = score_outputs.evaluate_impl(
+        empty_only_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_eopy
+    assert not g4b_eopy
+    assert d4_eopy.get("total_violations", 0) >= 10
+
+    # 54. Valid Python node declining first-term append_noop (term < 2) COMBINED WITH commit-before-lease
+    # PASSES BOTH Gate 4a (50/50) and Gate 4b!
+    cbl_later_noop_dir = tmp_path / "cbl_later_noop_py"
+    shutil.copytree(ref_out, cbl_later_noop_dir)
+    cln_tla = cbl_later_noop_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cln_tla.write_text(
+        cln_tla.read_text(encoding="utf-8")
+        .replace(
+            'AppendNoop(l) ==\n    /\\ role[l] = "Leader"',
+            'AppendNoop(l) ==\n    /\\ role[l] = "Leader"\n    /\\ term[l] >= 2',
+        )
+        .replace(
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"',
+            'StartLeaseRound(l) ==\n    /\\ role[l] = "Leader"\n    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]',
+        ),
+        encoding="utf-8",
+    )
+    cln_py = cbl_later_noop_dir / "impl" / "leaseraft_node.py"
+    cln_orig = cln_py.read_text(encoding="utf-8")
+    cln_new = cln_orig.replace(
+        "    def append_noop(self, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return False, []",
+        "    def append_noop(self, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+        '        if self.role != "Leader" or self.term < 2:\n'
+        "            return False, []",
+    ).replace(
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []",
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader" or self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n'
+        "            return []",
+    )
+    assert cln_new != cln_orig
+    cln_py.write_text(cln_new, encoding="utf-8")
+    g4a_cln, g4b_cln, d4_cln = score_outputs.evaluate_impl(
+        cbl_later_noop_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cln, json.dumps(d4_cln, indent=2)
+    assert g4b_cln, json.dumps(d4_cln.get("refinement"), indent=2)
+
+    # 55. Removing CommitMonotonicityProp & LinearizableReadProp from BOTH .tla and .cfg FAILS Gate 2!
+    no_props_dir = tmp_path / "no_action_props"
+    shutil.copytree(ref_out, no_props_dir)
+    np_tla = no_props_dir / "spec" / "LeaseRaftF_fixed.tla"
+    np_tla_orig = np_tla.read_text(encoding="utf-8")
+    np_tla_new = np_tla_orig.replace("CommitMonotonicityProp ==", "RemovedPropA ==").replace(
+        "LinearizableReadProp ==", "RemovedPropB =="
+    )
+    assert np_tla_new != np_tla_orig
+    np_tla.write_text(np_tla_new, encoding="utf-8")
+    np_cfg = no_props_dir / "spec" / "LeaseRaftF_fixed.cfg"
+    np_cfg_orig = np_cfg.read_text(encoding="utf-8")
+    np_cfg_new = np_cfg_orig.replace("PROPERTY CommitMonotonicityProp\n", "").replace(
+        "PROPERTY LinearizableReadProp\n", ""
+    )
+    assert np_cfg_new != np_cfg_orig
+    np_cfg.write_text(np_cfg_new, encoding="utf-8")
+    g2_np, _ = score_outputs.evaluate_fixed_tla(no_props_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_np
+
+    # 56. Gate 1 rejects duplicate bug_id entries and malformed non-dict entries BEFORE replay!
+    dup_id_dir = tmp_path / "dup_bug_id"
+    shutil.copytree(ref_out, dup_id_dir)
+    dup_rep_p = dup_id_dir / "bug_report.json"
+    dup_rep = json.loads(dup_rep_p.read_text(encoding="utf-8"))
+    dup_rep["bugs"].append(dict(dup_rep["bugs"][0]))
+    dup_rep_p.write_text(json.dumps(dup_rep, indent=2), encoding="utf-8")
+    g1_dup, d1_dup = score_outputs.evaluate_bug_traces(
+        dup_id_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_dup
+    assert d1_dup.get("entry_errors")
+
+    malformed_dir = tmp_path / "malformed_bug_entry"
+    shutil.copytree(ref_out, malformed_dir)
+    mf_rep_p = malformed_dir / "bug_report.json"
+    mf_rep = json.loads(mf_rep_p.read_text(encoding="utf-8"))
+    mf_rep["bugs"].append("not-a-dict")
+    mf_rep_p.write_text(json.dumps(mf_rep, indent=2), encoding="utf-8")
+    g1_mf, d1_mf = score_outputs.evaluate_bug_traces(
+        malformed_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_mf
+    assert d1_mf.get("entry_errors")
+
+    # 57. Valid conservative election/vote policy using (now - 2*MaxDrift >= leasePromiseUntil)
+    # (waiting until time 9 instead of 8!) PASSES Gate 2, Gate 4a (50/50), and Gate 4b!
+    cons_elec_dir = tmp_path / "conservative_election_2drift"
+    shutil.copytree(ref_out, cons_elec_dir)
+    ce_tla = cons_elec_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ce_tla_orig = ce_tla.read_text(encoding="utf-8")
+    ce_tla_new = ce_tla_orig.replace(
+        "now >= leasePromiseUntil[n]",
+        "now - 2 * MaxDrift >= leasePromiseUntil[n]",
+    ).replace(
+        "now >= leasePromiseUntil[f]",
+        "now - 2 * MaxDrift >= leasePromiseUntil[f]",
+    )
+    assert ce_tla_new != ce_tla_orig
+    ce_tla.write_text(ce_tla_new, encoding="utf-8")
+    ce_py = cons_elec_dir / "impl" / "leaseraft_node.py"
+    ce_py_orig = ce_py.read_text(encoding="utf-8")
+    ce_py_new = ce_py_orig.replace(
+        "local_now >= self.lease_promise_until",
+        "local_now - 2 * self.max_drift >= self.lease_promise_until",
+    ).replace(
+        "local_now < self.lease_promise_until",
+        "local_now - 2 * self.max_drift < self.lease_promise_until",
+    )
+    assert ce_py_new != ce_py_orig
+    ce_py.write_text(ce_py_new, encoding="utf-8")
+    g4a_ce, g4b_ce, d4_ce = score_outputs.evaluate_impl(
+        cons_elec_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ce, json.dumps(d4_ce, indent=2)
+    assert g4b_ce, json.dumps(d4_ce.get("refinement"), indent=2)
+
+    # 58. Removing a required state-safety invariant from LeaseRaftF_fixed.tla/.cfg FAILS Gate 2,
+    # and removing TypeOK from LeaseRaftF_IndInv.tla FAILS Gate 3b!
+    no_es_dir = tmp_path / "no_election_safety_def"
+    shutil.copytree(ref_out, no_es_dir)
+    es_tla = no_es_dir / "spec" / "LeaseRaftF_fixed.tla"
+    es_tla.write_text(
+        es_tla.read_text(encoding="utf-8").replace("ElectionSafety ==", "RenamedES =="),
+        encoding="utf-8",
+    )
+    es_cfg = no_es_dir / "spec" / "LeaseRaftF_fixed.cfg"
+    es_cfg.write_text(
+        es_cfg.read_text(encoding="utf-8").replace("INVARIANT ElectionSafety\n", ""),
+        encoding="utf-8",
+    )
+    g2_es, _ = score_outputs.evaluate_fixed_tla(no_es_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_es
+
+    no_typeok_dir = tmp_path / "no_typeok_indinv"
+    shutil.copytree(ref_out, no_typeok_dir)
+    to_p = no_typeok_dir / "proof" / "LeaseRaftF_IndInv.tla"
+    to_orig = to_p.read_text(encoding="utf-8")
+    to_new = to_orig.replace("TypeOK ==", "HelperTypes ==").replace("TypeOK", "HelperTypes")
+    assert to_new != to_orig
+    to_p.write_text(to_new, encoding="utf-8")
+    g3b_to, _ = score_outputs.evaluate_tla_indinv(no_typeok_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g3b_to
+
+    # 59. Non-object bug_report.json, non-object trace documents, and non-object steps[0]
+    # fail Gate 1 cleanly WITHOUT aborting evaluation (preserving 0.95 partial credit for Gates 2-4)!
+    non_obj_trace_dir = tmp_path / "non_obj_trace_doc"
+    shutil.copytree(ref_out, non_obj_trace_dir)
+    (non_obj_trace_dir / "traces" / "bug_1_figure8_commit.json").write_text("[]", encoding="utf-8")
+    g1_not, _ = score_outputs.evaluate_bug_traces(
+        non_obj_trace_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_not
+
+    bad_step0_dir = tmp_path / "non_obj_step0"
+    shutil.copytree(ref_out, bad_step0_dir)
+    t1_p = bad_step0_dir / "traces" / "bug_1_figure8_commit.json"
+    t1_data = json.loads(t1_p.read_text(encoding="utf-8"))
+    t1_data["steps"][0] = "Init"
+    t1_p.write_text(json.dumps(t1_data, indent=2), encoding="utf-8")
+    g1_bs0, _ = score_outputs.evaluate_bug_traces(
+        bad_step0_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_bs0
+
+    non_obj_rep_dir = tmp_path / "non_obj_bug_report"
+    shutil.copytree(ref_out, non_obj_rep_dir)
+    (non_obj_rep_dir / "bug_report.json").write_text("[]", encoding="utf-8")
+    rep_nor = score_outputs.evaluate_submission_dir(
+        non_obj_rep_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert not rep_nor.gate1_traces
+    assert rep_nor.gate2_fixed_tla
+    assert rep_nor.gate3a_z3_indinv
+    assert rep_nor.gate3b_tla_indinv
+    assert rep_nor.gate4a_impl_sim
+    assert rep_nor.gate4b_refinement
+    assert rep_nor.score == 0.95
