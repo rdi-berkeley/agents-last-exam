@@ -754,8 +754,12 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.tick(7)
             c.heal()
             c.partition({"n1"}, {"n2", "n3"})
-            c.do_start_election("n2")
-            c.drain()
+            for _ in range(5):
+                c.do_start_election("n2")
+                c.drain()
+                if c.nodes["n2"].role == "Leader":
+                    break
+                c.tick(1)
             _commit_current_term_barrier(c, "n2", f"slr_b2_{k}")
             c.do_start_lease("n2")
             c.drain()
@@ -802,8 +806,12 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.tick(7)
             c.heal()
             c.partition({"n1", "n4"}, {"n2", "n3", "n5"})
-            c.do_start_election("n2")
-            c.drain()
+            for _ in range(5):
+                c.do_start_election("n2")
+                c.drain()
+                if c.nodes["n2"].role == "Leader":
+                    break
+                c.tick(1)
             _commit_current_term_barrier(c, "n2", f"slr5_b2_{k}")
             c.do_start_lease("n2")
             c.drain()
@@ -1092,12 +1100,12 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         c.do_crash("n1")
         c.tick(8)
 
-        c.do_start_election("n2")
-        c.drain(reorder=(k % 2 == 1))
-        for _ in range(2):
-            if c.nodes["n2"].role != "Leader":
-                c.do_start_election("n2")
-                c.drain()
+        for _ in range(5):
+            c.do_start_election("n2")
+            c.drain(reorder=(k % 2 == 1))
+            if c.nodes["n2"].role == "Leader":
+                break
+            c.tick(1)
         _commit_current_term_barrier(c, "n2", f"cf_b2_{k}", reorder=(k % 2 == 1))
         c.do_start_lease("n2")
         c.drain()
@@ -1105,10 +1113,13 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
 
         c.do_crash("n2")
         c.tick(8)
-        for _ in range(3):
+        for _ in range(5):
+            if c.nodes["n1"].role == "Leader":
+                break
+            c.do_start_election("n1")
+            c.drain()
             if c.nodes["n1"].role != "Leader":
-                c.do_start_election("n1")
-                c.drain()
+                c.tick(1)
         _commit_current_term_barrier(c, "n1", f"cf_b3_{k}")
         c.do_start_lease("n1")
         c.drain()
@@ -1116,10 +1127,13 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         # Also verify multi-term longevity: n1 can still write across >= 3 terms (not permanently bricked!)
         c.do_crash("n1")
         c.tick(8)
-        for _ in range(4):
+        for _ in range(5):
+            if c.nodes["n3"].role == "Leader":
+                break
+            c.do_start_election("n3")
+            c.drain()
             if c.nodes["n3"].role != "Leader":
-                c.do_start_election("n3")
-                c.drain()
+                c.tick(1)
         _commit_current_term_barrier(c, "n3", f"cf_b4_{k}")
         c.do_start_lease("n3")
         c.drain()
@@ -1185,12 +1199,12 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
         c.tick(8)
         c.heal()
         c.partition({"n1"}, set(nodes) - {"n1"})
-        c.do_start_election("n2")
-        c.drain()
-        for _ in range(2):
-            if c.nodes["n2"].role != "Leader":
-                c.do_start_election("n2")
-                c.drain()
+        for _ in range(5):
+            c.do_start_election("n2")
+            c.drain()
+            if c.nodes["n2"].role == "Leader":
+                break
+            c.tick(1)
         c.do_start_lease("n2")
         c.drain()
         # Fair to BOTH explicit-noop leaders (pre_ok=False) AND auto-noop leaders (pre_ok=True with r_idx >= global_commit)!
@@ -1257,6 +1271,8 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
         "CrashRestart",
         "TickClock",
     }
+    if not isinstance(ref_map, dict):
+        return {"ok": False, "error": "refinement_map.json must be a JSON object"}
     sm = ref_map.get("state_mapping")
     am = ref_map.get("action_mapping")
     if ref_map.get("spec_module") != "LeaseRaftF_fixed":
@@ -1370,16 +1386,26 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
             ),
         }
 
-    # Crash n1, advance realTime 1 tick at a time until n2's lease promise expires (rt 1 -> 8)
+    # Crash n1, advance realTime 1 tick at a time until n2's lease promise expires (rt 1 -> 8,
+    # allowing bounded extra ticks up to rt=12 for conservative now - 2*MaxDrift >= promiseUntil policies)
     c.do_crash("n1")
     c.record_snapshot("CrashRestart_n1", ["crash_restart"])
     for t_step in range(7):
         c.tick(1)
         c.record_snapshot(f"TickClock_{t_step + 1}", ["tick"])
 
-    # Term 2: n2 becomes Candidate, wins vote from n3, becomes Leader
-    c.do_start_election("n2")
-    c.record_snapshot("BecomeCandidate_n2", ["start_election"])
+    # Term 2: n2 becomes Candidate (retrying with 1-tick steps if conservative lease-promise guard waits),
+    # wins vote from n3, becomes Leader
+    tick_count = 7
+    for _ in range(5):
+        c.do_start_election("n2")
+        if c.nodes["n2"].role == "Candidate":
+            c.record_snapshot("BecomeCandidate_n2", ["start_election"])
+            break
+        c.in_flight.clear()
+        tick_count += 1
+        c.tick(1)
+        c.record_snapshot(f"TickClock_{tick_count}", ["tick"])
     prev_n2_len2 = c.nodes["n2"].last_log_idx()
     _deliver_matching(c, "RequestVote", "n3")
     _deliver_matching(c, "RequestVoteResp", "n2")

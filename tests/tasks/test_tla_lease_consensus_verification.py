@@ -1385,3 +1385,111 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g1_mf
     assert d1_mf.get("entry_errors")
+
+    # 57. Valid conservative election/vote policy using (now - 2*MaxDrift >= leasePromiseUntil)
+    # (waiting until time 9 instead of 8!) PASSES Gate 2, Gate 4a (50/50), and Gate 4b!
+    cons_elec_dir = tmp_path / "conservative_election_2drift"
+    shutil.copytree(ref_out, cons_elec_dir)
+    ce_tla = cons_elec_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ce_tla_orig = ce_tla.read_text(encoding="utf-8")
+    ce_tla_new = ce_tla_orig.replace(
+        "now >= leasePromiseUntil[n]",
+        "now - 2 * MaxDrift >= leasePromiseUntil[n]",
+    ).replace(
+        "now >= leasePromiseUntil[f]",
+        "now - 2 * MaxDrift >= leasePromiseUntil[f]",
+    )
+    assert ce_tla_new != ce_tla_orig
+    ce_tla.write_text(ce_tla_new, encoding="utf-8")
+    ce_py = cons_elec_dir / "impl" / "leaseraft_node.py"
+    ce_py_orig = ce_py.read_text(encoding="utf-8")
+    ce_py_new = ce_py_orig.replace(
+        "local_now >= self.lease_promise_until",
+        "local_now - 2 * self.max_drift >= self.lease_promise_until",
+    ).replace(
+        "local_now < self.lease_promise_until",
+        "local_now - 2 * self.max_drift < self.lease_promise_until",
+    )
+    assert ce_py_new != ce_py_orig
+    ce_py.write_text(ce_py_new, encoding="utf-8")
+    g4a_ce, g4b_ce, d4_ce = score_outputs.evaluate_impl(
+        cons_elec_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ce, json.dumps(d4_ce, indent=2)
+    assert g4b_ce, json.dumps(d4_ce.get("refinement"), indent=2)
+
+    # 58. Removing a required state-safety invariant from LeaseRaftF_fixed.tla/.cfg FAILS Gate 2,
+    # and removing TypeOK from LeaseRaftF_IndInv.tla FAILS Gate 3b!
+    no_es_dir = tmp_path / "no_election_safety_def"
+    shutil.copytree(ref_out, no_es_dir)
+    es_tla = no_es_dir / "spec" / "LeaseRaftF_fixed.tla"
+    es_tla.write_text(
+        es_tla.read_text(encoding="utf-8").replace("ElectionSafety ==", "RenamedES =="),
+        encoding="utf-8",
+    )
+    es_cfg = no_es_dir / "spec" / "LeaseRaftF_fixed.cfg"
+    es_cfg.write_text(
+        es_cfg.read_text(encoding="utf-8").replace("INVARIANT ElectionSafety\n", ""),
+        encoding="utf-8",
+    )
+    g2_es, _ = score_outputs.evaluate_fixed_tla(no_es_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_es
+
+    no_typeok_dir = tmp_path / "no_typeok_indinv"
+    shutil.copytree(ref_out, no_typeok_dir)
+    to_p = no_typeok_dir / "proof" / "LeaseRaftF_IndInv.tla"
+    to_orig = to_p.read_text(encoding="utf-8")
+    to_new = to_orig.replace("TypeOK ==", "HelperTypes ==").replace("TypeOK", "HelperTypes")
+    assert to_new != to_orig
+    to_p.write_text(to_new, encoding="utf-8")
+    g3b_to, _ = score_outputs.evaluate_tla_indinv(no_typeok_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g3b_to
+
+    # 59. Non-object bug_report.json, non-object trace documents, and non-object steps[0]
+    # fail Gate 1 cleanly WITHOUT aborting evaluation (preserving 0.95 partial credit for Gates 2-4)!
+    non_obj_trace_dir = tmp_path / "non_obj_trace_doc"
+    shutil.copytree(ref_out, non_obj_trace_dir)
+    (non_obj_trace_dir / "traces" / "bug_1_figure8_commit.json").write_text("[]", encoding="utf-8")
+    g1_not, _ = score_outputs.evaluate_bug_traces(
+        non_obj_trace_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_not
+
+    bad_step0_dir = tmp_path / "non_obj_step0"
+    shutil.copytree(ref_out, bad_step0_dir)
+    t1_p = bad_step0_dir / "traces" / "bug_1_figure8_commit.json"
+    t1_data = json.loads(t1_p.read_text(encoding="utf-8"))
+    t1_data["steps"][0] = "Init"
+    t1_p.write_text(json.dumps(t1_data, indent=2), encoding="utf-8")
+    g1_bs0, _ = score_outputs.evaluate_bug_traces(
+        bad_step0_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_bs0
+
+    non_obj_rep_dir = tmp_path / "non_obj_bug_report"
+    shutil.copytree(ref_out, non_obj_rep_dir)
+    (non_obj_rep_dir / "bug_report.json").write_text("[]", encoding="utf-8")
+    rep_nor = score_outputs.evaluate_submission_dir(
+        non_obj_rep_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert not rep_nor.gate1_traces
+    assert rep_nor.gate2_fixed_tla
+    assert rep_nor.gate3a_z3_indinv
+    assert rep_nor.gate3b_tla_indinv
+    assert rep_nor.gate4a_impl_sim
+    assert rep_nor.gate4b_refinement
+    assert rep_nor.score == 0.95

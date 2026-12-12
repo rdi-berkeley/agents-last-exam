@@ -423,6 +423,8 @@ def _verify_single_trace(
     java_bin: str,
     tla_jar: str,
 ) -> tuple[bool, str, str | None]:
+    if not isinstance(trace_data, dict):
+        return False, "trace document must be a JSON object", None
     violated_prop = str(trace_data.get("violated_property", ""))
     if violated_prop not in REQUIRED_BUG_PROPERTIES:
         return False, f"unexpected violated_property {violated_prop!r}", None
@@ -430,8 +432,10 @@ def _verify_single_trace(
     steps = trace_data.get("steps")
     if not isinstance(constants, dict) or not isinstance(steps, list) or len(steps) < 2:
         return False, "invalid constants or steps", None
-    if steps[0].get("action") != "Init":
-        return False, "steps[0] must be Init", None
+    if not isinstance(steps[0], dict) or steps[0].get("action") != "Init":
+        return False, "steps[0] must be an Init object", None
+    if any(not isinstance(s, dict) for s in steps[1:]):
+        return False, "all trace steps must be JSON objects", None
     if len(steps) > 40:
         return False, "trace too long (>40 steps)", None
 
@@ -459,7 +463,11 @@ def _verify_single_trace(
     try:
         for idx, step in enumerate(steps[1:]):
             act_name = str(step["action"])
-            act_args = step.get("args") or {}
+            act_args = step.get("args")
+            if act_args is None:
+                act_args = {}
+            if not isinstance(act_args, dict):
+                return False, f"step {idx + 1} args must be a JSON object", None
             expr = _build_step_expr(act_name, act_args)
             if act_name == "StartLeaseRound":
                 ldr = _tla_val(act_args["l"])
@@ -608,6 +616,8 @@ def evaluate_bug_traces(
         report = json.loads(report_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return False, {"error": f"invalid bug_report.json: {exc}"}
+    if not isinstance(report, dict):
+        return False, {"error": "bug_report.json must be a JSON object"}
 
     bugs = report.get("bugs")
     if not isinstance(bugs, list):
@@ -673,6 +683,11 @@ def evaluate_bug_traces(
             tdata = json.loads(tpath.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             err = f"invalid trace json: {exc}"
+            per_bug[bid] = {"ok": False, "error": err}
+            entry_errors.append(f"{bid}: {err}")
+            continue
+        if not isinstance(tdata, dict):
+            err = "trace document must be a JSON object"
             per_bug[bid] = {"ok": False, "error": err}
             entry_errors.append(f"{bid}: {err}")
             continue
@@ -743,6 +758,20 @@ def evaluate_bug_traces(
 # ---------------------------------------------------------------------------
 
 
+REQUIRED_TLA_SAFETY_INVS = (
+    "ElectionSafety",
+    "LogMatching",
+    "StateMachineSafety",
+    "SnapshotSafety",
+    "LeaseMutualExclusion",
+    "FencingMonotonicity",
+)
+REQUIRED_TLA_ACTION_PROPS = (
+    "CommitMonotonicityProp",
+    "LinearizableReadProp",
+)
+
+
 def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
     if not re.search(r"MODULE\s+LeaseRaftF_fixed\b", tla_src):
         return False, "module header must be MODULE LeaseRaftF_fixed"
@@ -752,7 +781,10 @@ def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
     for act in REQUIRED_TLA_ACTIONS:
         if not re.search(rf"^\s*{act}\s*(\(|==)", tla_src, flags=re.MULTILINE):
             return False, f"missing required action definition {act}"
-    for prop in ("CommitMonotonicityProp", "LinearizableReadProp"):
+    for inv in REQUIRED_TLA_SAFETY_INVS:
+        if not re.search(rf"^\s*{inv}\s*==", tla_src, flags=re.MULTILINE):
+            return False, f"missing required safety invariant definition {inv}"
+    for prop in REQUIRED_TLA_ACTION_PROPS:
         if not re.search(rf"^\s*{prop}\s*==", tla_src, flags=re.MULTILINE):
             return False, f"missing required action property definition {prop}"
     if not re.search(
@@ -763,10 +795,13 @@ def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
 
 
 def _check_cfg_interface(cfg_src: str) -> tuple[bool, str]:
-    # Strip TLA+ line comments (\* ...) and block comments ((* ... *)) before checking named properties
+    # Strip TLA+ line comments (\* ...) and block comments ((* ... *)) before checking named invariants/properties
     cleaned = re.sub(r"\(\*.*?\*\)", " ", cfg_src, flags=re.DOTALL)
     cleaned = re.sub(r"\\\*[^\n]*", "", cleaned)
-    for prop in ("CommitMonotonicityProp", "LinearizableReadProp"):
+    for inv in REQUIRED_TLA_SAFETY_INVS:
+        if not re.search(rf"\b{inv}\b", cleaned):
+            return False, f"LeaseRaftF_fixed.cfg must include required safety invariant {inv}"
+    for prop in REQUIRED_TLA_ACTION_PROPS:
         if not re.search(rf"\b{prop}\b", cleaned):
             return False, f"LeaseRaftF_fixed.cfg must include required property {prop}"
     return True, "ok"
@@ -2382,6 +2417,8 @@ def evaluate_tla_indinv(
     indinv_src = indinv_path.read_text(encoding="utf-8", errors="replace")
     if not re.search(r"MODULE\s+LeaseRaftF_IndInv\b", indinv_src):
         return False, {"error": "module must be LeaseRaftF_IndInv"}
+    if not re.search(r"^\s*TypeOK\s*==", indinv_src, flags=re.MULTILINE):
+        return False, {"error": "missing TypeOK definition in LeaseRaftF_IndInv"}
     if not re.search(r"^\s*IndInv\s*==", indinv_src, flags=re.MULTILINE):
         return False, {"error": "missing IndInv definition"}
 
