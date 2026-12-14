@@ -492,14 +492,39 @@ class AdversarialCluster:
 
     def do_crash(self, nid: str) -> None:
         n = self.nodes[nid]
+        before = dict(n.state)
         pc, ps = n.commit_idx, n.snap_idx
-        prev_term = n.term
-        prev_seq = int(n.state.get("local_fence_seq", 0))
         n.call("crash_restart")
-        if n.term == prev_term and int(n.state.get("local_fence_seq", 0)) < prev_seq:
-            self.violations.append(
-                f"FenceSeqCrashPersistence: {nid} term={n.term} seq {prev_seq}->{n.state.get('local_fence_seq')}"
-            )
+        after = n.state
+        durable_keys = (
+            "term",
+            "voted_for",
+            "snap_idx",
+            "snap_term",
+            "snap_val",
+            "log",
+            "lease_promise_term",
+            "lease_promise_until",
+            "local_fence_seq",
+        )
+        for k in durable_keys:
+            if after.get(k) != before.get(k):
+                self.violations.append(
+                    f"CrashDurableViolation: {nid} {k} changed {before.get(k)!r}->{after.get(k)!r}"
+                )
+        volatile_expected = {
+            "role": "Follower",
+            "votes": [],
+            "commit_idx": int(before.get("snap_idx", 0)),
+            "lease_req_start": -1,
+            "lease_acks": [],
+            "lease_expiry": -1,
+        }
+        for k, exp in volatile_expected.items():
+            if after.get(k) != exp:
+                self.violations.append(
+                    f"CrashVolatileViolation: {nid} {k}={after.get(k)!r} expected {exp!r}"
+                )
         self._update_commits(nid, pc, ps, is_crash=True)
         self.check_invariants("crash_restart")
 
@@ -676,12 +701,18 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
 def _commit_current_term_barrier(
     c: AdversarialCluster, leader: str, fallback_val: str, *, reorder: bool = False
 ) -> None:
-    """Commit a current-term entry via append_noop, falling back to client_write if the leader declines noop (e.g., term < 2)."""
+    """Commit a current-term entry via append_noop, falling back to client_write if the leader declines noop (e.g., term < 2),
+    then propagate leader commit_idx to reachable followers."""
     prev_len = c.nodes[leader].last_log_idx()
     ok = c.do_append_noop(leader)
     if not ok or c.nodes[leader].last_log_idx() == prev_len:
         c.do_client_write(leader, fallback_val)
     c.drain(reorder=reorder)
+    if c.nodes[leader].role == "Leader":
+        for peer in c.node_ids:
+            if peer != leader:
+                c.enqueue(c.nodes[leader].call("send_replicate", peer, c.local_clock(leader)))
+        c.drain(reorder=reorder)
 
 
 def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[str, Any]]:
@@ -815,7 +846,10 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             _commit_current_term_barrier(c, "n2", f"slr5_b2_{k}")
             c.do_start_lease("n2")
             c.drain()
-            # Partitioned n1 (with only minority follower n4) starts Round 2 and receives ONE fresh Round-2 ack from n4!
+            # Partitioned n1 (with only minority follower n4) replicates/notifies n4, starts Round 2,
+            # and receives ONE fresh Round-2 ack from n4!
+            c.enqueue(c.nodes["n1"].call("send_replicate", "n4", c.local_clock("n1")))
+            c.drain()
             c.do_start_lease("n1")
             delivered_fresh_req = _deliver_matching(c, "LeaseReq", "n4")
             delivered_fresh_resp = _deliver_matching(c, "LeaseResp", "n1")
@@ -1098,6 +1132,8 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if ok10:
                 seq_exhaust_ok = False
         c.do_crash("n1")
+        # Also crash follower n2 while holding an unexpired lease promise and uncompacted commit_idx > snap_idx
+        c.do_crash("n2")
         c.tick(8)
 
         for _ in range(5):
@@ -1126,6 +1162,8 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         ok4, _ = c.do_fenced_write("n1", f"fw4_{k}")
         # Also verify multi-term longevity: n1 can still write across >= 3 terms (not permanently bricked!)
         c.do_crash("n1")
+        # Also crash follower n2 while holding an unexpired lease promise and uncompacted commit_idx > snap_idx
+        c.do_crash("n2")
         c.tick(8)
         for _ in range(5):
             if c.nodes["n3"].role == "Leader":
@@ -1353,6 +1391,12 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
         c.in_flight.clear()
         c.record_snapshot("AdvanceCommit_n1_v2", ["on_append_entries_resp"])
 
+    # Notify follower n2 of leader n1's committed index before Term 1 lease round
+    c.enqueue(c.nodes["n1"].call("send_replicate", "n2", c.local_clock("n1")))
+    _deliver_matching(c, "AppendEntries", "n2")
+    c.in_flight.clear()
+    c.record_snapshot("CommitNotify_n1_n2", ["on_append_entries"])
+
     # Leader lease acquisition, linearizable read, fenced write
     c.do_start_lease("n1")
     c.record_snapshot("StartLeaseRound_n1", ["start_lease_round"])
@@ -1369,6 +1413,7 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     c.do_compact("n1", c.nodes["n1"].commit_idx)
     c.record_snapshot("CompactLog_n1", ["compact_log"])
     _deliver_matching(c, "InstallSnapshot", "n3")
+    _deliver_matching(c, "AppendEntriesResp", "n1")
     c.in_flight.clear()
     c.record_snapshot("HandleInstallSnapshot_n3", ["on_install_snapshot"])
     if (
@@ -1386,10 +1431,39 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
             ),
         }
 
-    # Crash n1, advance realTime 1 tick at a time until n2's lease promise expires (rt 1 -> 8,
-    # allowing bounded extra ticks up to rt=12 for conservative now - 2*MaxDrift >= promiseUntil policies)
+    # Commit one uncompacted entry on n1 (so n1.commit_idx > n1.snap_idx) and replicate to n2 and n3
+    # before crashing BOTH uncompacted leader n1 and uncompacted follower n2 (with unexpired lease promise)!
+    c.do_client_write("n1", "v1")
+    c.record_snapshot("ClientWrite_v3", ["client_write"])
+    prev_n2_len3 = c.nodes["n2"].last_log_idx()
+    _deliver_matching(c, "AppendEntries", "n2")
+    delta_n2_3 = max(1, c.nodes["n2"].last_log_idx() - prev_n2_len3)
+    c.record_snapshot("ReplicateEntry_n1_n2_v3", ["on_append_entries"] * delta_n2_3)
+    prev_n3_len3 = c.nodes["n3"].last_log_idx()
+    _deliver_matching(c, "AppendEntries", "n3")
+    delta_n3_3 = max(1, c.nodes["n3"].last_log_idx() - prev_n3_len3)
+    c.record_snapshot("ReplicateEntry_n1_n3_v3", ["on_append_entries"] * delta_n3_3)
+    c.in_flight = [
+        m for m in c.in_flight if m.get("type") == "AppendEntriesResp" and m.get("dst") == "n1"
+    ]
+    _deliver_matching(c, "AppendEntriesResp", "n1")
+    c.in_flight.clear()
+    c.record_snapshot("AdvanceCommit_n1_v3", ["on_append_entries_resp"])
+    if c.nodes["n1"].commit_idx <= c.nodes["n1"].snap_idx:
+        return {
+            "ok": False,
+            "error": (
+                "refinement trace failed to establish uncompacted commit_idx > snap_idx on n1 before crash "
+                f"(commit_idx={c.nodes['n1'].commit_idx}, snap_idx={c.nodes['n1'].snap_idx})"
+            ),
+        }
+
+    # Crash uncompacted leader n1 (commit_idx > snap_idx) and follower n2 (uncompacted commit_idx > 0
+    # and unexpired lease promise), then advance realTime 1 tick at a time until n2's promise expires.
     c.do_crash("n1")
     c.record_snapshot("CrashRestart_n1", ["crash_restart"])
+    c.do_crash("n2")
+    c.record_snapshot("CrashRestart_n2", ["crash_restart"])
     for t_step in range(7):
         c.tick(1)
         c.record_snapshot(f"TickClock_{t_step + 1}", ["tick"])
@@ -1432,6 +1506,12 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     _deliver_matching(c, "AppendEntriesResp", "n2")
     c.in_flight.clear()
     c.record_snapshot("AdvanceCommit_n2", ["on_append_entries_resp"])
+
+    # Notify follower n3 of leader n2's committed index before Term 2 lease round
+    c.enqueue(c.nodes["n2"].call("send_replicate", "n3", c.local_clock("n2")))
+    _deliver_matching(c, "AppendEntries", "n3")
+    c.in_flight.clear()
+    c.record_snapshot("CommitNotify_n2_n3", ["on_append_entries"])
 
     # Term 2 lease, linearizable read, fenced write
     c.do_start_lease("n2")

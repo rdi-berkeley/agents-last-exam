@@ -1569,6 +1569,124 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g2_st
     assert not d2_st["witnesses"]["W1_MultiTermElection"]["ok"]
 
+    # 62. DeepReview #18 positive control: a conservative follower that waits to learn the leader's
+    # committed current-term entry (`commitIdx[f] > 0 /\ LogTerm(f, commitIdx[f]) = term[l]`)
+    # before granting a lease MUST PASS Gate 2 (including W4, W6, W7), Gate 4a (50/50), and Gate 4b!
+    cnotify_dir = tmp_path / "commit_notify_before_lease"
+    shutil.copytree(ref_out, cnotify_dir)
+    cn_tla = cnotify_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cn_tla_orig = cn_tla.read_text(encoding="utf-8")
+    cn_tla_new = cn_tla_orig.replace(
+        "    /\\ f \\notin leaseAcks[l]\n    /\\ term[l] >= term[f]\n",
+        "    /\\ f \\notin leaseAcks[l]\n    /\\ term[l] >= term[f]\n"
+        "    /\\ commitIdx[f] > 0 /\\ LogTerm(f, commitIdx[f]) = term[l]\n",
+        1,
+    )
+    assert cn_tla_new != cn_tla_orig
+    cn_tla.write_text(cn_tla_new, encoding="utf-8")
+    cn_py = cnotify_dir / "impl" / "leaseraft_node.py"
+    cn_py_orig = cn_py.read_text(encoding="utf-8")
+    cn_py_new = cn_py_orig.replace(
+        "        if self.lease_promise_term != 0 and self.lease_promise_term != req_term and local_now < self.lease_promise_until:\n",
+        "        if self.commit_idx <= 0 or self.log_term(self.commit_idx) != req_term:\n"
+        "            return []\n"
+        "        if self.lease_promise_term != 0 and self.lease_promise_term != req_term and local_now < self.lease_promise_until:\n",
+        1,
+    )
+    assert cn_py_new != cn_py_orig
+    cn_py.write_text(cn_py_new, encoding="utf-8")
+    g2_cn, d2_cn = score_outputs.evaluate_fixed_tla(cnotify_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_cn, json.dumps(d2_cn, indent=2)
+    g4a_cn, g4b_cn, d4_cn = score_outputs.evaluate_impl(
+        cnotify_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cn, json.dumps(d4_cn, indent=2)
+    assert g4b_cn, json.dumps(d4_cn.get("refinement"), indent=2)
+
+    # 63. DeepReview #18 negative control: retaining an uncompacted commitIdx across CrashRestart
+    # MUST FAIL BOTH TLC Gate 2 (CrashStateContract) AND Python Gate 4a + Gate 4b!
+    ret_c_dir = tmp_path / "crash_retain_commit_idx"
+    shutil.copytree(ref_out, ret_c_dir)
+    rc_tla = ret_c_dir / "spec" / "LeaseRaftF_fixed.tla"
+    rc_tla_new = cn_tla_orig.replace(
+        "    /\\ commitIdx' = [commitIdx EXCEPT ![n] = snapIdx[n]]\n",
+        "",
+        1,
+    ).replace(
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, snapMsgs,",
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, commitIdx, snapMsgs,",
+        1,
+    )
+    assert rc_tla_new != cn_tla_orig
+    rc_tla.write_text(rc_tla_new, encoding="utf-8")
+    g2_rc, d2_rc = score_outputs.evaluate_fixed_tla(ret_c_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_rc
+    assert not d2_rc["check_bfs_exhaustive_consensus"]["ok"]
+
+    rc_py_dir = tmp_path / "py_crash_retain_commit_idx"
+    shutil.copytree(ref_out, rc_py_dir)
+    rc_py = rc_py_dir / "impl" / "leaseraft_node.py"
+    rc_py_new = cn_py_orig.replace("        self.commit_idx = self.snap_idx\n", "", 1)
+    assert rc_py_new != cn_py_orig
+    rc_py.write_text(rc_py_new, encoding="utf-8")
+    g4a_rc, g4b_rc, _ = score_outputs.evaluate_impl(
+        rc_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_rc
+    assert not g4b_rc
+
+    # 64. DeepReview #18 negative control: a follower forgetting an unexpired lease promise across
+    # CrashRestart MUST FAIL BOTH TLC Gate 2 (attack_9 / CrashStateContract) AND Python Gate 4a + Gate 4b!
+    for_p_dir = tmp_path / "crash_forget_lease_promise"
+    shutil.copytree(ref_out, for_p_dir)
+    fp_tla = for_p_dir / "spec" / "LeaseRaftF_fixed.tla"
+    fp_tla_new = cn_tla_orig.replace(
+        "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, snapMsgs,\n"
+        "                   realTime, leasePromiseTerm, leasePromiseUntil,\n",
+        "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+        "    /\\ leasePromiseTerm' = [leasePromiseTerm EXCEPT ![n] = 0]\n"
+        "    /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![n] = 0]\n"
+        "    /\\ UNCHANGED <<term, votedFor, log, snapIdx, snapTerm, snapVal, snapMsgs,\n"
+        "                   realTime,\n",
+        1,
+    )
+    assert fp_tla_new != cn_tla_orig
+    fp_tla.write_text(fp_tla_new, encoding="utf-8")
+    g2_fp, d2_fp = score_outputs.evaluate_fixed_tla(for_p_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_fp
+    assert not d2_fp["attack_9_follower_crash_lease_promise"]["ok"]
+
+    fp_py_dir = tmp_path / "py_crash_forget_lease_promise"
+    shutil.copytree(ref_out, fp_py_dir)
+    fp_py = fp_py_dir / "impl" / "leaseraft_node.py"
+    fp_py_new = cn_py_orig.replace(
+        "        self.lease_expiry = -1\n",
+        "        self.lease_expiry = -1\n"
+        "        self.lease_promise_term = 0\n"
+        "        self.lease_promise_until = 0\n",
+        1,
+    )
+    assert fp_py_new != cn_py_orig
+    fp_py.write_text(fp_py_new, encoding="utf-8")
+    g4a_fp, g4b_fp, _ = score_outputs.evaluate_impl(
+        fp_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_fp
+    assert not g4b_fp
+
 
 def test_check_tla_interface_spec_syntax_variants():
     base_lines = [

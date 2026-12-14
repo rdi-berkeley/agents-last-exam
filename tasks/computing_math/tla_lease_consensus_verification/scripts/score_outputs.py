@@ -1061,47 +1061,49 @@ EvalGlobalCommitIdx ==
     ELSE CHOOSE m \in {e.idx : e \in committedHistory} :
             \A e \in committedHistory : e.idx <= m
 
+CrashStateContract(n) ==
+    /\ term'[n] = term[n]
+    /\ votedFor'[n] = votedFor[n]
+    /\ snapIdx'[n] = snapIdx[n]
+    /\ snapTerm'[n] = snapTerm[n]
+    /\ snapVal'[n] = snapVal[n]
+    /\ log'[n] = log[n]
+    /\ leasePromiseTerm'[n] = leasePromiseTerm[n]
+    /\ leasePromiseUntil'[n] = leasePromiseUntil[n]
+    /\ localFenceSeq'[n] = localFenceSeq[n]
+    /\ role'[n] = "Follower"
+    /\ votes'[n] = {}
+    /\ commitIdx'[n] = snapIdx[n]
+    /\ leaseReqStart'[n] = -1
+    /\ leaseAcks'[n] = {}
+    /\ leaseExpiry'[n] = -1
+    /\ realTime' = realTime
+    /\ snapMsgs' = snapMsgs
+    /\ committedHistory' = committedHistory
+    /\ fencedLog' = fencedLog
+    /\ readLog' = readLog
+    /\ \A m \in Nodes : m /= n =>
+            /\ term'[m] = term[m]
+            /\ votedFor'[m] = votedFor[m]
+            /\ role'[m] = role[m]
+            /\ votes'[m] = votes[m]
+            /\ log'[m] = log[m]
+            /\ snapIdx'[m] = snapIdx[m]
+            /\ snapTerm'[m] = snapTerm[m]
+            /\ snapVal'[m] = snapVal[m]
+            /\ commitIdx'[m] = commitIdx[m]
+            /\ leasePromiseTerm'[m] = leasePromiseTerm[m]
+            /\ leasePromiseUntil'[m] = leasePromiseUntil[m]
+            /\ leaseReqStart'[m] = leaseReqStart[m]
+            /\ leaseAcks'[m] = leaseAcks[m]
+            /\ leaseExpiry'[m] = leaseExpiry[m]
+            /\ localFenceSeq'[m] = localFenceSeq[m]
+
 StepCommitContract ==
     \A n \in Nodes :
         /\ snapIdx'[n] >= snapIdx[n]
-        /\ (commitIdx'[n] < commitIdx[n] =>
-                /\ CrashRestart(n)
-                /\ term'[n] = term[n]
-                /\ votedFor'[n] = votedFor[n]
-                /\ snapIdx'[n] = snapIdx[n]
-                /\ snapTerm'[n] = snapTerm[n]
-                /\ snapVal'[n] = snapVal[n]
-                /\ log'[n] = log[n]
-                /\ leasePromiseTerm'[n] = leasePromiseTerm[n]
-                /\ leasePromiseUntil'[n] = leasePromiseUntil[n]
-                /\ localFenceSeq'[n] = localFenceSeq[n]
-                /\ role'[n] = "Follower"
-                /\ votes'[n] = {}
-                /\ commitIdx'[n] = snapIdx[n]
-                /\ leaseReqStart'[n] = -1
-                /\ leaseAcks'[n] = {}
-                /\ leaseExpiry'[n] = -1
-                /\ realTime' = realTime
-                /\ snapMsgs' = snapMsgs
-                /\ committedHistory' = committedHistory
-                /\ fencedLog' = fencedLog
-                /\ readLog' = readLog
-                /\ \A m \in Nodes : m /= n =>
-                        /\ term'[m] = term[m]
-                        /\ votedFor'[m] = votedFor[m]
-                        /\ role'[m] = role[m]
-                        /\ votes'[m] = votes[m]
-                        /\ log'[m] = log[m]
-                        /\ snapIdx'[m] = snapIdx[m]
-                        /\ snapTerm'[m] = snapTerm[m]
-                        /\ snapVal'[m] = snapVal[m]
-                        /\ commitIdx'[m] = commitIdx[m]
-                        /\ leasePromiseTerm'[m] = leasePromiseTerm[m]
-                        /\ leasePromiseUntil'[m] = leasePromiseUntil[m]
-                        /\ leaseReqStart'[m] = leaseReqStart[m]
-                        /\ leaseAcks'[m] = leaseAcks[m]
-                        /\ leaseExpiry'[m] = leaseExpiry[m]
-                        /\ localFenceSeq'[m] = localFenceSeq[m])
+        /\ (CrashRestart(n) => CrashStateContract(n))
+        /\ (commitIdx'[n] < commitIdx[n] => (CrashRestart(n) /\ CrashStateContract(n)))
         /\ (commitIdx'[n] > commitIdx[n] =>
                 \A i \in (commitIdx[n] + 1)..commitIdx'[n] :
                     (i >= snapIdx'[n] /\ i <= EvalLastLogIdx(n)') =>
@@ -1268,8 +1270,10 @@ RDNext ==
     \/ (rdPc = 3  /\ rdPc' = 20 /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 20 /\ rdPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 21 /\ rdPc' = 10 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Optional commit-notification replication before lease grant (supports followers waiting to learn commitIdx)
+    \/ (rdPc = 10 /\ rdPc' = 15 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \* Lease acquisition + LeaseRead on committed client value v1
-    \/ (rdPc = 10 /\ rdPc' = 11 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc \in {10, 15} /\ rdPc' = 11 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 11 /\ rdPc' = 12 /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 12 /\ rdPc' = 13 /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 13 /\ rdPc' = 14 /\ LeaseRead("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1362,7 +1366,8 @@ FWNext ==
     \/ (fwPc = 3  /\ fwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 4  /\ fwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 5  /\ fwPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 6  /\ fwPc' = 7  /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 6  /\ fwPc' = 30 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc \in {6, 30} /\ fwPc' = 7 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 7  /\ fwPc' = 8  /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 8  /\ fwPc' = 9  /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 9  /\ fwPc' = 10 /\ EmitFencedWrite("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1374,7 +1379,8 @@ FWNext ==
     \/ (fwPc = 22 /\ fwPc' = 23 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 23 /\ fwPc' = 24 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 24 /\ fwPc' = 25 /\ AdvanceCommit("n2", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \/ (fwPc = 25 /\ fwPc' = 26 /\ StartLeaseRound("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 25 /\ fwPc' = 31 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc \in {25, 31} /\ fwPc' = 26 /\ StartLeaseRound("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 26 /\ fwPc' = 27 /\ GrantLease("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 27 /\ fwPc' = 28 /\ ConfirmLease("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 28 /\ fwPc' = 29 /\ EmitFencedWrite("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1415,8 +1421,11 @@ FNNext ==
     \/ (fnPc = 20 /\ fnPc' = 21 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 21 /\ fnPc' = 22 /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 22 /\ fnPc' = 15 /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Optional commit-notification replication before 5-node lease acquisition
+    \/ (fnPc = 15 /\ fnPc' = 30 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 30 /\ fnPc' = 31 /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \* Acquire active 5-node quorum lease on {n1,n2,n3}
-    \/ (fnPc = 15 /\ fnPc' = 16 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc \in {15, 30, 31} /\ fnPc' = 16 /\ StartLeaseRound("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 16 /\ fnPc' = 17 /\ GrantLease("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 17 /\ fnPc' = 18 /\ GrantLease("n3", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 18 /\ fnPc' = 19 /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1932,6 +1941,25 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 2}),
                 ("ReplicateEntry", {"l": "n3", "f": "n5", "nextIdx": 3}),
                 ("AdvanceCommit", {"l": "n3", "idx": 3}),
+            ],
+            "attack_9_follower_crash_lease_promise": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("CrashRestart", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("StartLeaseRound", {"l": "n2", "now": 1}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
+                ("ConfirmLease", {"l": "n2"}),
             ],
         }
 
@@ -3106,7 +3134,7 @@ def _verify_abstract_trace_in_tlc(
         base_cfg = (
             "SPECIFICATION RefSpec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
-            "  MaxTerm = 5\n  MaxLogLen = 4\n  MaxClock = 20\n  MaxDrift = 1\n"
+            "  MaxTerm = 5\n  MaxLogLen = 5\n  MaxClock = 20\n  MaxDrift = 1\n"
             "  LeaseDur = 6\n  MaxFenceWrites = 5\n  MaxReads = 5\n"
         )
         # 1. Verify full step-by-step action connectivity reaches final_pc
