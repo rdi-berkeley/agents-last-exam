@@ -1493,3 +1493,121 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert rep_nor.gate4a_impl_sim
     assert rep_nor.gate4b_refinement
     assert rep_nor.score == 0.95
+
+    # 60. DeepReview #17 Gate 2 regression: higher-term HandleRequestVote resetting commitIdx
+    # to snapIdx while becoming Follower with unchanged log/snapIdx MUST FAIL Gate 2!
+    hrv_rb_dir = tmp_path / "higher_term_vote_commit_rollback"
+    shutil.copytree(ref_out, hrv_rb_dir)
+    hrv_tla = hrv_rb_dir / "spec" / "LeaseRaftF_fixed.tla"
+    hrv_orig = hrv_tla.read_text(encoding="utf-8")
+    hrv_new = hrv_orig.replace(
+        "        /\\ localFenceSeq' = [localFenceSeq EXCEPT ![v] = IF term[c] > term[v] THEN 0 ELSE localFenceSeq[v]]\n"
+        "    /\\ UNCHANGED <<log, snapIdx, snapTerm, snapVal, commitIdx, snapMsgs,",
+        "        /\\ localFenceSeq' = [localFenceSeq EXCEPT ![v] = IF term[c] > term[v] THEN 0 ELSE localFenceSeq[v]]\n"
+        "        /\\ commitIdx' = [commitIdx EXCEPT ![v] = IF term[c] > term[v] THEN snapIdx[v] ELSE commitIdx[v]]\n"
+        "    /\\ UNCHANGED <<log, snapIdx, snapTerm, snapVal, snapMsgs,",
+    )
+    assert hrv_new != hrv_orig
+    hrv_tla.write_text(hrv_new, encoding="utf-8")
+    g2_hrv_rb, d2_hrv_rb = score_outputs.evaluate_fixed_tla(
+        hrv_rb_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_hrv_rb
+    assert not d2_hrv_rb["check_bfs_exhaustive_consensus"]["ok"]
+
+    # 61. DeepReview #17 Gate 2 regression: parenthesized Spec == (Init /\ [][Next]_vars)
+    # and multi-line bulleted Spec PASS with full score 1.0, while a stuttering-only Spec
+    # (valid syntax, Next == UNCHANGED vars) STILL FAILS the direct TLC Spec witness W1!
+    paren_spec_dir = tmp_path / "parenthesized_spec"
+    shutil.copytree(ref_out, paren_spec_dir)
+    ps_tla = paren_spec_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ps_orig = ps_tla.read_text(encoding="utf-8")
+    ps_new = ps_orig.replace(
+        "Spec == Init /\\ [][Next]_vars",
+        "Spec == (Init /\\ [][Next]_vars)",
+    )
+    assert ps_new != ps_orig
+    ps_tla.write_text(ps_new, encoding="utf-8")
+    rep_ps = score_outputs.evaluate_submission_dir(
+        paren_spec_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert rep_ps.gate2_fixed_tla, json.dumps(rep_ps.details.get("gate2_fixed_tla"), indent=2)
+    assert rep_ps.score == 1.0
+
+    bullet_spec_dir = tmp_path / "bulleted_spec"
+    shutil.copytree(ref_out, bullet_spec_dir)
+    bs_tla = bullet_spec_dir / "spec" / "LeaseRaftF_fixed.tla"
+    bs_new = ps_orig.replace(
+        "Spec == Init /\\ [][Next]_vars",
+        "Spec ==\n    /\\ Init\n    /\\ [][Next]_vars",
+    )
+    assert bs_new != ps_orig
+    bs_tla.write_text(bs_new, encoding="utf-8")
+    g2_bs, d2_bs = score_outputs.evaluate_fixed_tla(
+        bullet_spec_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_bs, json.dumps(d2_bs, indent=2)
+
+    stutter_spec_dir = tmp_path / "stuttering_only_spec"
+    shutil.copytree(ref_out, stutter_spec_dir)
+    st_tla = stutter_spec_dir / "spec" / "LeaseRaftF_fixed.tla"
+    st_src = ps_orig.replace(
+        "Spec == Init /\\ [][Next]_vars",
+        "Spec == (Init /\\ [][Next]_vars)",
+    )
+    st_idx = st_src.index("Next ==")
+    st_end = st_src.index("Spec ==")
+    st_new = st_src[:st_idx] + "Next == UNCHANGED vars\n\n" + st_src[st_end:]
+    st_tla.write_text(st_new, encoding="utf-8")
+    g2_st, d2_st = score_outputs.evaluate_fixed_tla(
+        stutter_spec_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_st
+    assert not d2_st["witnesses"]["W1_MultiTermElection"]["ok"]
+
+
+def test_check_tla_interface_spec_syntax_variants():
+    base_lines = [
+        "---- MODULE LeaseRaftF_fixed ----",
+        "VARIABLES " + ", ".join(score_outputs.REQUIRED_TLA_VARIABLES),
+        "vars == <<term>>",
+        "Init == TRUE",
+        "Next == UNCHANGED vars",
+    ]
+    for act in score_outputs.REQUIRED_TLA_ACTIONS:
+        base_lines.append(f"{act} == TRUE")
+    for inv in score_outputs.REQUIRED_TLA_SAFETY_INVS:
+        base_lines.append(f"{inv} == TRUE")
+    for prop in score_outputs.REQUIRED_TLA_ACTION_PROPS:
+        base_lines.append(f"{prop} == TRUE")
+    prefix = "\n".join(base_lines) + "\n"
+
+    valid_specs = [
+        "Spec == Init /\\ [][Next]_vars",
+        "Spec == (Init /\\ [][Next]_vars)",
+        "Spec == ((Init) /\\ ([][Next]_vars))",
+        "Spec == [][Next]_vars /\\ Init",
+        "Spec ==\n    /\\ Init\n    /\\ [][Next]_vars",
+        "Spec == (* comment *) (Init /\\ [][(Next)]_<<vars>>)",
+        "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)",
+    ]
+    for spec_def in valid_specs:
+        ok, msg = score_outputs._check_tla_interface(prefix + spec_def + "\n====\n")
+        assert ok, f"Expected valid Spec to pass ({spec_def!r}): {msg}"
+
+    invalid_specs = [
+        "Spec == Init /\\ [][UNCHANGED vars]_vars",
+        "Spec == Init /\\ [][FALSE]_vars",
+        "Spec == Init \\/ [][Next]_vars",
+        "Spec == Init /\\ ([][Next]_vars \\/ FALSE)",
+        "Spec == Init",
+        "Spec == (Init /\\ [][Next]_otherVars)",
+        "(* Spec == Init /\\ [][Next]_vars *)\nSpec == Init /\\ [][FALSE]_vars",
+    ]
+    for spec_def in invalid_specs:
+        ok, _ = score_outputs._check_tla_interface(prefix + spec_def + "\n====\n")
+        assert not ok, f"Expected invalid Spec to fail: {spec_def!r}"

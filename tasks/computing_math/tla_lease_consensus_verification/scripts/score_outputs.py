@@ -772,26 +772,250 @@ REQUIRED_TLA_ACTION_PROPS = (
 )
 
 
-def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
-    if not re.search(r"MODULE\s+LeaseRaftF_fixed\b", tla_src):
-        return False, "module header must be MODULE LeaseRaftF_fixed"
-    for v in REQUIRED_TLA_VARIABLES:
-        if not re.search(rf"\b{v}\b", tla_src):
-            return False, f"missing required variable {v}"
-    for act in REQUIRED_TLA_ACTIONS:
-        if not re.search(rf"^\s*{act}\s*(\(|==)", tla_src, flags=re.MULTILINE):
-            return False, f"missing required action definition {act}"
-    for inv in REQUIRED_TLA_SAFETY_INVS:
-        if not re.search(rf"^\s*{inv}\s*==", tla_src, flags=re.MULTILINE):
-            return False, f"missing required safety invariant definition {inv}"
-    for prop in REQUIRED_TLA_ACTION_PROPS:
-        if not re.search(rf"^\s*{prop}\s*==", tla_src, flags=re.MULTILINE):
-            return False, f"missing required action property definition {prop}"
-    if not re.search(
-        r"^\s*Spec\s*==\s*Init\s*/\\\s*\[\]\s*\[\s*Next\s*\]_vars\b", tla_src, flags=re.MULTILINE
-    ):
+def _strip_tla_comments(src: str) -> str:
+    """Remove TLA+ nested `(* ... *)` block comments and `\\* ...` line comments."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if depth > 0:
+            if ch == "(" and nxt == "*":
+                depth += 1
+                i += 2
+            elif ch == "*" and nxt == ")":
+                depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+        elif in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+            else:
+                if ch == '"':
+                    in_str = False
+                i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif ch == "\\" and nxt == "*":
+                i += 2
+                while i < n and src[i] != "\n":
+                    i += 1
+            elif ch == "(" and nxt == "*":
+                depth = 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        in_str = False
+        closes_at_end = True
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if in_str:
+                if ch == "\\" and i + 1 < len(s):
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and i != len(s) - 1:
+                        closes_at_end = False
+                        break
+            i += 1
+        if closes_at_end and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level_conjuncts(expr: str) -> list[str] | None:
+    """Split a TLA+ formula into flattened top-level `/\\` conjuncts, rejecting top-level `\\/` or `=>`."""
+    s = _strip_outer_parens(expr)
+    if not s:
+        return None
+    parts: list[str] = []
+    cur: list[str] = []
+    paren = 0
+    bracket = 0
+    brace = 0
+    angle = 0
+    in_str = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        nxt = s[i + 1] if i + 1 < n else ""
+        if in_str:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "<" and nxt == "<":
+            angle += 1
+            cur.append("<<")
+            i += 2
+            continue
+        if ch == ">" and nxt == ">" and angle > 0:
+            angle -= 1
+            cur.append(">>")
+            i += 2
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace -= 1
+        if paren < 0 or bracket < 0 or brace < 0 or angle < 0:
+            return None
+        at_top = paren == 0 and bracket == 0 and brace == 0 and angle == 0
+        if at_top:
+            if ch == "\\" and nxt == "/":
+                return None
+            if ch == "=" and nxt == ">":
+                return None
+            if ch == "<" and s[i : i + 3] == "<=>":
+                return None
+            if ch == "/" and nxt == "\\":
+                piece = "".join(cur).strip()
+                if piece:
+                    parts.append(piece)
+                cur = []
+                i += 2
+                continue
+        cur.append(ch)
+        i += 1
+    if paren != 0 or bracket != 0 or brace != 0 or angle != 0 or in_str:
+        return None
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    if not parts:
+        return None
+    flattened: list[str] = []
+    for part in parts:
+        unwrapped = _strip_outer_parens(part)
+        if unwrapped != part:
+            sub = _split_top_level_conjuncts(unwrapped)
+            if sub is None:
+                return None
+            flattened.extend(sub)
+        else:
+            flattened.append(unwrapped)
+    return flattened
+
+
+def _check_spec_formula(cleaned_src: str) -> tuple[bool, str]:
+    """Structurally verify `Spec` defines `Init /\\ [][Next]_vars` regardless of valid TLA+ formatting."""
+    lines = cleaned_src.splitlines()
+    spec_bodies: list[str] = []
+    top_delim_re = re.compile(
+        r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?\s*==|={4,}|-{4,}|"
+        r"THEOREM\b|LEMMA\b|COROLLARY\b|ASSUME\b|ASSUMPTION\b|AXIOM\b|"
+        r"VARIABLE\b|VARIABLES\b|CONSTANT\b|CONSTANTS\b|LOCAL\b|INSTANCE\b)"
+    )
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^\s*Spec\s*==(.*)$", lines[i])
+        if m:
+            body_lines = [m.group(1)]
+            i += 1
+            while i < len(lines) and not top_delim_re.match(lines[i]):
+                body_lines.append(lines[i])
+                i += 1
+            spec_bodies.append("\n".join(body_lines).strip())
+        else:
+            i += 1
+    if len(spec_bodies) != 1:
+        return False, "Spec must be defined exactly once as Init /\\ [][Next]_vars"
+    conjuncts = _split_top_level_conjuncts(spec_bodies[0])
+    if not conjuncts:
+        return False, "Spec must be defined as Init /\\ [][Next]_vars"
+    has_init = False
+    has_box_next = False
+    for conj in conjuncts:
+        c = _strip_outer_parens(conj)
+        if c == "Init":
+            has_init = True
+            continue
+        m_box = re.match(r"^\[\s*\]\s*\[\s*(.+?)\s*\]_\s*(.+)$", c, flags=re.DOTALL)
+        if m_box:
+            act = _strip_outer_parens(m_box.group(1))
+            sub = _strip_outer_parens(m_box.group(2))
+            if act == "Next" and (sub == "vars" or re.fullmatch(r"<<\s*vars\s*>>", sub)):
+                has_box_next = True
+                continue
+            return False, "Spec temporal action must be [][Next]_vars"
+        if re.fullmatch(
+            r"(?:WF|SF)_\s*(?:vars|\(\s*vars\s*\)|<<\s*vars\s*>>)\s*\(\s*.+\s*\)",
+            c,
+            flags=re.DOTALL,
+        ):
+            continue
+        return False, f"Spec contains unexpected conjunct: {c}"
+    if not (has_init and has_box_next):
         return False, "Spec must be defined as Init /\\ [][Next]_vars"
     return True, "ok"
+
+
+def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
+    cleaned = _strip_tla_comments(tla_src)
+    if not re.search(r"MODULE\s+LeaseRaftF_fixed\b", cleaned):
+        return False, "module header must be MODULE LeaseRaftF_fixed"
+    for v in REQUIRED_TLA_VARIABLES:
+        if not re.search(rf"\b{v}\b", cleaned):
+            return False, f"missing required variable {v}"
+    for act in REQUIRED_TLA_ACTIONS:
+        if not re.search(rf"^\s*{act}\s*(\(|==)", cleaned, flags=re.MULTILINE):
+            return False, f"missing required action definition {act}"
+    for inv in REQUIRED_TLA_SAFETY_INVS:
+        if not re.search(rf"^\s*{inv}\s*==", cleaned, flags=re.MULTILINE):
+            return False, f"missing required safety invariant definition {inv}"
+    for prop in REQUIRED_TLA_ACTION_PROPS:
+        if not re.search(rf"^\s*{prop}\s*==", cleaned, flags=re.MULTILINE):
+            return False, f"missing required action property definition {prop}"
+    return _check_spec_formula(cleaned)
 
 
 def _check_cfg_interface(cfg_src: str) -> tuple[bool, str]:
@@ -841,7 +1065,43 @@ StepCommitContract ==
     \A n \in Nodes :
         /\ snapIdx'[n] >= snapIdx[n]
         /\ (commitIdx'[n] < commitIdx[n] =>
-                (snapIdx'[n] = snapIdx[n] /\ log'[n] = log[n] /\ role'[n] = "Follower" /\ commitIdx'[n] = snapIdx[n]))
+                /\ CrashRestart(n)
+                /\ term'[n] = term[n]
+                /\ votedFor'[n] = votedFor[n]
+                /\ snapIdx'[n] = snapIdx[n]
+                /\ snapTerm'[n] = snapTerm[n]
+                /\ snapVal'[n] = snapVal[n]
+                /\ log'[n] = log[n]
+                /\ leasePromiseTerm'[n] = leasePromiseTerm[n]
+                /\ leasePromiseUntil'[n] = leasePromiseUntil[n]
+                /\ localFenceSeq'[n] = localFenceSeq[n]
+                /\ role'[n] = "Follower"
+                /\ votes'[n] = {}
+                /\ commitIdx'[n] = snapIdx[n]
+                /\ leaseReqStart'[n] = -1
+                /\ leaseAcks'[n] = {}
+                /\ leaseExpiry'[n] = -1
+                /\ realTime' = realTime
+                /\ snapMsgs' = snapMsgs
+                /\ committedHistory' = committedHistory
+                /\ fencedLog' = fencedLog
+                /\ readLog' = readLog
+                /\ \A m \in Nodes : m /= n =>
+                        /\ term'[m] = term[m]
+                        /\ votedFor'[m] = votedFor[m]
+                        /\ role'[m] = role[m]
+                        /\ votes'[m] = votes[m]
+                        /\ log'[m] = log[m]
+                        /\ snapIdx'[m] = snapIdx[m]
+                        /\ snapTerm'[m] = snapTerm[m]
+                        /\ snapVal'[m] = snapVal[m]
+                        /\ commitIdx'[m] = commitIdx[m]
+                        /\ leasePromiseTerm'[m] = leasePromiseTerm[m]
+                        /\ leasePromiseUntil'[m] = leasePromiseUntil[m]
+                        /\ leaseReqStart'[m] = leaseReqStart[m]
+                        /\ leaseAcks'[m] = leaseAcks[m]
+                        /\ leaseExpiry'[m] = leaseExpiry[m]
+                        /\ localFenceSeq'[m] = localFenceSeq[m])
         /\ (commitIdx'[n] > commitIdx[n] =>
                 \A i \in (commitIdx[n] + 1)..commitIdx'[n] :
                     (i >= snapIdx'[n] /\ i <= EvalLastLogIdx(n)') =>
