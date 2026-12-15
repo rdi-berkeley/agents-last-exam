@@ -2443,6 +2443,249 @@ def test_live_reference_and_negative_controls(tmp_path):
         )
         assert not g4a_pe, f"Expected Gate 4a failure for {tag}: {json.dumps(d4_pe, indent=2)}"
 
+    # 83. DeepReview #23 Item 1 positive control: BecomeLeader auto-appending a current-term no-op
+    # (in BOTH TLA+ BecomeLeader and Python on_request_vote_resp, with ClientWrite requiring a committed
+    # current-term entry first!) MUST PASS ALL SIX GATES (score == 1.0, including W2 & Gate 4b)!
+    autonoop_dir = tmp_path / "become_leader_autonoop"
+    shutil.copytree(ref_out, autonoop_dir)
+    an_tla = autonoop_dir / "spec" / "LeaseRaftF_fixed.tla"
+    an_tla_new = cn_tla_orig.replace(
+        (
+            "BecomeLeader(n) ==\n"
+            '    /\\ role[n] = "Candidate"\n'
+            "    /\\ votes[n] \\in Quorums\n"
+            '    /\\ role\' = [role EXCEPT ![n] = "Leader"]\n'
+            "    /\\ leaseReqStart' = [leaseReqStart EXCEPT ![n] = -1]\n"
+            "    /\\ leaseAcks' = [leaseAcks EXCEPT ![n] = {}]\n"
+            "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+            "    /\\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapVal,\n"
+        ),
+        (
+            "BecomeLeader(n) ==\n"
+            '    /\\ role[n] = "Candidate"\n'
+            "    /\\ votes[n] \\in Quorums\n"
+            '    /\\ role\' = [role EXCEPT ![n] = "Leader"]\n'
+            "    /\\ log' = IF LastLogIdx(n) < MaxLogLen\n"
+            '              THEN [log EXCEPT ![n] = Append(log[n], [term |-> term[n], val |-> "noop"])]\n'
+            "              ELSE log\n"
+            "    /\\ leaseReqStart' = [leaseReqStart EXCEPT ![n] = -1]\n"
+            "    /\\ leaseAcks' = [leaseAcks EXCEPT ![n] = {}]\n"
+            "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+            "    /\\ UNCHANGED <<term, votedFor, votes, snapIdx, snapTerm, snapVal,\n"
+        ),
+        1,
+    ).replace(
+        ('ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"\n    /\\ val \\in Values\n'),
+        (
+            "ClientWrite(l, val) ==\n"
+            '    /\\ role[l] = "Leader"\n'
+            "    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]\n"
+            "    /\\ val \\in Values\n"
+        ),
+        1,
+    )
+    assert an_tla_new != cn_tla_orig
+    an_tla.write_text(an_tla_new, encoding="utf-8")
+    an_py = autonoop_dir / "impl" / "leaseraft_node.py"
+    an_py_new = cn_py_orig.replace(
+        (
+            "                last_idx = self.last_log_idx()\n"
+            "                self.match_idx = {n: 0 for n in self.all_nodes}\n"
+            "                self.match_idx[self.node_id] = last_idx\n"
+            "                self.next_idx = {n: last_idx + 1 for n in self.all_nodes}\n"
+        ),
+        (
+            '                self.log.append({"term": self.term, "val": "noop"})\n'
+            "                last_idx = self.last_log_idx()\n"
+            "                self.match_idx = {n: 0 for n in self.all_nodes}\n"
+            "                self.match_idx[self.node_id] = last_idx\n"
+            "                self.next_idx = {n: last_idx for n in self.all_nodes}\n"
+        ),
+        1,
+    ).replace(
+        (
+            "    def client_write(self, val: str, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+            '        if self.role != "Leader":\n'
+            "            return False, []\n"
+        ),
+        (
+            "    def client_write(self, val: str, local_now: int) -> tuple[bool, list[dict[str, Any]]]:\n"
+            '        if self.role != "Leader":\n'
+            "            return False, []\n"
+            "        if self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n"
+            "            return False, []\n"
+        ),
+        1,
+    )
+    assert an_py_new != cn_py_orig
+    an_py.write_text(an_py_new, encoding="utf-8")
+    rep_an = score_outputs.evaluate_submission_dir(
+        autonoop_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert rep_an.score == 1.0, json.dumps(rep_an.details, indent=2)
+
+    # 84. DeepReview #23 Item 2 positive + negative controls:
+    # (a) Clearing an ALREADY-EXPIRED lease promise on a strict term increase when even the slowest
+    #     permitted clock is past the deadline MUST PASS Gate 4a (50/50) & Gate 4b;
+    # (b) Clearing a STILL-LIVE lease promise on a term increase MUST FAIL Gate 4a!
+    clr_exp_p_dir = tmp_path / "clear_expired_promise_on_term_inc"
+    shutil.copytree(ref_out, clr_exp_p_dir)
+    cep_tla = clr_exp_p_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cep_tla_new = cn_tla_orig.replace(
+        (
+            "        /\\ localFenceSeq' = [localFenceSeq EXCEPT ![n] = 0]\n"
+            "    /\\ UNCHANGED <<log, snapIdx, snapTerm, snapVal, commitIdx, snapMsgs,\n"
+            "                   realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        ),
+        (
+            "        /\\ localFenceSeq' = [localFenceSeq EXCEPT ![n] = 0]\n"
+            "        /\\ leasePromiseTerm' = [leasePromiseTerm EXCEPT ![n] =\n"
+            "                IF now - 2 * MaxDrift >= leasePromiseUntil[n] THEN 0 ELSE @]\n"
+            "        /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![n] =\n"
+            "                IF now - 2 * MaxDrift >= leasePromiseUntil[n] THEN 0 ELSE @]\n"
+            "    /\\ UNCHANGED <<log, snapIdx, snapTerm, snapVal, commitIdx, snapMsgs,\n"
+            "                   realTime,\n"
+        ),
+        1,
+    ).replace(
+        (
+            "        /\\ localFenceSeq' = [localFenceSeq EXCEPT ![v] = IF term[c] > term[v] THEN 0 ELSE localFenceSeq[v]]\n"
+            "    /\\ UNCHANGED <<log, snapIdx, snapTerm, snapVal, commitIdx, snapMsgs,\n"
+            "                   realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        ),
+        (
+            "        /\\ localFenceSeq' = [localFenceSeq EXCEPT ![v] = IF term[c] > term[v] THEN 0 ELSE localFenceSeq[v]]\n"
+            "        /\\ leasePromiseTerm' = [leasePromiseTerm EXCEPT ![v] =\n"
+            "                IF term[c] > term[v] /\\ now - 2 * MaxDrift >= leasePromiseUntil[v] THEN 0 ELSE @]\n"
+            "        /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![v] =\n"
+            "                IF term[c] > term[v] /\\ now - 2 * MaxDrift >= leasePromiseUntil[v] THEN 0 ELSE @]\n"
+            "    /\\ UNCHANGED <<log, snapIdx, snapTerm, snapVal, commitIdx, snapMsgs,\n"
+            "                   realTime,\n"
+        ),
+        1,
+    )
+    assert cep_tla_new != cn_tla_orig
+    cep_tla.write_text(cep_tla_new, encoding="utf-8")
+    cep_py = clr_exp_p_dir / "impl" / "leaseraft_node.py"
+    cep_py_new = cn_py_orig.replace(
+        "        self.local_fence_seq = 0\n        out: list[dict[str, Any]] = []\n",
+        (
+            "        self.local_fence_seq = 0\n"
+            "        if local_now - 2 * self.max_drift >= self.lease_promise_until:\n"
+            "            self.lease_promise_term = 0\n"
+            "            self.lease_promise_until = 0\n"
+            "        out: list[dict[str, Any]] = []\n"
+        ),
+        1,
+    ).replace(
+        "        if req_term > self.term:\n            self._step_down(req_term)\n",
+        (
+            "        if req_term > self.term:\n"
+            "            self._step_down(req_term)\n"
+            "            if local_now - 2 * self.max_drift >= self.lease_promise_until:\n"
+            "                self.lease_promise_term = 0\n"
+            "                self.lease_promise_until = 0\n"
+        ),
+        1,
+    )
+    assert cep_py_new != cn_py_orig
+    cep_py.write_text(cep_py_new, encoding="utf-8")
+    g4a_cep, g4b_cep, d4_cep = score_outputs.evaluate_impl(
+        clr_exp_p_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_cep, json.dumps(d4_cep, indent=2)
+    assert g4b_cep, json.dumps(d4_cep, indent=2)
+
+    clr_live_p_dir = tmp_path / "clear_live_promise_on_term_inc"
+    shutil.copytree(ref_out, clr_live_p_dir)
+    clp_py = clr_live_p_dir / "impl" / "leaseraft_node.py"
+    clp_new = cn_py_orig.replace(
+        "            self.local_fence_seq = 0\n",
+        "            self.local_fence_seq = 0\n            self.lease_promise_term = 0\n            self.lease_promise_until = 0\n",
+        1,
+    )
+    assert clp_new != cn_py_orig
+    clp_py.write_text(clp_new, encoding="utf-8")
+    g4a_clp, _, d4_clp = score_outputs.evaluate_impl(
+        clr_live_p_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_clp, json.dumps(d4_clp, indent=2)
+
+    # 85. DeepReview #23 Item 3 positive control: end-to-end 6-gate control pairing DEFERRED Python
+    # snapshot publication (compact_log returns True, []; send_replicate emits InstallSnapshot) with
+    # a SEPARATE TLA+ SendSnapshot(l) action (CompactLog leaves snapMsgs unchanged) MUST score 1.0!
+    def_pair_dir = tmp_path / "deferred_py_separate_tla_send_snap"
+    shutil.copytree(ref_out, def_pair_dir)
+    dp_tla = def_pair_dir / "spec" / "LeaseRaftF_fixed.tla"
+    dp_tla_new = (
+        cn_tla_orig.replace(
+            (
+                '    /\\ snapMsgs\' = IF role[n] = "Leader"\n'
+                "                   THEN snapMsgs \\cup {[term |-> term[n], lastIdx |-> idx,\n"
+                "                                        lastTerm |-> LogTerm(n, idx), lastVal |-> LogVal(n, idx)]}\n"
+                "                   ELSE snapMsgs\n"
+                "    /\\ UNCHANGED <<term, votedFor, role, votes, commitIdx, realTime,\n"
+            ),
+            "    /\\ UNCHANGED <<term, votedFor, role, votes, commitIdx, snapMsgs, realTime,\n",
+            1,
+        )
+        .replace(
+            "Next ==\n",
+            (
+                "SendSnapshot(l) ==\n"
+                '    /\\ role[l] = "Leader"\n'
+                "    /\\ snapIdx[l] >= 1\n"
+                "    /\\ snapMsgs' = snapMsgs \\cup {[term |-> term[l], lastIdx |-> snapIdx[l],\n"
+                "                                   lastTerm |-> snapTerm[l], lastVal |-> snapVal[l]]}\n"
+                "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+                "                   commitIdx, realTime, leasePromiseTerm, leasePromiseUntil,\n"
+                "                   leaseReqStart, leaseAcks, leaseExpiry, localFenceSeq,\n"
+                "                   committedHistory, fencedLog, readLog>>\n\n"
+                "Next ==\n"
+            ),
+            1,
+        )
+        .replace(
+            "    \\/ \\E n \\in Nodes, idx \\in 1..MaxLogLen : CompactLog(n, idx)\n",
+            (
+                "    \\/ \\E n \\in Nodes, idx \\in 1..MaxLogLen : CompactLog(n, idx)\n"
+                "    \\/ \\E l \\in Nodes : SendSnapshot(l)\n"
+            ),
+            1,
+        )
+    )
+    assert dp_tla_new != cn_tla_orig
+    dp_tla.write_text(dp_tla_new, encoding="utf-8")
+    dp_py = def_pair_dir / "impl" / "leaseraft_node.py"
+    dp_py_new = cn_py_orig.replace(
+        '        msgs: list[dict[str, Any]] = []\n        if self.role == "Leader":\n',
+        '        msgs: list[dict[str, Any]] = []\n        if False and self.role == "Leader":\n',
+        1,
+    )
+    assert dp_py_new != cn_py_orig
+    dp_py.write_text(dp_py_new, encoding="utf-8")
+    rep_dp = score_outputs.evaluate_submission_dir(
+        def_pair_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert rep_dp.score == 1.0, json.dumps(rep_dp.details, indent=2)
+    assert rep_dp.details["gate4_impl"]["refinement"]["steps_verified"] >= 40
+
 
 def test_check_tla_interface_spec_syntax_variants():
     base_lines = [

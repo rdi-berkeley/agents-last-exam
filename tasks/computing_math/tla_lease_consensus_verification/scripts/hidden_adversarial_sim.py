@@ -252,7 +252,19 @@ class AdversarialCluster:
 
     def enqueue(self, msgs: list[dict[str, Any]]) -> None:
         for m in msgs or []:
-            self.in_flight.append(dict(m))
+            msg = dict(m)
+            self.in_flight.append(msg)
+            if msg.get("type") == "InstallSnapshot":
+                src = str(msg.get("src", ""))
+                if src in self.nodes and self.nodes[src].role == "Leader":
+                    sm = {
+                        "term": int(msg["term"]),
+                        "lastIdx": int(msg["last_idx"]),
+                        "lastTerm": int(msg["last_term"]),
+                        "lastVal": str(msg["last_val"]),
+                    }
+                    if sm not in self.snap_msgs:
+                        self.snap_msgs.append(sm)
 
     def record_snapshot(self, event: str, concrete_actions: list[str] | None = None) -> None:
         self.trace_snapshots.append(
@@ -325,9 +337,14 @@ class AdversarialCluster:
             self._last_term_seq[nid] = (cur_t, cur_s)
             cur_pu = int(n.state.get("lease_promise_until", 0))
             prev_pu = self._last_promise_until.get(nid, 0)
-            if cur_pu < prev_pu:
+            worst_local_now = self.real_time - self.max_drift
+            # Allow clearing an already-expired lease promise on a strict term increase when even the
+            # slowest permitted local clock (real_time - max_drift) is at/past the previous deadline;
+            # still forbid any live-promise shrink or same-term shrink (and do_crash enforces crash durability).
+            if cur_pu < prev_pu and (cur_t <= prev_t or worst_local_now < prev_pu):
                 self.violations.append(
-                    f"LeasePromiseRegression({ctx}): {nid} lease_promise_until dropped {prev_pu}->{cur_pu}"
+                    f"LeasePromiseRegression({ctx}): {nid} lease_promise_until dropped "
+                    f"{prev_pu}->{cur_pu} (term {prev_t}->{cur_t}, worst_local={worst_local_now})"
                 )
             self._last_promise_until[nid] = cur_pu
 
@@ -449,15 +466,6 @@ class AdversarialCluster:
                     f"NonLeaderSnapshotPublish: {nid} (role={role_before}) emitted "
                     f"{len(snap_out)} InstallSnapshot RPC(s) on compact_log({idx})"
                 )
-        if ok and role_before == "Leader":
-            sm = {
-                "term": n.term,
-                "lastIdx": n.snap_idx,
-                "lastTerm": n.snap_term,
-                "lastVal": n.snap_val,
-            }
-            if sm not in self.snap_msgs:
-                self.snap_msgs.append(sm)
         self.enqueue(out)
         self.check_invariants("compact_log")
         return bool(ok)
@@ -1798,7 +1806,15 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     c.do_compact("n1", c.nodes["n1"].commit_idx)
     c.record_snapshot("CompactLog_n1", ["compact_log"])
     if not any(m.get("type") == "InstallSnapshot" and m.get("dst") == "n3" for m in c.in_flight):
+        snap_before = len(c.snap_msgs)
         c.enqueue(c.nodes["n1"].call("send_replicate", "n3", c.local_clock("n1")))
+        if not any(
+            m.get("type") == "InstallSnapshot" and m.get("dst") == "n3" for m in c.in_flight
+        ):
+            c.nodes["n1"].set_next_idx("n3", 1)
+            c.enqueue(c.nodes["n1"].call("send_replicate", "n3", c.local_clock("n1")))
+        if len(c.snap_msgs) > snap_before:
+            c.record_snapshot("SendSnapshot_n1_n3", ["send_replicate"])
     _deliver_matching(c, "InstallSnapshot", "n3")
     _deliver_matching(c, "AppendEntriesResp", "n1")
     c.in_flight.clear()
@@ -1933,6 +1949,9 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
             abs_nodes[nid] = an
         mapped_actions: list[str] = []
         for ca in snap["concrete_actions"]:
+            if ca == "send_replicate" and ca not in am:
+                mapped_actions.append("SendSnapshot")
+                continue
             if ca not in am:
                 return {"ok": False, "error": f"concrete method {ca!r} missing from action_mapping"}
             mapped_actions.append(str(am[ca]))

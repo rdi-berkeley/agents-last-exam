@@ -470,6 +470,8 @@ def _build_probe_step_expr(action: str, args: dict[str, Any]) -> str:
             f"(\\E m \\in snapMsgs : m.term = {t} /\\ m.lastIdx = {li} "
             f"/\\ HandleInstallSnapshot({f}, m))"
         )
+    if action == "PublishSnap":
+        return r"(snapMsgs' /= snapMsgs /\ \A x \in Nodes : snapIdx'[x] = snapIdx[x])"
     return _build_step_expr(action, args)
 
 
@@ -1303,8 +1305,10 @@ CMNext ==
     \/ (cmPc = 0  /\ cmPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (cmPc = 1  /\ cmPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (cmPc = 2  /\ cmPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \* Branch A: noop-first (commit idx 1 noop, then client writes v1 at idx 2 and v2 at idx 3)
+    \* Branch A: explicit noop-first (commit idx 1 noop, then client writes v1 at idx 2 and v2 at idx 3)
     \/ (cmPc = 3  /\ cmPc' = 4  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \* Branch C: auto-noop already appended by BecomeLeader("n1") (replicate & commit idx 1, then v1 at idx 2 and v2 at idx 3)
+    \/ (cmPc = 3  /\ EvalLastLogIdx("n1") = 1 /\ cmPc' = 5 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (cmPc = 4  /\ cmPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (cmPc = 5  /\ cmPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (cmPc = 6  /\ cmPc' = 7  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1341,8 +1345,9 @@ RDNext ==
     \/ (rdPc = 0  /\ rdPc' = 1  /\ BecomeCandidate("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 1  /\ rdPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 2  /\ rdPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \* Branch A: noop-first (idx 1 noop, idx 2 v1)
+    \* Branch A: noop-first (idx 1 noop, idx 2 v1) + auto-noop already appended by BecomeLeader("n1")
     \/ (rdPc = 3  /\ rdPc' = 4  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (rdPc = 3  /\ EvalLastLogIdx("n1") = 1 /\ rdPc' = 5 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 4  /\ rdPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 5  /\ rdPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (rdPc = 6  /\ rdPc' = 7  /\ ClientWrite("n1", "v1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1403,6 +1408,7 @@ CWNext ==
     \/ (cwPc = 1  /\ cwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 2  /\ cwPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 3  /\ cwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 3  /\ EvalLastLogIdx("n1") = 1 /\ cwPc' = 5 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 4  /\ cwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 5  /\ cwPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 6  /\ cwPc' = 7  /\ role["n1"] = "Leader" /\ CrashRestart("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ crashedLeader' = "n1" /\ preCrashCommit' = EvalGlobalCommitIdx)
@@ -1410,6 +1416,7 @@ CWNext ==
     \/ (cwPc = 8  /\ cwPc' = 9  /\ HandleRequestVote("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 9  /\ cwPc' = 10 /\ BecomeLeader("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 10 /\ cwPc' = 11 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
+    \/ (cwPc = 10 /\ EvalLastLogIdx("n2") = 2 /\ cwPc' = 12 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 11 /\ cwPc' = 12 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 12 /\ cwPc' = 13 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
     \/ (cwPc = 13 /\ cwPc' = 14 /\ AdvanceCommit("n2", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK) /\ UNCHANGED <<crashedLeader, preCrashCommit>>)
@@ -1446,6 +1453,7 @@ FWNext ==
     \/ (fwPc = 1  /\ fwPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 2  /\ fwPc' = 3  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 3  /\ fwPc' = 4  /\ (ClientWrite("n1", "v1") \/ AppendNoop("n1")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 3  /\ EvalLastLogIdx("n1") = 1 /\ fwPc' = 5 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 4  /\ fwPc' = 5  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 5  /\ fwPc' = 6  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 6  /\ fwPc' = 30 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1459,6 +1467,7 @@ FWNext ==
     \/ (fwPc = 19 /\ fwPc' = 20 /\ HandleRequestVote("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 20 /\ fwPc' = 21 /\ BecomeLeader("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 21 /\ fwPc' = 22 /\ (ClientWrite("n2", "v1") \/ AppendNoop("n2")) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 21 /\ EvalLastLogIdx("n2") = 2 /\ fwPc' = 23 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 22 /\ fwPc' = 23 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 23 /\ fwPc' = 24 /\ ReplicateEntry("n2", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 24 /\ fwPc' = 25 /\ AdvanceCommit("n2", 2) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1490,8 +1499,9 @@ FNNext ==
     \/ (fnPc = 1  /\ fnPc' = 2  /\ HandleRequestVote("n2", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 2  /\ fnPc' = 3  /\ HandleRequestVote("n3", "n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 3  /\ fnPc' = 4  /\ BecomeLeader("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
-    \* Branch A: noop-first (idx 1 noop committed on {n1,n2,n3}, then idx 2 v1 committed on {n1,n2,n3})
+    \* Branch A: noop-first (idx 1 noop committed on {n1,n2,n3}, then idx 2 v1 committed on {n1,n2,n3}) + auto-noop on BecomeLeader
     \/ (fnPc = 4  /\ fnPc' = 5  /\ AppendNoop("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fnPc = 4  /\ EvalLastLogIdx("n1") = 1 /\ fnPc' = 6 /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 5  /\ fnPc' = 6  /\ ReplicateEntry("n1", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 6  /\ fnPc' = 7  /\ ReplicateEntry("n1", "n3") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fnPc = 7  /\ fnPc' = 8  /\ AdvanceCommit("n1", 1) /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -2421,6 +2431,10 @@ def evaluate_fixed_tla(
                 (6, 8, "StartLeaseRound", {"l": "n1", "now": 4}, None),
                 (23, 25, "StartLeaseRound", {"l": "n2", "now": 10}, None),
             ],
+            "attack_3_stale_snapshot": [
+                # Support valid specs that separate CompactLog from a leader SendSnapshot action in Next
+                (7, 7, "PublishSnap", {}, "snapMsgs = {}"),
+            ],
             "attack_4b_fence_seq_exhaustion": [
                 (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}, None),
             ],
@@ -2446,10 +2460,35 @@ def evaluate_fixed_tla(
                 f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
                 for idx, (act, args) in enumerate(atk_steps)
             ]
+            # Automatically allow skipping AppendNoopOrWrite right after BecomeLeader when BecomeLeader
+            # already auto-appended a current-term no-op entry (EvalLastLogIdx(leader) >= min_len)!
+            for idx, (act, args) in enumerate(atk_steps):
+                if (
+                    act == "AppendNoopOrWrite"
+                    and idx > 0
+                    and atk_steps[idx - 1][0] == "BecomeLeader"
+                    and idx + 1 < len(atk_steps)
+                    and atk_steps[idx + 1][0] == "ReplicateEntry"
+                ):
+                    ldr = str(args["l"])
+                    next_act, next_args = atk_steps[idx + 1]
+                    min_len = max(
+                        int(s_args["nextIdx"])
+                        for s_act, s_args in atk_steps[idx + 1 : idx + 4]
+                        if s_act == "ReplicateEntry" and str(s_args.get("l")) == ldr
+                    )
+                    guard_auto = f'EvalLastLogIdx("{ldr}") >= {min_len}'
+                    disj_lines.append(
+                        f"    \\/ (atkPc = {idx} /\\ ({guard_auto}) /\\ atkPc' = {idx + 2} /\\ {_build_probe_step_expr(next_act, next_args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
+                    )
             for src_pc, dst_pc, act, args, guard in extra_attack_branches.get(atk_name, []):
                 guard_clause = f" /\\ ({guard})" if guard else ""
+                step_expr = _build_probe_step_expr(act, args)
+                step_clause = (
+                    f"Next /\\ {step_expr}" if act == "PublishSnap" else f"{step_expr} /\\ Next"
+                )
                 disj_lines.append(
-                    f"    \\/ (atkPc = {src_pc}{guard_clause} /\\ atkPc' = {dst_pc} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
+                    f"    \\/ (atkPc = {src_pc}{guard_clause} /\\ atkPc' = {dst_pc} /\\ {step_clause} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
                 )
             disj = "\n".join(disj_lines)
             mod_name = f"Atk_{atk_name}"
@@ -2549,7 +2588,7 @@ def evaluate_fixed_tla(
                 "W1_MultiTermElection",
                 "EvalSpecWitness.tla",
                 "NotW1_MultiTermElection",
-                "MaxTerm = 2\n  MaxLogLen = 0\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
+                "MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n",
                 "CONSTRAINT NoLeaseConstraintSW\n",
                 [],
                 False,
@@ -3424,6 +3463,7 @@ def evaluate_tla_indinv(
             '    \\/ (regPc = 1  /\\ regPc\' = 2  /\\ HandleRequestVote("n2", "n1") /\\ Next)\n'
             '    \\/ (regPc = 2  /\\ regPc\' = 3  /\\ BecomeLeader("n1") /\\ Next)\n'
             '    \\/ (regPc = 3  /\\ regPc\' = 4  /\\ (AppendNoop("n1") \\/ ClientWrite("n1", "v1")) /\\ Next)\n'
+            '    \\/ (regPc = 3  /\\ (snapIdx["n1"] + Len(log["n1"])) = 1 /\\ regPc\' = 5 /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
             '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
@@ -3491,6 +3531,7 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 2  /\\ reg5Pc\' = 3  /\\ HandleRequestVote("n3", "n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 3  /\\ reg5Pc\' = 4  /\\ BecomeLeader("n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 4  /\\ reg5Pc\' = 5  /\\ (AppendNoop("n1") \\/ ClientWrite("n1", "v1")) /\\ Next)\n'
+            '    \\/ (reg5Pc = 4  /\\ (snapIdx["n1"] + Len(log["n1"])) = 1 /\\ reg5Pc\' = 6 /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (reg5Pc = 5  /\\ reg5Pc\' = 6  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (reg5Pc = 6  /\\ reg5Pc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 7  /\\ reg5Pc\' = 8  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
@@ -3502,6 +3543,8 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 12 /\\ reg5Pc\' = 13 /\\ HandleRequestVote("n5", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 13 /\\ reg5Pc\' = 14 /\\ BecomeLeader("n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 14 /\\ reg5Pc\' = 15 /\\ (AppendNoop("n3") \\/ ClientWrite("n3", "v2")) /\\ Next)\n'
+            '    \\/ (reg5Pc = 14 /\\ (snapIdx["n3"] + Len(log["n3"])) = 2 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
+            '    \\/ (reg5Pc = 14 /\\ (snapIdx["n3"] + Len(log["n3"])) = 2 /\\ reg5Pc\' = 20 /\\ TickClock /\\ Next)\n'
             '    \\/ (reg5Pc = 15 /\\ reg5Pc\' = 16 /\\ ReplicateEntry("n3", "n2") /\\ Next)\n'
             "    \\/ (reg5Pc = 15 /\\ reg5Pc' = 20 /\\ TickClock /\\ Next)\n"
             "    \\/ (reg5Pc \\in 20..27 /\\ reg5Pc' = reg5Pc + 1 /\\ TickClock /\\ Next)\n"
@@ -3732,17 +3775,87 @@ def _verify_abstract_trace_in_tlc(
         )
         state_defs.append(pred)
 
-    # Build step-connected transition clauses linking RefState_{k-1} -> RefState_k via mapped TLA+ actions
+    # Build step-connected transition clauses linking RefState_{k-1} -> RefState_k via mapped TLA+ actions.
+    # Supports:
+    # (1) Deferred Python publication paired with EITHER a separate TLA+ snapshot-send action (2 steps)
+    #     OR eager TLA+ CompactLog (1 combined step jumping directly from CompactLog pre-state to SendSnapshot post-state);
+    # (2) Eager Python publication paired with a separate TLA+ snapshot-send action (2 steps via intermediate CompactLog);
+    # (3) BecomeLeader auto-noop in BOTH Python and TLA+ (2 steps) OR Python-only auto-noop + separate TLA+ AppendNoop (3 steps).
     trans_clauses: list[str] = []
     pc = 0
-    for k in range(1, len(abstract_trace)):
+    k = 1
+    while k < len(abstract_trace):
+        ev = str(abstract_trace[k].get("event", ""))
         mapped_actions = abstract_trace[k].get("mapped_actions") or []
         if not mapped_actions:
-            return False, f"step {k} ({abstract_trace[k].get('event')}) missing mapped_actions"
+            return False, f"step {k} ({ev}) missing mapped_actions"
+        next_ev = str(abstract_trace[k + 1].get("event", "")) if k + 1 < len(abstract_trace) else ""
+
+        # Case A: Deferred Python compact_log followed immediately by SendSnapshot_n1_n3
+        if ev == "CompactLog_n1" and next_ev == "SendSnapshot_n1_n3":
+            for a_name in mapped_actions:
+                if a_name not in TLA_REFINEMENT_ACTION_DISJ:
+                    return False, f"step {k} references unknown TLA+ action {a_name!r}"
+            send_acts = abstract_trace[k + 1].get("mapped_actions") or []
+            if not send_acts:
+                return False, f"step {k + 1} ({next_ev}) missing mapped_actions"
+            compact_expr = TLA_REFINEMENT_ACTION_DISJ[mapped_actions[0]]
+            send_named = TLA_REFINEMENT_ACTION_DISJ.get(send_acts[0])
+            send_pub_guard = r"""(snapMsgs' /= snapMsgs /\ \E l \in Nodes : role'[l] = "Leader")"""
+            send_expr = f"({send_named} \\/ {send_pub_guard})" if send_named else send_pub_guard
+            start_pc = pc
+            mid_pc = pc + 1
+            end_pc = pc + 2
+            # 2-step path: TLA+ CompactLog (snapMsgs unchanged) -> separate TLA+ send action (snapMsgs updated)
+            trans_clauses.append(
+                f"    \\/ (refPc = {start_pc} /\\ refPc' = {mid_pc} /\\ RefState_{k - 1} /\\ {compact_expr} /\\ RefState_{k}' /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            trans_clauses.append(
+                f"    \\/ (refPc = {mid_pc} /\\ refPc' = {end_pc} /\\ RefState_{k} /\\ Next /\\ {send_expr} /\\ RefState_{k + 1}' /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            # 1-step fallback: eager TLA+ CompactLog directly producing RefState_{k+1} (snapIdx & snapMsgs together)
+            trans_clauses.append(
+                f"    \\/ (refPc = {start_pc} /\\ refPc' = {end_pc} /\\ RefState_{k - 1} /\\ {compact_expr} /\\ RefState_{k + 1}' /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            pc = end_pc
+            k += 2
+            continue
+
+        # Case B: Eager Python compact_log paired with a separate TLA+ snapshot-send action
+        if (
+            ev == "CompactLog_n1"
+            and len(mapped_actions) == 1
+            and len(abstract_trace[k].get("snapMsgs") or [])
+            > len(abstract_trace[k - 1].get("snapMsgs") or [])
+        ):
+            a_name = mapped_actions[0]
+            if a_name not in TLA_REFINEMENT_ACTION_DISJ:
+                return False, f"step {k} references unknown TLA+ action {a_name!r}"
+            compact_expr = TLA_REFINEMENT_ACTION_DISJ[a_name]
+            send_pub_guard = r"""(snapMsgs' /= snapMsgs /\ \E l \in Nodes : role'[l] = "Leader")"""
+            start_pc = pc
+            mid_pc = pc + 1
+            end_pc = pc + 2
+            # 1-step eager TLA+ CompactLog
+            trans_clauses.append(
+                f"    \\/ (refPc = {start_pc} /\\ refPc' = {end_pc} /\\ RefState_{k - 1} /\\ {compact_expr} /\\ RefState_{k}' /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            # 2-step deferred TLA+ CompactLog -> separate snapshot-send action in Next
+            trans_clauses.append(
+                f"    \\/ (refPc = {start_pc} /\\ refPc' = {mid_pc} /\\ RefState_{k - 1} /\\ {compact_expr} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            trans_clauses.append(
+                f"    \\/ (refPc = {mid_pc} /\\ refPc' = {end_pc} /\\ Next /\\ {send_pub_guard} /\\ RefState_{k}' /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+            pc = end_pc
+            k += 1
+            continue
+
         for a_name in mapped_actions:
             if a_name not in TLA_REFINEMENT_ACTION_DISJ:
                 return False, f"step {k} references unknown TLA+ action {a_name!r}"
         n_acts = len(mapped_actions)
+        step_start_pc = pc
         for j, a_name in enumerate(mapped_actions):
             act_expr = TLA_REFINEMENT_ACTION_DISJ[a_name]
             pre_cond = f"RefState_{k - 1} /\\ " if j == 0 else ""
@@ -3751,6 +3864,17 @@ def _verify_abstract_trace_in_tlc(
                 f"    \\/ (refPc = {pc} /\\ refPc' = {pc + 1} /\\ {pre_cond}{act_expr}{post_cond} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
             )
             pc += 1
+        # Case C: BecomeLeader auto-noop in BOTH Python and TLA+ (2 TLA+ steps: HandleRequestVote -> BecomeLeader)
+        if ev in ("BecomeLeader_n1", "BecomeLeader_n2") and mapped_actions == [
+            "HandleRequestVote",
+            "BecomeLeader",
+            "AppendNoop",
+        ]:
+            lead_expr = TLA_REFINEMENT_ACTION_DISJ["BecomeLeader"]
+            trans_clauses.append(
+                f"    \\/ (refPc = {step_start_pc + 1} /\\ refPc' = {pc} /\\ {lead_expr} /\\ RefState_{k}' /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+            )
+        k += 1
     final_pc = pc
 
     all_defs = "\n".join(state_defs)
