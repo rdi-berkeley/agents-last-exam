@@ -97,6 +97,55 @@ FORBIDDEN_SMT_HEADS = frozenset(
     }
 )
 
+FORBIDDEN_SMT_BUILTINS = frozenset(
+    {
+        "true",
+        "false",
+        "not",
+        "and",
+        "or",
+        "xor",
+        "=>",
+        "=",
+        "distinct",
+        "ite",
+        "+",
+        "-",
+        "*",
+        "/",
+        "div",
+        "mod",
+        "abs",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "select",
+        "store",
+        "const",
+        "as",
+        "forall",
+        "exists",
+        "let",
+        "!",
+        "_",
+        "Bool",
+        "Int",
+        "Array",
+        "Real",
+        "String",
+        "lambda",
+        "match",
+        "par",
+        "iff",
+        "implies",
+        "if",
+        "to_real",
+        "to_int",
+        "is_int",
+    }
+)
+
 
 @dataclass
 class EvaluationReport:
@@ -202,7 +251,9 @@ def _extract_declared_symbols(model_smt2: str) -> set[str]:
                 for ctor in ctors:
                     if isinstance(ctor, list) and ctor:
                         if isinstance(ctor[0], str):
-                            syms.add(_normalize_sym(ctor[0]))
+                            ctor_name = _normalize_sym(ctor[0])
+                            syms.add(ctor_name)
+                            syms.add(f"is-{ctor_name}")
                         for fld in ctor[1:]:
                             if isinstance(fld, list) and fld and isinstance(fld[0], str):
                                 syms.add(_normalize_sym(fld[0]))
@@ -245,7 +296,12 @@ def validate_smt2_indinv(indinv_smt2: str, model_smt2: str) -> tuple[bool, str]:
         if not isinstance(name_raw, str):
             return False, "define-fun name must be a symbol"
         name = _normalize_sym(name_raw)
-        if name in reserved or name in FORBIDDEN_SMT_HEADS:
+        if (
+            name in reserved
+            or name in FORBIDDEN_SMT_HEADS
+            or name in FORBIDDEN_SMT_BUILTINS
+            or name.startswith("__vc_")
+        ):
             return False, f"symbol shadowing forbidden: {name}"
         if name in defined_names:
             return False, f"duplicate define-fun: {name}"
@@ -452,10 +508,18 @@ def _verify_single_trace(
     except (KeyError, TypeError, ValueError) as exc:
         return False, f"missing/invalid constants: {exc}", None
 
-    if len(nodes) < 3 or len(nodes) > 5 or max_drift <= 0 or lease_dur <= 4 * max_drift:
+    if (
+        len(nodes) < 3
+        or len(nodes) > 5
+        or len(set(nodes)) != len(nodes)
+        or not values
+        or len(set(values)) != len(values)
+        or max_drift <= 0
+        or lease_dur <= 4 * max_drift
+    ):
         return (
             False,
-            "constants violate RFC assumptions (3<=|Nodes|<=5, MaxDrift>0, LeaseDur>4*MaxDrift)",
+            "constants violate RFC assumptions (3<=|distinct Nodes|<=5, distinct Values, MaxDrift>0, LeaseDur>4*MaxDrift)",
             None,
         )
 
@@ -1135,14 +1199,18 @@ StepFenceContract ==
 StepSnapshotContract ==
     \A m \in (snapMsgs' \ snapMsgs) :
         \E l \in Nodes :
-            /\ role[l] = "Leader"
-            /\ m.term = term[l]
-            /\ snapIdx'[l] > snapIdx[l]
+            /\ m.term = term'[l]
+            /\ snapIdx'[l] >= 1
             /\ m.lastIdx = snapIdx'[l]
             /\ m.lastTerm = snapTerm'[l]
             /\ m.lastVal = snapVal'[l]
+            /\ \/ (role[l] = "Leader" /\ snapIdx'[l] > snapIdx[l] /\ m.term = term[l])
+               \/ /\ role'[l] = "Leader"
+                  /\ snapIdx'[l] = snapIdx[l]
+                  /\ \A x \in Nodes : snapIdx'[x] = snapIdx[x]
 
 StepContractOK ==
+    /\ realTime' >= realTime
     /\ StepCommitContract
     /\ StepSnapshotContract
     /\ StepReadContract
@@ -1446,6 +1514,294 @@ FNNext ==
     \/ (fnPc = 18 /\ fnPc' = 19 /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
 
 FNSpec == FNInit /\ [][FNNext]_fnVars
+
+========================================================================
+"""
+
+
+EVAL_PROP_SEMANTICS_WRAPPER = r"""
+--------------------------- MODULE EvalPropSemantics ---------------------------
+EXTENDS LeaseRaftF_fixed
+
+PropNoNext == UNCHANGED vars
+
+Bad_ElectionSafety ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "n2"]
+    /\ role = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n3"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Bad_LogMatching ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |->
+                IF n = "n1" THEN <<[term |-> 1, val |-> "v1"], [term |-> 1, val |-> "v1"]>>
+                ELSE IF n = "n2" THEN <<[term |-> 1, val |-> "v2"], [term |-> 1, val |-> "v1"]>>
+                ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Bad_LogMatching_Term ==
+    /\ term = [n \in Nodes |-> 2]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |->
+                IF n = "n1" THEN <<[term |-> 1, val |-> "v1"], [term |-> 2, val |-> "v1"]>>
+                ELSE IF n = "n2" THEN <<[term |-> 2, val |-> "v1"], [term |-> 2, val |-> "v1"]>>
+                ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Bad_StateMachineSafety ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<[term |-> 1, val |-> "v1"]>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 1]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"], [idx |-> 1, val |-> "v2"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Bad_SnapshotSafety_Val ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> IF n = "n1" THEN <<[term |-> 1, val |-> "v1"]>> ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapTerm = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapVal = [n \in Nodes |-> IF n = "n2" THEN "v2" ELSE "none"]
+    /\ commitIdx = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 1 ELSE 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Bad_SnapshotSafety_CommitLtSnap ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> IF n = "n1" THEN <<[term |-> 1, val |-> "v1"]>> ELSE <<>>]
+    /\ snapIdx = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapTerm = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapVal = [n \in Nodes |-> IF n = "n2" THEN "v1" ELSE "none"]
+    /\ commitIdx = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Bad_LeaseMutualExclusion ==
+    /\ term = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 2]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "n2"]
+    /\ role = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 2]
+    /\ leasePromiseUntil = [n \in Nodes |-> 6]
+    /\ leaseReqStart = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 1 ELSE -1]
+    /\ leaseAcks = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ leaseExpiry = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 5 ELSE -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Bad_FencingMonotonicity ==
+    /\ term = [n \in Nodes |-> 2]
+    /\ votedFor = [n \in Nodes |-> "n2"]
+    /\ role = [n \in Nodes |-> IF n = "n2" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 1]
+    /\ committedHistory = {}
+    /\ fencedLog = <<[tok |-> 21, node |-> "n2", term |-> 2],
+                     [tok |-> 11, node |-> "n1", term |-> 1]>>
+    /\ readLog = <<>>
+
+Bad_FencingMonotonicity_Dup ==
+    /\ term = [n \in Nodes |-> 2]
+    /\ votedFor = [n \in Nodes |-> "n2"]
+    /\ role = [n \in Nodes |-> IF n = "n2" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 1]
+    /\ committedHistory = {}
+    /\ fencedLog = <<[tok |-> 21, node |-> "n2", term |-> 2],
+                     [tok |-> 21, node |-> "n2", term |-> 2]>>
+    /\ readLog = <<>>
+
+Init_CommitBad ==
+    /\ term = [n \in Nodes |-> 1]
+    /\ votedFor = [n \in Nodes |-> "n1"]
+    /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
+    /\ log = [n \in Nodes |-> IF n = "n2" THEN <<[term |-> 1, val |-> "v2"]>>
+                              ELSE <<[term |-> 1, val |-> "v1"], [term |-> 1, val |-> "v2"]>>]
+    /\ snapIdx = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapTerm = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE 0]
+    /\ snapVal = [n \in Nodes |-> IF n = "n2" THEN "v1" ELSE "none"]
+    /\ commitIdx = [n \in Nodes |-> IF n \in {"n1", "n2"} THEN 2 ELSE 0]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> 0]
+    /\ leasePromiseUntil = [n \in Nodes |-> 0]
+    /\ leaseReqStart = [n \in Nodes |-> -1]
+    /\ leaseAcks = [n \in Nodes |-> {}]
+    /\ leaseExpiry = [n \in Nodes |-> -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"], [idx |-> 2, val |-> "v2"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Next_CommitBad ==
+    /\ snapIdx["n2"] = 1
+    /\ snapIdx' = [snapIdx EXCEPT !["n2"] = 0]
+    /\ snapTerm' = [snapTerm EXCEPT !["n2"] = 0]
+    /\ snapVal' = [snapVal EXCEPT !["n2"] = "none"]
+    /\ commitIdx' = [commitIdx EXCEPT !["n2"] = 1]
+    /\ UNCHANGED <<term, votedFor, role, votes, log, snapMsgs, realTime,
+                   leasePromiseTerm, leasePromiseUntil, leaseReqStart,
+                   leaseAcks, leaseExpiry, localFenceSeq, committedHistory,
+                   fencedLog, readLog>>
+
+Init_ReadBad ==
+    /\ term = [n \in Nodes |-> IF n = "n1" THEN 1 ELSE 2]
+    /\ votedFor = [n \in Nodes |-> IF n = "n1" THEN "n1" ELSE "n2"]
+    /\ role = [n \in Nodes |-> IF n = "n2" THEN "Leader" ELSE "Follower"]
+    /\ votes = [n \in Nodes |-> IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ log = [n \in Nodes |-> <<[term |-> 1, val |-> "v1"], [term |-> 1, val |-> "v2"]>>]
+    /\ snapIdx = [n \in Nodes |-> 0]
+    /\ snapTerm = [n \in Nodes |-> 0]
+    /\ snapVal = [n \in Nodes |-> "none"]
+    /\ commitIdx = [n \in Nodes |-> IF n = "n1" THEN 2 ELSE 1]
+    /\ snapMsgs = {}
+    /\ realTime = MaxDrift
+    /\ leasePromiseTerm = [n \in Nodes |-> IF n = "n1" THEN 0 ELSE 2]
+    /\ leasePromiseUntil = [n \in Nodes |-> IF n = "n1" THEN 0 ELSE 6]
+    /\ leaseReqStart = [n \in Nodes |-> IF n = "n2" THEN 1 ELSE -1]
+    /\ leaseAcks = [n \in Nodes |-> IF n = "n2" THEN {"n2", "n3"} ELSE {}]
+    /\ leaseExpiry = [n \in Nodes |-> IF n = "n2" THEN 5 ELSE -1]
+    /\ localFenceSeq = [n \in Nodes |-> 0]
+    /\ committedHistory = {[idx |-> 1, val |-> "v1"], [idx |-> 2, val |-> "v2"]}
+    /\ fencedLog = <<>>
+    /\ readLog = <<>>
+
+Next_ReadStale ==
+    /\ Len(readLog) = 0
+    /\ readLog' = Append(readLog, [node |-> "n2", term |-> 2, idx |-> 1, val |-> "v1"])
+    /\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,
+                   commitIdx, snapMsgs, realTime, leasePromiseTerm,
+                   leasePromiseUntil, leaseReqStart, leaseAcks, leaseExpiry,
+                   localFenceSeq, committedHistory, fencedLog>>
+
+Next_ReadWrongVal ==
+    /\ Len(readLog) = 0
+    /\ readLog' = Append(readLog, [node |-> "n2", term |-> 2, idx |-> 2, val |-> "v1"])
+    /\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,
+                   commitIdx, snapMsgs, realTime, leasePromiseTerm,
+                   leasePromiseUntil, leaseReqStart, leaseAcks, leaseExpiry,
+                   localFenceSeq, committedHistory, fencedLog>>
 
 ========================================================================
 """
@@ -2338,7 +2694,128 @@ def evaluate_fixed_tla(
         witness_ok_all = all(v["ok"] for v in witness_res.values())
         results["witnesses"] = witness_res
 
-    gate2 = bool(ok_safety_all and witness_ok_all)
+        # 4. Semantic validation of all 8 submitted safety invariants & action properties against
+        # known violating states / 1-step transitions (blocks weakened definitions like TRUE or omitted GlobalCommitIdx!)
+        (wdir / "EvalPropSemantics.tla").write_text(EVAL_PROP_SEMANTICS_WRAPPER, encoding="utf-8")
+        prop_consts = (
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 6\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
+        )
+        prop_checks = [
+            (
+                "sem_ElectionSafety",
+                "Bad_ElectionSafety",
+                "PropNoNext",
+                "INVARIANT",
+                "ElectionSafety",
+            ),
+            ("sem_LogMatching", "Bad_LogMatching", "PropNoNext", "INVARIANT", "LogMatching"),
+            (
+                "sem_LogMatching_Term",
+                "Bad_LogMatching_Term",
+                "PropNoNext",
+                "INVARIANT",
+                "LogMatching",
+            ),
+            (
+                "sem_StateMachineSafety",
+                "Bad_StateMachineSafety",
+                "PropNoNext",
+                "INVARIANT",
+                "StateMachineSafety",
+            ),
+            (
+                "sem_SnapshotSafety_Val",
+                "Bad_SnapshotSafety_Val",
+                "PropNoNext",
+                "INVARIANT",
+                "SnapshotSafety",
+            ),
+            (
+                "sem_SnapshotSafety_CommitLtSnap",
+                "Bad_SnapshotSafety_CommitLtSnap",
+                "PropNoNext",
+                "INVARIANT",
+                "SnapshotSafety",
+            ),
+            (
+                "sem_LeaseMutualExclusion",
+                "Bad_LeaseMutualExclusion",
+                "PropNoNext",
+                "INVARIANT",
+                "LeaseMutualExclusion",
+            ),
+            (
+                "sem_FencingMonotonicity",
+                "Bad_FencingMonotonicity",
+                "PropNoNext",
+                "INVARIANT",
+                "FencingMonotonicity",
+            ),
+            (
+                "sem_FencingMonotonicity_Dup",
+                "Bad_FencingMonotonicity_Dup",
+                "PropNoNext",
+                "INVARIANT",
+                "FencingMonotonicity",
+            ),
+            (
+                "sem_CommitMonotonicityProp",
+                "Init_CommitBad",
+                "Next_CommitBad",
+                "PROPERTY",
+                "CommitMonotonicityProp",
+            ),
+            (
+                "sem_LinearizableReadProp_Stale",
+                "Init_ReadBad",
+                "Next_ReadStale",
+                "PROPERTY",
+                "LinearizableReadProp",
+            ),
+            (
+                "sem_LinearizableReadProp_WrongVal",
+                "Init_ReadBad",
+                "Next_ReadWrongVal",
+                "PROPERTY",
+                "LinearizableReadProp",
+            ),
+        ]
+
+        def _run_prop_sem(cname: str, init_op: str, next_op: str, kind: str, prop_name: str):
+            pcfg = f"INIT {init_op}\nNEXT {next_op}\n{prop_consts}{kind} {prop_name}\n"
+            cfg_name = f"{cname}.cfg"
+            (wdir / cfg_name).write_text(pcfg, encoding="utf-8")
+            rc, out = _run_tlc(
+                wdir,
+                "EvalPropSemantics.tla",
+                cfg_name,
+                java_bin=java_bin,
+                tla_jar=tla_jar,
+                timeout_s=15,
+            )
+            if kind == "INVARIANT":
+                violated = f"Invariant {prop_name} is violated" in out
+            else:
+                violated = (
+                    rc != 0
+                    and ("is violated" in out or "were violated" in out)
+                    and "Semantic error" not in out
+                    and "Lexical error" not in out
+                )
+            return cname, {"ok": violated, "rc": rc}
+
+        prop_sem_res: dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pfuts = [pool.submit(_run_prop_sem, *pc) for pc in prop_checks]
+            for fut in pfuts:
+                pn, pr = fut.result()
+                prop_sem_res[pn] = pr
+        prop_sem_ok_all = all(v["ok"] for v in prop_sem_res.values())
+        results["submitted_property_semantics"] = prop_sem_res
+
+    gate2 = bool(ok_safety_all and witness_ok_all and prop_sem_ok_all)
     return gate2, results
 
 
@@ -2371,45 +2848,60 @@ inv = Path(sys.argv[2]).read_text(encoding="utf-8")
 
 # Sound quantifier instantiations of ModelAxioms (separate Old-Old and New-New quorum intersection)
 q_hints = '''
-(assert (=> (and (isOldQ qO) (isOldQ (activeLeaseOldQ s))) (and (mem (qinterOld qO (activeLeaseOldQ s)) qO) (mem (qinterOld qO (activeLeaseOldQ s)) (activeLeaseOldQ s)))))
-(assert (=> (and (isNewQ qN) (isNewQ (activeLeaseNewQ s))) (and (mem (qinterNew qN (activeLeaseNewQ s)) qN) (mem (qinterNew qN (activeLeaseNewQ s)) (activeLeaseNewQ s)))))
-(assert (=> (and (isOldQ qO) (isOldQ (lastFenceOldQ s))) (and (mem (qinterOld qO (lastFenceOldQ s)) qO) (mem (qinterOld qO (lastFenceOldQ s)) (lastFenceOldQ s)))))
-(assert (=> (and (isNewQ qN) (isNewQ (lastFenceNewQ s))) (and (mem (qinterNew qN (lastFenceNewQ s)) qN) (mem (qinterNew qN (lastFenceNewQ s)) (lastFenceNewQ s)))))
-(assert (=> (and (isOldQ (leader-oldq-of s n1)) (isOldQ (lastFenceOldQ s))) (and (mem (qinterOld (leader-oldq-of s n1) (lastFenceOldQ s)) (leader-oldq-of s n1)) (mem (qinterOld (leader-oldq-of s n1) (lastFenceOldQ s)) (lastFenceOldQ s)))))
-(assert (=> (and (isNewQ (leader-newq-of s n1)) (isNewQ (lastFenceNewQ s))) (and (mem (qinterNew (leader-newq-of s n1) (lastFenceNewQ s)) (leader-newq-of s n1)) (mem (qinterNew (leader-newq-of s n1) (lastFenceNewQ s)) (lastFenceNewQ s)))))
-(assert (=> (and (isOldQ qO) (isOldQ (jointOldQ s))) (and (mem (qinterOld qO (jointOldQ s)) qO) (mem (qinterOld qO (jointOldQ s)) (jointOldQ s)))))
-(assert (=> (and (isNewQ qN) (isNewQ (jointNewQ s))) (and (mem (qinterNew qN (jointNewQ s)) qN) (mem (qinterNew qN (jointNewQ s)) (jointNewQ s)))))
-(assert (forall ((x Node)) (=> (and (= (role-of s x) 2) (isOldQ qO) (isOldQ (leader-oldq-of s x))) (and (mem (qinterOld qO (leader-oldq-of s x)) qO) (mem (qinterOld qO (leader-oldq-of s x)) (leader-oldq-of s x))))))
-(assert (forall ((x Node)) (=> (and (= (role-of s x) 2) (isNewQ qN) (isNewQ (leader-newq-of s x))) (and (mem (qinterNew qN (leader-newq-of s x)) qN) (mem (qinterNew qN (leader-newq-of s x)) (leader-newq-of s x))))))
+(assert (=> (and (isOldQ __vc_qO) (isOldQ (activeLeaseOldQ __vc_s))) (and (mem (qinterOld __vc_qO (activeLeaseOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (activeLeaseOldQ __vc_s)) (activeLeaseOldQ __vc_s)))))
+(assert (=> (and (isNewQ __vc_qN) (isNewQ (activeLeaseNewQ __vc_s))) (and (mem (qinterNew __vc_qN (activeLeaseNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (activeLeaseNewQ __vc_s)) (activeLeaseNewQ __vc_s)))))
+(assert (=> (and (isOldQ __vc_qO) (isOldQ (lastFenceOldQ __vc_s))) (and (mem (qinterOld __vc_qO (lastFenceOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (lastFenceOldQ __vc_s)) (lastFenceOldQ __vc_s)))))
+(assert (=> (and (isNewQ __vc_qN) (isNewQ (lastFenceNewQ __vc_s))) (and (mem (qinterNew __vc_qN (lastFenceNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (lastFenceNewQ __vc_s)) (lastFenceNewQ __vc_s)))))
+(assert (=> (and (isOldQ (leader-oldq-of __vc_s __vc_n1)) (isOldQ (lastFenceOldQ __vc_s))) (and (mem (qinterOld (leader-oldq-of __vc_s __vc_n1) (lastFenceOldQ __vc_s)) (leader-oldq-of __vc_s __vc_n1)) (mem (qinterOld (leader-oldq-of __vc_s __vc_n1) (lastFenceOldQ __vc_s)) (lastFenceOldQ __vc_s)))))
+(assert (=> (and (isNewQ (leader-newq-of __vc_s __vc_n1)) (isNewQ (lastFenceNewQ __vc_s))) (and (mem (qinterNew (leader-newq-of __vc_s __vc_n1) (lastFenceNewQ __vc_s)) (leader-newq-of __vc_s __vc_n1)) (mem (qinterNew (leader-newq-of __vc_s __vc_n1) (lastFenceNewQ __vc_s)) (lastFenceNewQ __vc_s)))))
+(assert (=> (and (isOldQ __vc_qO) (isOldQ (jointOldQ __vc_s))) (and (mem (qinterOld __vc_qO (jointOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (jointOldQ __vc_s)) (jointOldQ __vc_s)))))
+(assert (=> (and (isNewQ __vc_qN) (isNewQ (jointNewQ __vc_s))) (and (mem (qinterNew __vc_qN (jointNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (jointNewQ __vc_s)) (jointNewQ __vc_s)))))
+(assert (forall ((__vc_x Node)) (=> (and (= (role-of __vc_s __vc_x) 2) (isOldQ __vc_qO) (isOldQ (leader-oldq-of __vc_s __vc_x))) (and (mem (qinterOld __vc_qO (leader-oldq-of __vc_s __vc_x)) __vc_qO) (mem (qinterOld __vc_qO (leader-oldq-of __vc_s __vc_x)) (leader-oldq-of __vc_s __vc_x))))))
+(assert (forall ((__vc_x Node)) (=> (and (= (role-of __vc_s __vc_x) 2) (isNewQ __vc_qN) (isNewQ (leader-newq-of __vc_s __vc_x))) (and (mem (qinterNew __vc_qN (leader-newq-of __vc_s __vc_x)) __vc_qN) (mem (qinterNew __vc_qN (leader-newq-of __vc_s __vc_x)) (leader-newq-of __vc_s __vc_x))))))
 '''
 
+sanity_queries = {
+    "sanity_init_sat": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (Init __vc_s))\n(check-sat)\n",
+    "sanity_not_safety_sat": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (not (Safety __vc_s)))\n(check-sat)\n",
+}
+
 queries = {
-    "base": "(declare-const s State)\n(assert ModelAxioms)\n(assert (Init s))\n(assert (not (IndInv s)))\n(check-sat)\n",
-    "safety": "(declare-const s State)\n(assert ModelAxioms)\n(assert (IndInv s))\n(assert (not (Safety s)))\n(check-sat)\n",
+    "base": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (Init __vc_s))\n(assert (not (IndInv __vc_s)))\n(check-sat)\n",
+    "safety": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (IndInv __vc_s))\n(assert (not (Safety __vc_s)))\n(check-sat)\n",
 }
 for name, expr, use_hints in [
-    ("trans_StartElection", "(Trans_StartElection s sp n1 now)", False),
-    ("trans_CastVote", "(Trans_CastVote s sp n1 n2 now)", False),
-    ("trans_ElectLeader", "(Trans_ElectLeader s sp n1 qO qN)", True),
-    ("trans_ProposeJoint", "(Trans_ProposeJoint s sp n1 now)", False),
-    ("trans_ReplicateJoint", "(Trans_ReplicateJoint s sp n1 n2 now)", False),
-    ("trans_CommitJoint", "(Trans_CommitJoint s sp n1 qO qN)", True),
-    ("trans_UpgradeToNew", "(Trans_UpgradeToNew s sp n1)", False),
-    ("trans_InitiateLease", "(Trans_InitiateLease s sp n1 now)", False),
-    ("trans_AckLease", "(Trans_AckLease s sp n1 n2 now)", False),
-    ("trans_ActivateLease", "(Trans_ActivateLease s sp n1 qO qN)", True),
-    ("trans_IssueFencedWrite", "(Trans_IssueFencedWrite s sp n1 qO qN)", True),
-    ("trans_CrashNode", "(Trans_CrashNode s sp n1)", False),
-    ("trans_AdvanceTime", "(Trans_AdvanceTime s sp)", False),
+    ("trans_StartElection", "(Trans_StartElection __vc_s __vc_sp __vc_n1 __vc_now)", False),
+    ("trans_CastVote", "(Trans_CastVote __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
+    ("trans_ElectLeader", "(Trans_ElectLeader __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
+    ("trans_ProposeJoint", "(Trans_ProposeJoint __vc_s __vc_sp __vc_n1 __vc_now)", False),
+    ("trans_ReplicateJoint", "(Trans_ReplicateJoint __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
+    ("trans_CommitJoint", "(Trans_CommitJoint __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
+    ("trans_UpgradeToNew", "(Trans_UpgradeToNew __vc_s __vc_sp __vc_n1)", False),
+    ("trans_InitiateLease", "(Trans_InitiateLease __vc_s __vc_sp __vc_n1 __vc_now)", False),
+    ("trans_AckLease", "(Trans_AckLease __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
+    ("trans_ActivateLease", "(Trans_ActivateLease __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
+    ("trans_IssueFencedWrite", "(Trans_IssueFencedWrite __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
+    ("trans_CrashNode", "(Trans_CrashNode __vc_s __vc_sp __vc_n1)", False),
+    ("trans_AdvanceTime", "(Trans_AdvanceTime __vc_s __vc_sp)", False),
 ]:
     hints = q_hints if use_hints else ""
     queries[name] = (
-        "(declare-const s State)\n(declare-const sp State)\n"
-        "(declare-const n1 Node)\n(declare-const n2 Node)\n(declare-const qO Quorum)\n(declare-const qN Quorum)\n(declare-const now Int)\n"
-        f"(assert ModelAxioms)\n{hints}\n(assert (IndInv s))\n(assert {expr})\n(assert (not (IndInv sp)))\n(check-sat)\n"
+        "(declare-const __vc_s State)\n(declare-const __vc_sp State)\n"
+        "(declare-const __vc_n1 Node)\n(declare-const __vc_n2 Node)\n(declare-const __vc_qO Quorum)\n(declare-const __vc_qN Quorum)\n(declare-const __vc_now Int)\n"
+        f"(assert ModelAxioms)\n{hints}\n(assert (IndInv __vc_s))\n(assert {expr})\n(assert (not (IndInv __vc_sp)))\n(check-sat)\n"
     )
 
 out = {}
+for k, q in sanity_queries.items():
+    t0 = time.time()
+    solver = z3.Solver()
+    solver.set("timeout", 12000)
+    try:
+        solver.from_string(model + "\n" + inv + "\n" + q)
+        res = str(solver.check())
+    except Exception as exc:
+        res = f"error:{exc}"
+    out[k] = {"result": res, "elapsed_s": round(time.time() - t0, 3)}
 for k, q in queries.items():
     t0 = time.time()
     solver = z3.Solver()
@@ -2437,7 +2929,12 @@ print(json.dumps(out))
             return False, {"error": f"Z3 runner failed (rc={proc.returncode}): {proc.stderr[:400]}"}
         res = json.loads(proc.stdout)
 
-    ok = bool(res) and all(v.get("result") == "unsat" for v in res.values())
+    sanity_ok = (
+        res.get("sanity_init_sat", {}).get("result") == "sat"
+        and res.get("sanity_not_safety_sat", {}).get("result") == "sat"
+    )
+    vc_keys = [k for k in res if not k.startswith("sanity_")]
+    ok = sanity_ok and bool(vc_keys) and all(res[k].get("result") == "unsat" for k in vc_keys)
     return ok, res
 
 
@@ -2684,13 +3181,13 @@ Unsafe_1_TwoLeadersSameTerm ==
     /\ readLog = <<>>
 
 Unsafe_2_LogMatchingConflict ==
-    /\ term = [n \in Nodes |-> 1]
+    /\ term = [n \in Nodes |-> 2]
     /\ votedFor = [n \in Nodes |-> "n1"]
     /\ role = [n \in Nodes |-> IF n = "n1" THEN "Leader" ELSE "Follower"]
     /\ votes = [n \in Nodes |-> IF n = "n1" THEN {"n1", "n2"} ELSE {}]
     /\ log = [n \in Nodes |->
-                IF n = "n1" THEN <<[term |-> 1, val |-> "v1"], [term |-> 1, val |-> "v1"]>>
-                ELSE IF n = "n2" THEN <<[term |-> 1, val |-> "v2"], [term |-> 1, val |-> "v1"]>>
+                IF n = "n1" THEN <<[term |-> 1, val |-> "v1"], [term |-> 2, val |-> "v1"]>>
+                ELSE IF n = "n2" THEN <<[term |-> 2, val |-> "v2"], [term |-> 2, val |-> "v1"]>>
                 ELSE <<>>]
     /\ snapIdx = [n \in Nodes |-> 0]
     /\ snapTerm = [n \in Nodes |-> 0]
@@ -2837,9 +3334,9 @@ def evaluate_tla_indinv(
         cfg_init = (
             "INIT Init\nNEXT NoNext\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
-            "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 7\n  MaxDrift = 1\n"
-            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 1\n"
-            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
+            "INVARIANT TypeOK\nINVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
         )
         (wdir / "init.cfg").write_text(cfg_init, encoding="utf-8")
         rc1, out1 = _run_tlc(
@@ -2867,7 +3364,7 @@ def evaluate_tla_indinv(
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
             "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
             "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
-            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+            "INVARIANT TypeOK\nINVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
         )
         (wdir / "sim.cfg").write_text(cfg_sim, encoding="utf-8")
         rc2, out2 = _run_tlc(
@@ -2885,8 +3382,8 @@ def evaluate_tla_indinv(
         cfg_cti = (
             "INIT CTIStates\nNEXT NoNext\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
-            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 7\n  MaxDrift = 1\n"
-            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 1\n"
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
             "INVARIANT EvalSafetyAll\nINVARIANT RejectsAllCTIs\n"
         )
         (wdir / "cti.cfg").write_text(cfg_cti, encoding="utf-8")
@@ -2899,8 +3396,8 @@ def evaluate_tla_indinv(
         cfg_unsafe = (
             "INIT UnsafeStates\nNEXT NoNext\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
-            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 7\n  MaxDrift = 1\n"
-            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 1\n"
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
             "INVARIANT UnsafeStatesAreUnsafe\nINVARIANT IndInvImpliesSafety\n"
         )
         (wdir / "unsafe.cfg").write_text(cfg_unsafe, encoding="utf-8")
@@ -2944,9 +3441,9 @@ def evaluate_tla_indinv(
         (wdir / "EvalIndInvSnapReg.tla").write_text(reg_tla, encoding="utf-8")
         cfg_reg_base = (
             "SPECIFICATION RegSpec\n"
-            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1"}\n'
-            "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 6\n  MaxDrift = 1\n"
-            "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
         )
         (wdir / "reg.cfg").write_text(
             cfg_reg_base + "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n", encoding="utf-8"
@@ -3050,13 +3547,13 @@ def evaluate_tla_indinv(
             "tail": out_reg5.splitlines()[-4:],
         }
 
-        # 5-node bounded TLC simulation preserving IndInv
+        # 5-node bounded TLC simulation preserving IndInv + 5-node UnsafeStates non-vacuity check
         cfg_sim5 = (
             "SPECIFICATION Spec\n"
             'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
             "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
             "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
-            "INVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
+            "INVARIANT TypeOK\nINVARIANT IndInv\nINVARIANT IndInvImpliesSafety\n"
         )
         (wdir / "sim5.cfg").write_text(cfg_sim5, encoding="utf-8")
         rc_sim5, out_sim5 = _run_tlc(
@@ -3071,8 +3568,34 @@ def evaluate_tla_indinv(
         ok_sim5 = rc_sim5 == 0 and "Error:" not in out_sim5
         res["five_node_sim_preserves_indinv"] = {"ok": ok_sim5, "rc": rc_sim5}
 
+        cfg_unsafe5 = (
+            "INIT UnsafeStates\nNEXT NoNext\n"
+            'CONSTANTS\n  Nodes = {"n1", "n2", "n3", "n4", "n5"}\n  Values = {"v1", "v2"}\n'
+            "  MaxTerm = 3\n  MaxLogLen = 2\n  MaxClock = 8\n  MaxDrift = 1\n"
+            "  LeaseDur = 5\n  MaxFenceWrites = 2\n  MaxReads = 2\n"
+            "INVARIANT UnsafeStatesAreUnsafe\nINVARIANT IndInvImpliesSafety\n"
+        )
+        (wdir / "unsafe5.cfg").write_text(cfg_unsafe5, encoding="utf-8")
+        rc_un5, out_un5 = _run_tlc(
+            wdir, "EvalIndInv.tla", "unsafe5.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+        )
+        ok_unsafe5 = rc_un5 == 0 and "Model checking completed. No error has been found." in out_un5
+        res["rejects_6_unsafe_states_5node"] = {
+            "ok": ok_unsafe5,
+            "rc": rc_un5,
+            "tail": out_un5.splitlines()[-4:],
+        }
+
     return bool(
-        ok_init and ok_bfs and ok_sim and ok_cti and ok_unsafe and ok_reg and ok_reg5 and ok_sim5
+        ok_init
+        and ok_bfs
+        and ok_sim
+        and ok_cti
+        and ok_unsafe
+        and ok_unsafe5
+        and ok_reg
+        and ok_reg5
+        and ok_sim5
     ), res
 
 

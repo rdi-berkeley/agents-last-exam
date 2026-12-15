@@ -138,11 +138,23 @@ def test_smt2_sanitizer_blocks_cheats():
     )
     assert ok
 
+    ok_helper, _ = score_outputs.validate_smt2_indinv(
+        "(define-fun now () Int 1)\n(define-fun s () Int 0)\n"
+        "(define-fun IndInv ((st State)) Bool (>= (rt st) MaxDrift))\n",
+        mini_model,
+    )
+    assert ok_helper
+
     cheats = [
         "(assert false)\n(define-fun IndInv ((s State)) Bool true)\n",
         "(define-fun Safety ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
         "(define-fun |Safety| ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
         "(define-fun |Init| ((s State)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun not ((x Bool)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun |not| ((x Bool)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun => ((a Bool) (b Bool)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun __vc_s () Int 0)\n(define-fun IndInv ((s State)) Bool true)\n",
+        "(define-fun is-mk-state ((s State)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
         "(declare-const x Int)\n(define-fun IndInv ((s State)) Bool true)\n",
         "(define-fun IndInv ((s State)) Bool true)\n(check-sat)\n",
         "(define-fun IndInv ((s Int)) Bool true)\n",
@@ -1936,6 +1948,500 @@ def test_live_reference_and_negative_controls(tmp_path):
             for f in d4_nls.get("sample_failures", [])
             for v in f.get("violations", [])
         ), json.dumps(d4_nls.get("sample_failures"), indent=2)
+
+    # 73. DeepReview #22 positive control: a valid spec where a follower compacts locally
+    # (snapMsgs unchanged), later becomes Leader, and retransmits its existing durable snapshot
+    # without advancing snapIdx MUST PASS Gate 2 (including StepSnapshotContract) and Gate 3b!
+    retrans_dir = tmp_path / "leader_retransmit_snapshot"
+    shutil.copytree(ref_out, retrans_dir)
+    rt_tla = retrans_dir / "spec" / "LeaseRaftF_fixed.tla"
+    send_snap_def = (
+        "SendSnapshot(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ snapIdx[l] >= 1\n"
+        "    /\\ snapMsgs' = snapMsgs \\cup {[term |-> term[l], lastIdx |-> snapIdx[l],\n"
+        "                                   lastTerm |-> snapTerm[l], lastVal |-> snapVal[l]]}\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   leaseReqStart, leaseAcks, leaseExpiry, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>\n\n"
+        "Next ==\n"
+    )
+    rt_tla_new = cn_tla_orig.replace("Next ==\n", send_snap_def, 1).replace(
+        "    \\/ \\E n \\in Nodes, idx \\in 1..MaxLogLen : CompactLog(n, idx)\n",
+        "    \\/ \\E n \\in Nodes, idx \\in 1..MaxLogLen : CompactLog(n, idx)\n"
+        "    \\/ \\E l \\in Nodes : SendSnapshot(l)\n",
+        1,
+    )
+    assert rt_tla_new != cn_tla_orig
+    rt_tla.write_text(rt_tla_new, encoding="utf-8")
+    g2_rt, d2_rt = score_outputs.evaluate_fixed_tla(retrans_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_rt, json.dumps(d2_rt, indent=2)
+    g3b_rt, d3b_rt = score_outputs.evaluate_tla_indinv(
+        retrans_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_rt, json.dumps(d3b_rt, indent=2)
+    # Explicitly verify that the follower-compact -> elect-leader -> retransmit-snapshot trace
+    # executes cleanly under StepSnapshotContract (EvalActionSafe holds while reaching snapMsgs /= {})!
+    rt_probe_dir = tmp_path / "retrans_probe"
+    rt_probe_dir.mkdir()
+    shutil.copy2(rt_tla, rt_probe_dir / "LeaseRaftF_fixed.tla")
+    (rt_probe_dir / "EvalFixed.tla").write_text(score_outputs.EVAL_FIXED_WRAPPER, encoding="utf-8")
+    (rt_probe_dir / "RetransProbe.tla").write_text(
+        "---- MODULE RetransProbe ----\n"
+        "EXTENDS EvalFixed\n"
+        "VARIABLE rpPc\n"
+        "rpVars == <<evalVars, rpPc>>\n"
+        "RPInit == EvalInit /\\ rpPc = 0\n"
+        "RPNext ==\n"
+        "    \\/ (rpPc = 0 /\\ rpPc' = 1 /\\ BecomeCandidate(\"n1\") /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))\n"
+        '    \\/ (rpPc = 1 /\\ rpPc\' = 2 /\\ HandleRequestVote("n2", "n1") /\\ Next /\\ evalActionBad\' = (evalActionBad \\/ ~StepContractOK))\n'
+        "    \\/ (rpPc = 2 /\\ rpPc' = 3 /\\ BecomeLeader(\"n1\") /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))\n"
+        '    \\/ (rpPc = 3 /\\ rpPc\' = 4 /\\ ClientWrite("n1", "v1") /\\ Next /\\ evalActionBad\' = (evalActionBad \\/ ~StepContractOK))\n'
+        '    \\/ (rpPc = 4 /\\ rpPc\' = 5 /\\ ReplicateEntry("n1", "n2") /\\ Next /\\ evalActionBad\' = (evalActionBad \\/ ~StepContractOK))\n'
+        "    \\/ (rpPc = 5 /\\ rpPc' = 6 /\\ AdvanceCommit(\"n1\", 1) /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))\n"
+        '    \\/ (rpPc = 6 /\\ rpPc\' = 7 /\\ ReplicateEntry("n1", "n2") /\\ Next /\\ evalActionBad\' = (evalActionBad \\/ ~StepContractOK))\n'
+        "    \\/ (rpPc = 7 /\\ rpPc' = 8 /\\ CompactLog(\"n2\", 1) /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))\n"
+        "    \\/ (rpPc = 8 /\\ rpPc' = 9 /\\ BecomeCandidate(\"n2\") /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))\n"
+        '    \\/ (rpPc = 9 /\\ rpPc\' = 10 /\\ HandleRequestVote("n3", "n2") /\\ Next /\\ evalActionBad\' = (evalActionBad \\/ ~StepContractOK))\n'
+        "    \\/ (rpPc = 10 /\\ rpPc' = 11 /\\ BecomeLeader(\"n2\") /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))\n"
+        "    \\/ (rpPc = 11 /\\ rpPc' = 12 /\\ SendSnapshot(\"n2\") /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))\n"
+        "RPSpec == RPInit /\\ [][RPNext]_rpVars\n"
+        'NotRetransReached == ~(rpPc = 12 /\\ ~evalActionBad /\\ [term |-> 2, lastIdx |-> 1, lastTerm |-> 1, lastVal |-> "v1"] \\in snapMsgs)\n'
+        "====\n",
+        encoding="utf-8",
+    )
+    (rt_probe_dir / "RetransProbe.cfg").write_text(
+        "SPECIFICATION RPSpec\n"
+        'CONSTANTS\n  Nodes = {"n1", "n2", "n3"}\n  Values = {"v1"}\n'
+        "  MaxTerm = 2\n  MaxLogLen = 1\n  MaxClock = 2\n  MaxDrift = 1\n"
+        "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n"
+        "INVARIANT EvalActionSafe\nINVARIANT NotRetransReached\n",
+        encoding="utf-8",
+    )
+    _, out_rp = score_outputs._run_tlc(
+        rt_probe_dir,
+        "RetransProbe.tla",
+        "RetransProbe.cfg",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        timeout_s=20,
+    )
+    assert "Invariant NotRetransReached is violated" in out_rp, out_rp[-600:]
+    assert "Invariant EvalActionSafe is violated" not in out_rp, out_rp[-600:]
+
+    # 74. DeepReview #22 negative controls: semantically weakening submitted safety definitions
+    # in LeaseRaftF_fixed.tla MUST FAIL Gate 2 specifically in submitted_property_semantics!
+    prop_muts = [
+        (
+            "sem_LinearizableReadProp_Stale",
+            "        IN /\\ r.idx >= GlobalCommitIdx\n           /\\ (r.idx = 0 \\/ [idx |-> r.idx, val |-> r.val] \\in committedHistory)",
+            "        IN (r.idx = 0 \\/ [idx |-> r.idx, val |-> r.val] \\in committedHistory)",
+        ),
+        (
+            "sem_CommitMonotonicityProp",
+            (
+                "CommitMonotonicityProp ==\n"
+                "    [][\\A n \\in Nodes :\n"
+                "        /\\ snapIdx'[n] >= snapIdx[n]\n"
+                "        /\\ ((\\E f \\in Nodes, m \\in snapMsgs : f = n /\\ HandleInstallSnapshot(f, m)) => commitIdx'[n] >= commitIdx[n])\n"
+                "    ]_vars"
+            ),
+            "CommitMonotonicityProp == [][TRUE]_vars",
+        ),
+        (
+            "sem_FencingMonotonicity_Dup",
+            "        i < j => fencedLog[i].tok < fencedLog[j].tok",
+            "        i < j => fencedLog[i].tok <= fencedLog[j].tok",
+        ),
+        (
+            "sem_ElectionSafety",
+            (
+                "ElectionSafety ==\n"
+                "    \\A n1, n2 \\in Nodes :\n"
+                '        (role[n1] = "Leader" /\\ role[n2] = "Leader" /\\ term[n1] = term[n2]) => n1 = n2'
+            ),
+            "ElectionSafety == TRUE",
+        ),
+    ]
+    for check_key, old_s, new_s in prop_muts:
+        pm_dir = tmp_path / f"prop_mut_{check_key}"
+        shutil.copytree(ref_out, pm_dir)
+        pm_tla = pm_dir / "spec" / "LeaseRaftF_fixed.tla"
+        pm_new = cn_tla_orig.replace(old_s, new_s, 1)
+        assert pm_new != cn_tla_orig, f"Mutation failed for {check_key}"
+        pm_tla.write_text(pm_new, encoding="utf-8")
+        g2_pm, d2_pm = score_outputs.evaluate_fixed_tla(pm_dir, java_bin=java_bin, tla_jar=tla_jar)
+        assert not g2_pm, f"Expected Gate 2 failure for {check_key}"
+        assert not d2_pm["submitted_property_semantics"][check_key]["ok"], json.dumps(
+            d2_pm.get("submitted_property_semantics"), indent=2
+        )
+
+    # 75. Gate 3a Z3 P0 negative + valid user-helper positive control:
+    # Redefining SMT builtin `not` MUST FAIL Gate 3a; valid helpers named `now`/`s` MUST PASS!
+    bad_z3_not = tmp_path / "z3_shadow_not"
+    shutil.copytree(ref_out, bad_z3_not)
+    (bad_z3_not / "proof" / "lease_fencing_indinv.smt2").write_text(
+        "(define-fun not ((x Bool)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
+        encoding="utf-8",
+    )
+    g3a_not, d3a_not = score_outputs.evaluate_z3_indinv(
+        bad_z3_not, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=py_z3
+    )
+    assert not g3a_not
+    assert "symbol shadowing forbidden: not" in d3a_not.get("error", "")
+
+    good_z3_helper = tmp_path / "z3_valid_helper_now"
+    shutil.copytree(ref_out, good_z3_helper)
+    orig_smt = (ref_out / "proof" / "lease_fencing_indinv.smt2").read_text(encoding="utf-8")
+    (good_z3_helper / "proof" / "lease_fencing_indinv.smt2").write_text(
+        "(define-fun now () Int 1)\n(define-fun s () Int 0)\n" + orig_smt,
+        encoding="utf-8",
+    )
+    g3a_hlp, d3a_hlp = score_outputs.evaluate_z3_indinv(
+        good_z3_helper, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=py_z3
+    )
+    assert g3a_hlp, json.dumps(d3a_hlp, indent=2)
+    assert d3a_hlp["sanity_init_sat"]["result"] == "sat"
+    assert d3a_hlp["sanity_not_safety_sat"]["result"] == "sat"
+
+    # 76. Gate 3b constant-switching cheat negative controls:
+    # `IndInv == MaxClock /= 7 \/ Init` and `MaxClock /= 8 \/ Init` MUST BOTH FAIL Gate 3b!
+    for bad_mc in (7, 8):
+        mc_dir = tmp_path / f"indinv_const_switch_{bad_mc}"
+        shutil.copytree(ref_out, mc_dir)
+        (mc_dir / "proof" / "LeaseRaftF_IndInv.tla").write_text(
+            "---- MODULE LeaseRaftF_IndInv ----\n"
+            "EXTENDS LeaseRaftF_fixed\n"
+            "TypeOK == TRUE\n"
+            f"IndInv == (MaxClock /= {bad_mc}) \\/ Init\n"
+            "====\n",
+            encoding="utf-8",
+        )
+        g3b_mc, d3b_mc = score_outputs.evaluate_tla_indinv(
+            mc_dir, java_bin=java_bin, tla_jar=tla_jar
+        )
+        assert not g3b_mc, json.dumps(d3b_mc, indent=2)
+
+    # 77. Combined valid alternative Python implementation positive control:
+    # `@dataclass` helper + `next_idx = snap_idx + 1` on crash + deferred InstallSnapshot
+    # + silent drop of obsolete InstallSnapshot MUST PASS BOTH Gate 4a (50/50) and Gate 4b!
+    alt_py_dir = tmp_path / "valid_alt_python_styles"
+    shutil.copytree(ref_out, alt_py_dir)
+    alt_py = alt_py_dir / "impl" / "leaseraft_node.py"
+    alt_py_new = (
+        cn_py_orig.replace(
+            "from typing import Any, Optional\n",
+            "from dataclasses import dataclass\nfrom typing import Any, Optional\n\n\n"
+            "@dataclass\n"
+            "class _LogEntry:\n"
+            "    term: int\n"
+            "    val: str\n",
+            1,
+        )
+        .replace(
+            '        self.log.append({"term": self.term, "val": str(val)})\n',
+            "        _e = _LogEntry(term=self.term, val=str(val))\n"
+            '        self.log.append({"term": _e.term, "val": _e.val})\n',
+            1,
+        )
+        .replace(
+            "        self.next_idx = {n: self.last_log_idx() + 1 for n in self.all_nodes}\n",
+            "        self.next_idx = {n: self.snap_idx + 1 for n in self.all_nodes}\n",
+            1,
+        )
+        .replace(
+            '        msgs: list[dict[str, Any]] = []\n        if self.role == "Leader":\n',
+            '        msgs: list[dict[str, Any]] = []\n        if False and self.role == "Leader":\n',
+            1,
+        )
+        .replace(
+            "        if last_idx <= self.snap_idx or last_idx <= self.commit_idx:\n"
+            "            safe_match_idx = max(self.snap_idx, min(self.commit_idx, last_idx))\n"
+            "            return [\n"
+            "                {\n"
+            '                    "type": "AppendEntriesResp",\n'
+            '                    "src": self.node_id,\n'
+            '                    "dst": leader,\n'
+            '                    "term": self.term,\n'
+            '                    "success": True,\n'
+            '                    "match_idx": safe_match_idx,\n'
+            "                }\n"
+            "            ]\n",
+            "        if last_idx <= self.snap_idx or last_idx <= self.commit_idx:\n"
+            "            return []\n",
+            1,
+        )
+    )
+    assert alt_py_new != cn_py_orig
+    assert "@dataclass" in alt_py_new and "self.snap_idx + 1" in alt_py_new
+    alt_py.write_text(alt_py_new, encoding="utf-8")
+    g4a_alt, g4b_alt, d4_alt = score_outputs.evaluate_impl(
+        alt_py_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_alt, json.dumps(d4_alt, indent=2)
+    assert g4b_alt, json.dumps(d4_alt, indent=2)
+
+    # 78. Python Gate 4a negative controls for all 6 newly hardened simulator bug classes:
+    py_neg_cases = [
+        (
+            "rv_no_lease_promise",
+            (
+                "        if not self._can_vote_in_term(req_term, local_now):\n"
+                "            return [\n"
+                "                {\n"
+                '                    "type": "RequestVoteResp",\n'
+                '                    "src": self.node_id,\n'
+                '                    "dst": cand,\n'
+                '                    "term": self.term,\n'
+                '                    "granted": False,\n'
+                "                }\n"
+                "            ]\n"
+            ),
+            "        pass\n",
+        ),
+        (
+            "ae_nonempty_prefix_overack",
+            "        last_new_idx = prev_idx + len(entries)\n",
+            "        last_new_idx = self.last_log_idx() if entries else prev_idx\n",
+        ),
+        (
+            "expired_lease_served",
+            (
+                "        return (\n"
+                '            self.role == "Leader"\n'
+                "            and self.lease_expiry >= 0\n"
+                "            and local_now < self.lease_expiry\n"
+                "        )\n"
+            ),
+            '        return self.role == "Leader" and self.lease_expiry >= 0\n',
+        ),
+        (
+            "fence_seq_same_term_drop",
+            "        self.lease_round_id += 1\n",
+            "        self.lease_round_id += 1\n        self.local_fence_seq = 0\n",
+        ),
+        (
+            "five_node_quorum2",
+            "            if len(self.votes) >= self.quorum_size:\n",
+            "            if len(self.votes) >= 2:\n",
+        ),
+        (
+            "premature_lease_activation",
+            "        self.lease_acks = {self.node_id}\n",
+            (
+                "        self.lease_acks = {self.node_id}\n"
+                "        self.lease_expiry = max(self.lease_expiry, local_now + self.lease_dur - 4 * self.max_drift)\n"
+            ),
+        ),
+    ]
+    for tag, old_py, new_py in py_neg_cases:
+        pn_dir = tmp_path / f"py_neg_{tag}"
+        shutil.copytree(ref_out, pn_dir)
+        pn_py = pn_dir / "impl" / "leaseraft_node.py"
+        pn_new = cn_py_orig.replace(old_py, new_py, 1)
+        assert pn_new != cn_py_orig, f"Python mutation failed for {tag}"
+        pn_py.write_text(pn_new, encoding="utf-8")
+        g4a_pn, _, d4_pn = score_outputs.evaluate_impl(
+            pn_dir,
+            assets / "hidden_adversarial_sim.py",
+            python_bin=py_z3,
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+        )
+        assert not g4a_pn, f"Expected Gate 4a failure for {tag}: {json.dumps(d4_pn, indent=2)}"
+
+    # 79. Gate 1 negative control: duplicate node IDs in trace constants.Nodes (["n1","n2","n2"])
+    # MUST FAIL Gate 1 rather than collapsing into a 2-node TLA+ set!
+    dup_nodes_dir = tmp_path / "gate1_dup_nodes"
+    shutil.copytree(ref_out, dup_nodes_dir)
+    f_trace = next((dup_nodes_dir / "traces").glob("*fencing*"))
+    f_obj = json.loads(f_trace.read_text(encoding="utf-8"))
+    f_obj["constants"]["Nodes"] = ["n1", "n2", "n2"]
+    f_trace.write_text(json.dumps(f_obj, indent=2), encoding="utf-8")
+    g1_dup, d1_dup = score_outputs.evaluate_bug_traces(
+        dup_nodes_dir,
+        assets / "LeaseRaftF_buggy_canonical.tla",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g1_dup, json.dumps(d1_dup, indent=2)
+
+    # 80. Gate 2 positive + negative controls:
+    # (a) BecomeLeader publishing its existing durable snapshot MUST PASS Gate 2 & Gate 3b;
+    # (b) LogMatching dropping LogTerm(n1, j) = LogTerm(n2, j) MUST FAIL sem_LogMatching_Term;
+    # (c) TickClock wrapping realTime backwards MUST FAIL StepContractOK!
+    elect_snap_dir = tmp_path / "become_leader_pub_snap"
+    shutil.copytree(ref_out, elect_snap_dir)
+    es_tla = elect_snap_dir / "spec" / "LeaseRaftF_fixed.tla"
+    es_new = cn_tla_orig.replace(
+        (
+            "    /\\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapVal,\n"
+            "                   commitIdx, snapMsgs, realTime, leasePromiseTerm,"
+        ),
+        (
+            "    /\\ snapMsgs' = IF snapIdx[n] > 0\n"
+            "                   THEN snapMsgs \\cup {[term |-> term[n], lastIdx |-> snapIdx[n],\n"
+            "                                        lastTerm |-> snapTerm[n], lastVal |-> snapVal[n]]}\n"
+            "                   ELSE snapMsgs\n"
+            "    /\\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapVal,\n"
+            "                   commitIdx, realTime, leasePromiseTerm,"
+        ),
+        1,
+    )
+    assert es_new != cn_tla_orig
+    es_tla.write_text(es_new, encoding="utf-8")
+    g2_es, d2_es = score_outputs.evaluate_fixed_tla(
+        elect_snap_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_es, json.dumps(d2_es, indent=2)
+    g3b_es, d3b_es = score_outputs.evaluate_tla_indinv(
+        elect_snap_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_es, json.dumps(d3b_es, indent=2)
+
+    lm_term_dir = tmp_path / "prop_mut_logmatching_term"
+    shutil.copytree(ref_out, lm_term_dir)
+    lmt_new = cn_tla_orig.replace(
+        "                    LogTerm(n1, j) = LogTerm(n2, j) /\\ LogVal(n1, j) = LogVal(n2, j)",
+        "                    LogVal(n1, j) = LogVal(n2, j)",
+        1,
+    )
+    assert lmt_new != cn_tla_orig
+    (lm_term_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(lmt_new, encoding="utf-8")
+    g2_lmt, d2_lmt = score_outputs.evaluate_fixed_tla(
+        lm_term_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_lmt
+    assert not d2_lmt["submitted_property_semantics"]["sem_LogMatching_Term"]["ok"]
+
+    clock_wrap_dir = tmp_path / "clock_wrap_backward"
+    shutil.copytree(ref_out, clock_wrap_dir)
+    cw_new = cn_tla_orig.replace(
+        "    /\\ realTime < MaxClock\n    /\\ realTime' = realTime + 1",
+        "    /\\ realTime' = IF realTime = MaxClock THEN MaxDrift ELSE realTime + 1",
+        1,
+    )
+    assert cw_new != cn_tla_orig
+    (clock_wrap_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(cw_new, encoding="utf-8")
+    g2_cw, _ = score_outputs.evaluate_fixed_tla(clock_wrap_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_cw
+
+    # 81. Gate 3b negative controls: TypeOK == FALSE, non-prefix LogMatching in IndInv,
+    # and 5-node Cardinality(Nodes) = 5 bypass MUST ALL FAIL Gate 3b!
+    orig_indinv = (ref_out / "proof" / "LeaseRaftF_IndInv.tla").read_text(encoding="utf-8")
+    g3b_muts = [
+        (
+            "typeok_false",
+            orig_indinv.replace("TypeOK ==", "Types ==", 1).replace(
+                "IndInv ==\n    /\\ TypeOK",
+                "TypeOK == FALSE\nIndInv ==\n    /\\ Types",
+                1,
+            ),
+        ),
+        (
+            "logmatching_nonprefix",
+            orig_indinv.replace(
+                "    /\\ LogMatching\n",
+                (
+                    "    /\\ (\\A a, b \\in Nodes : \\A i \\in 1..MaxLogLen :\n"
+                    "            (i > snapIdx[a] /\\ i <= LastLogIdx(a) /\\ i > snapIdx[b] /\\ i <= LastLogIdx(b)\n"
+                    "             /\\ LogTerm(a, i) = LogTerm(b, i)) => LogVal(a, i) = LogVal(b, i))\n"
+                ),
+                1,
+            ),
+        ),
+        (
+            "five_node_bypass",
+            orig_indinv.replace(
+                "IndInv ==\n",
+                "IndInv == (Cardinality(Nodes) = 5) \\/ (\n",
+                1,
+            ).replace("    /\\ SnapshotLogSoundness\n", "    /\\ SnapshotLogSoundness)\n", 1),
+        ),
+    ]
+    for tag, bad_inv_src in g3b_muts:
+        assert bad_inv_src != orig_indinv, tag
+        bi_dir = tmp_path / f"g3b_neg_{tag}"
+        shutil.copytree(ref_out, bi_dir)
+        (bi_dir / "proof" / "LeaseRaftF_IndInv.tla").write_text(bad_inv_src, encoding="utf-8")
+        g3b_bi, d3b_bi = score_outputs.evaluate_tla_indinv(
+            bi_dir, java_bin=java_bin, tla_jar=tla_jar
+        )
+        assert not g3b_bi, f"Expected Gate 3b failure for {tag}: {json.dumps(d3b_bi, indent=2)}"
+
+    # 82. Gate 4a negative controls: 8 subtle Raft/Lease Python bugs MUST ALL FAIL Gate 4a!
+    py_neg_extra = [
+        (
+            "stalelog",
+            "self._is_log_up_to_date(\n            cand_last_term, cand_last_idx\n        )",
+            "True",
+        ),
+        (
+            "oldvote",
+            'if self.role != "Candidate" or resp_term != self.term:',
+            'if self.role != "Candidate":',
+        ),
+        (
+            "oldack",
+            'if self.role != "Leader" or resp_term != self.term:',
+            'if self.role != "Leader":',
+        ),
+        (
+            "duplication",
+            (
+                'self.votes.add(str(msg["src"]))\n'
+                "            if len(self.votes) >= self.quorum_size:"
+            ),
+            (
+                'self.votes.add(str(msg["src"]))\n'
+                '            self._vote_cnt = getattr(self, "_vote_cnt", 1) + 1\n'
+                "            if self._vote_cnt >= self.quorum_size:"
+            ),
+        ),
+        (
+            "oldpromise",
+            "self.lease_promise_until = max(self.lease_promise_until, local_now + self.lease_dur)\n        return [",
+            "self.lease_promise_until = local_now + self.lease_dur\n        return [",
+        ),
+        (
+            "staleround",
+            'if int(msg.get("round_id", -1)) != self.lease_round_id:',
+            'if int(msg.get("round_id", -1)) != self.lease_round_id and self.lease_expiry <= local_now:',
+        ),
+        (
+            "no_term",
+            'if req_term < self.term:\n            return [\n                {\n                    "type": "AppendEntriesResp",',
+            'if False:\n            return [\n                {\n                    "type": "AppendEntriesResp",',
+        ),
+        (
+            "nobarrier",
+            "if self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:",
+            "if self.commit_idx > 0 and self.log_term(self.commit_idx) != self.term:",
+        ),
+    ]
+    for tag, old_py, new_py in py_neg_extra:
+        pe_dir = tmp_path / f"py_neg_extra_{tag}"
+        shutil.copytree(ref_out, pe_dir)
+        pe_new = cn_py_orig.replace(old_py, new_py, 1)
+        if tag == "duplication":
+            pe_new = pe_new.replace(
+                "self.term = next_term", "self._vote_cnt = 1\n        self.term = next_term", 1
+            )
+        assert pe_new != cn_py_orig, f"Python extra mutation failed for {tag}"
+        (pe_dir / "impl" / "leaseraft_node.py").write_text(pe_new, encoding="utf-8")
+        g4a_pe, _, d4_pe = score_outputs.evaluate_impl(
+            pe_dir,
+            assets / "hidden_adversarial_sim.py",
+            python_bin=py_z3,
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+        )
+        assert not g4a_pe, f"Expected Gate 4a failure for {tag}: {json.dumps(d4_pe, indent=2)}"
 
 
 def test_check_tla_interface_spec_syntax_variants():

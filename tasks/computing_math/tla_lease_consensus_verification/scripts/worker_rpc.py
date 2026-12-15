@@ -55,6 +55,7 @@ def _serve_loop(node_py: str, nonce: str, reply_pipe: Any) -> int:
             send({"ok": False, "error": "cannot load spec"})
             return 1
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         node_cls = getattr(mod, "LeaseRaftNode", None)
         if node_cls is None:

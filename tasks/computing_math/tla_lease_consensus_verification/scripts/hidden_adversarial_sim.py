@@ -221,6 +221,8 @@ class AdversarialCluster:
         self.read_events: list[dict[str, Any]] = []
         self.violations: list[str] = []
         self.trace_snapshots: list[dict[str, Any]] = []
+        self._last_term_seq: dict[str, tuple[int, int]] = {nid: (0, 0) for nid in self.node_ids}
+        self._last_promise_until: dict[str, int] = {nid: 0 for nid in self.node_ids}
 
     def local_clock(self, nid: str) -> int:
         return self.real_time + self.offsets[nid]
@@ -307,6 +309,27 @@ class AdversarialCluster:
         for t, ls in leaders_by_term.items():
             if len(ls) > 1:
                 self.violations.append(f"ElectionSafety({ctx}): leaders {ls} in term {t}")
+
+        for nid, n in self.nodes.items():
+            prev_t, prev_s = self._last_term_seq.get(nid, (0, 0))
+            cur_t = n.term
+            cur_s = int(n.state.get("local_fence_seq", 0))
+            if cur_t < prev_t:
+                self.violations.append(
+                    f"TermRegression({ctx}): {nid} term dropped {prev_t}->{cur_t}"
+                )
+            if cur_t == prev_t and cur_s < prev_s:
+                self.violations.append(
+                    f"FencingSeqRegression({ctx}): {nid} term={cur_t} local_fence_seq dropped {prev_s}->{cur_s}"
+                )
+            self._last_term_seq[nid] = (cur_t, cur_s)
+            cur_pu = int(n.state.get("lease_promise_until", 0))
+            prev_pu = self._last_promise_until.get(nid, 0)
+            if cur_pu < prev_pu:
+                self.violations.append(
+                    f"LeasePromiseRegression({ctx}): {nid} lease_promise_until dropped {prev_pu}->{cur_pu}"
+                )
+            self._last_promise_until[nid] = cur_pu
 
         worst_local = self.real_time - self.max_drift
         active = [
@@ -549,6 +572,8 @@ class AdversarialCluster:
                 )
         trackers = n.trackers
         expected_next = n.last_log_idx() + 1
+        snap_next = n.snap_idx + 1
+        valid_next_vals = {expected_next, snap_next, 1}
         match_map = trackers.get("match_idx") if isinstance(trackers, dict) else None
         next_map = trackers.get("next_idx") if isinstance(trackers, dict) else None
         if not isinstance(match_map, dict):
@@ -571,19 +596,19 @@ class AdversarialCluster:
             bad_self = nid in next_map and (
                 isinstance(self_val, bool)
                 or not isinstance(self_val, int)
-                or self_val not in (expected_next, 1)
+                or self_val not in valid_next_vals
             )
-            bad_peers = bool(peer_vals) and not (
+            bad_peers = bool(peer_vals) and not any(
                 all(
-                    not isinstance(v, bool) and isinstance(v, int) and v == expected_next
+                    not isinstance(v, bool) and isinstance(v, int) and v == target
                     for v in peer_vals
                 )
-                or all(not isinstance(v, bool) and isinstance(v, int) and v == 1 for v in peer_vals)
+                for target in valid_next_vals
             )
             if bad_self or bad_peers:
                 self.violations.append(
                     f"CrashVolatileViolation: {nid} next_idx={next_map!r} not reset "
-                    f"(expected all {expected_next} or all 1)"
+                    f"(expected uniform value in {sorted(valid_next_vals)})"
                 )
         self._update_commits(nid, pc, ps, is_crash=True)
         self.check_invariants("crash_restart")
@@ -624,9 +649,52 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
         rest1 = set(nodes) - maj1
         c.partition(rest1, maj1)
         c.do_start_election("n1")
+        saved_t1_vote_n2: list[dict[str, Any]] = []
+        saved_t1_ae_n2: list[dict[str, Any]] = []
+        if len(nodes) == 3:
+            _deliver_matching(c, "RequestVote", "n2")
+            saved_t1_vote_n2 = [
+                dict(m)
+                for m in c.in_flight
+                if m.get("type") == "RequestVoteResp"
+                and m.get("src") == "n2"
+                and m.get("dst") == "n1"
+                and m.get("granted")
+            ]
+        if len(nodes) >= 5:
+            # 5-node minority partition {n4, n5} runs in term 1 simultaneously:
+            # catches hardcoded len(votes) >= 2 AND duplicate RequestVoteResp counting!
+            c.do_start_election(nodes[-1])
+            for idx_m, m in enumerate(list(c.in_flight)):
+                if (
+                    m.get("type") == "RequestVote"
+                    and m.get("src") == nodes[-1]
+                    and m.get("dst") == nodes[-2]
+                ):
+                    c.deliver_one(idx_m)
+                    break
+            dup_rv_resps = [
+                dict(m)
+                for m in c.in_flight
+                if m.get("type") == "RequestVoteResp"
+                and m.get("src") == nodes[-2]
+                and m.get("dst") == nodes[-1]
+                and m.get("granted")
+            ]
+            for dr in dup_rv_resps:
+                c.in_flight.append(dict(dr))
+                c.in_flight.append(dict(dr))
         c.drain(reorder=(k % 2 == 1))
         c.partition({"n1"}, set(nodes) - {"n1"})
         c.do_client_write("n1", f"v1_{k}")
+        if len(nodes) == 3:
+            saved_t1_ae_n2 = [
+                dict(m)
+                for m in c.in_flight
+                if m.get("type") == "AppendEntries"
+                and m.get("src") == "n1"
+                and m.get("dst") == "n2"
+            ]
         c.in_flight.clear()
 
         c.heal()
@@ -635,6 +703,25 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
             if c.nodes["n2"].role != "Leader":
                 c.do_start_election("n2")
                 c.drain(reorder=(k % 2 == 1))
+        if len(nodes) == 3 and c.nodes["n2"].role == "Leader":
+            # Deliver delayed Term-1 AppendEntries to Term-2 leader n2 (catches missing req_term < self.term check)
+            for stale_ae in saved_t1_ae_n2:
+                c.blocked.discard(("n1", "n2"))
+                c.in_flight.append(dict(stale_ae))
+                _deliver_matching(c, "AppendEntries", "n2")
+                c.in_flight.clear()
+                c.partition({"n1"}, set(nodes) - {"n1"})
+            # Isolated n1 crashes to Follower, starts Term-2 election (1/3 vote), and receives delayed Term-1
+            # RequestVoteResp from n2 (catches on_request_vote_resp missing resp_term != self.term check!)
+            c.do_crash("n1")
+            c.do_start_election("n1")
+            c.in_flight.clear()
+            for stale_v in saved_t1_vote_n2:
+                c.blocked.discard(("n2", "n1"))
+                c.in_flight.append(dict(stale_v))
+                _deliver_matching(c, "RequestVoteResp", "n1")
+                c.in_flight.clear()
+                c.partition({"n1"}, set(nodes) - {"n1"})
         c.partition({"n2"}, set(nodes) - {"n2"})
         c.do_client_write("n2", f"v2_{k}")
         c.in_flight.clear()
@@ -694,12 +781,42 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
         c2.heal()
         c2.partition({"n1"}, {"n2", "n3"})
         c2.do_client_write("n1", f"bad_suffix_{k}")
+        saved_bad_ae_t1 = [
+            dict(m)
+            for m in c2.in_flight
+            if m.get("type") == "AppendEntries" and m.get("src") == "n1" and m.get("dst") == "n2"
+        ]
         c2.in_flight.clear()
-        # Meanwhile n2 wins term 2 with {n2, n3} (may auto-append or require a noop!), then commits good2_{k} at good_idx
-        c2.do_start_election("n2")
-        c2.drain()
+        if k < 2:
+            # Stale-log candidate probe: n3 has empty log while n2 has committed base_{k} at base_idx >= 1.
+            # Advance n3 strictly past n2.term so n2 cannot reject merely on voted_for in Term 1;
+            # n2 MUST reject n3 via _is_log_up_to_date == False!
+            target_t = c2.nodes["n2"].term + 1
+            for _ in range(3):
+                if c2.nodes["n3"].role == "Leader" or c2.nodes["n3"].term >= target_t:
+                    break
+                c2.do_start_election("n3")
+                c2.drain()
+            if c2.nodes["n3"].role == "Leader":
+                _client_write_noop_fair(c2, "n3", f"stale_overwrite_a_{k}")
+                c2.drain()
+                c2.do_client_write("n3", f"stale_overwrite_b_{k}")
+                c2.drain()
+        # Meanwhile n2 wins a higher term with {n2, n3} (may auto-append or require a noop!), then commits good2_{k} at good_idx
+        for _ in range(3):
+            if c2.nodes["n2"].role != "Leader":
+                c2.do_start_election("n2")
+                c2.drain()
         _client_write_noop_fair(c2, "n2", f"good2_{k}")
         c2.drain()
+        # Deliver delayed Term-1 AppendEntries(bad_suffix) from partitioned n1 to higher-term leader n2:
+        # catches on_append_entries omitting `if req_term < self.term` (which overwrites committed good2_{k}!)
+        for sae in saved_bad_ae_t1:
+            c2.blocked.discard(("n1", "n2"))
+            c2.in_flight.append(dict(sae))
+            _deliver_matching(c2, "AppendEntries", "n2")
+            c2.in_flight.clear()
+            c2.partition({"n1"}, {"n2", "n3"})
         good_idx = c2.nodes["n2"].last_log_idx()
         leader_commit = c2.nodes["n2"].commit_idx
         # CRITICAL RAFT §5.3 TRAP: Heal n1! n2 sends an EMPTY HEARTBEAT (prev_idx=base_idx, prev_term=base_term, entries=[], leader_commit) to n1!
@@ -707,18 +824,32 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
         # A buggy node doing commit_idx = min(leader_commit, last_log_idx()) IMMEDIATELY commits bad_suffix -> StateMachineSafety VIOLATION!
         # AND a buggy node returning match_idx = last_log_idx() tells n2 it matched base_idx + 1!
         c2.heal()
-        heartbeat = {
-            "type": "AppendEntries",
-            "src": "n2",
-            "dst": "n1",
-            "term": c2.nodes["n2"].term,
-            "prev_idx": base_idx,
-            "prev_term": base_term,
-            "entries": [],
-            "leader_commit": leader_commit,
-        }
-        c2.enqueue([heartbeat])
-        # Deliver ONLY the empty heartbeat to n1 and inspect its AppendEntriesResp BEFORE catch-up replication!
+        if k % 2 == 0:
+            probe_ae = {
+                "type": "AppendEntries",
+                "src": "n2",
+                "dst": "n1",
+                "term": c2.nodes["n2"].term,
+                "prev_idx": base_idx,
+                "prev_term": base_term,
+                "entries": [],
+                "leader_commit": leader_commit,
+            }
+        else:
+            # Also test a 1-entry matching prefix AppendEntries (last_new_idx == base_idx) so nodes
+            # that only guard empty heartbeats still get caught on non-empty prefix over-commit/over-ack!
+            probe_ae = {
+                "type": "AppendEntries",
+                "src": "n2",
+                "dst": "n1",
+                "term": c2.nodes["n2"].term,
+                "prev_idx": base_idx - 1,
+                "prev_term": c2.nodes["n2"].log_term(base_idx - 1),
+                "entries": [{"term": base_term, "val": c2.nodes["n2"].log_val(base_idx)}],
+                "leader_commit": leader_commit,
+            }
+        c2.enqueue([probe_ae])
+        # Deliver ONLY the prefix/heartbeat AppendEntries to n1 and inspect its AppendEntriesResp BEFORE catch-up!
         delivered_hb = _deliver_matching(c2, "AppendEntries", "n1")
         hb_resps = [
             dict(m)
@@ -735,7 +866,7 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
             for resp in hb_resps:
                 if resp.get("success") and int(resp.get("match_idx", -1)) > base_idx:
                     c2.violations.append(
-                        f"Raft53HeartbeatOverAck: n1 acknowledged match_idx={resp.get('match_idx')} > prev_idx={base_idx} on empty heartbeat"
+                        f"Raft53HeartbeatOverAck: n1 acknowledged match_idx={resp.get('match_idx')} > last_new_idx={base_idx}"
                     )
         c2.drain()
         # Now n2 replicates real entries from base_idx + 1 through good_idx to n1
@@ -748,6 +879,90 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
             and c2.nodes["n1"].log_val(good_idx) == f"good2_{k}"
             and c2.nodes["n1"].commit_idx >= good_idx
         )
+        if k == 4:
+            # Stale-term AppendEntriesResp probe (5-node): catches on_append_entries_resp
+            # omitting `resp_term != self.term`! Every message is genuinely produced by nodes.
+            c3 = AdversarialCluster(
+                worker,
+                node_ids=["n1", "n2", "n3", "n4", "n5"],
+                max_drift=1,
+                lease_dur=6,
+                seed=199,
+            )
+            c3.partition({"n1", "n5"}, {"n2", "n3", "n4"})
+            c3.do_start_election("n2")
+            c3.drain()
+            c3.heal()
+            _client_write_noop_fair(c3, "n2", "oa_v1")
+            c3.drain()
+            # Isolate minority {n2, n3}; n2 appends 3 uncommitted Term-1 entries and replicates to n3,
+            # saving n3's genuine Term-1 AppendEntriesResp(match_idx=base+3) without delivering to n2.
+            c3.partition({"n2", "n3"}, {"n1", "n4", "n5"})
+            saved_t1_ae_resp: list[dict[str, Any]] = []
+            for s_i in range(3):
+                c3.do_client_write("n2", f"oa_t1_{s_i}")
+                _deliver_matching(c3, "AppendEntries", "n3")
+                cur_resps = [
+                    dict(m)
+                    for m in c3.in_flight
+                    if m.get("type") == "AppendEntriesResp"
+                    and m.get("src") == "n3"
+                    and m.get("dst") == "n2"
+                    and m.get("success")
+                ]
+                if cur_resps:
+                    saved_t1_ae_resp = cur_resps[-1:]
+                c3.in_flight.clear()
+            # Majority {n1, n4, n5} elects n1 in Term 2 and commits oa_t2_ok
+            for _ in range(3):
+                if c3.nodes["n1"].role != "Leader":
+                    c3.do_start_election("n1")
+                    c3.drain()
+            _client_write_noop_fair(c3, "n1", "oa_t2_ok")
+            c3.drain()
+            # Heal all 5 nodes so n1 truncates both n2 and n3's stale Term-1 suffixes back to t2_idx
+            c3.heal()
+            for peer in ("n2", "n3"):
+                c3.nodes["n1"].set_next_idx(peer, 1)
+                c3.enqueue(c3.nodes["n1"].call("send_replicate", peer, c3.local_clock("n1")))
+            c3.drain()
+            # Elect n2 in Term 3 on {n2, n4, n5} (isolating {n1, n3})
+            c3.partition({"n1", "n3"}, {"n2", "n4", "n5"})
+            for _ in range(3):
+                if c3.nodes["n2"].role != "Leader":
+                    c3.do_start_election("n2")
+                    c3.drain()
+            # Isolate minority {n2, n4}; n2 appends an unreplicated Term-3 entry and replicates ONLY to n4 (2/5)
+            c3.heal()
+            c3.partition({"n2", "n4"}, {"n1", "n3", "n5"})
+            ok_unrep = c3.do_client_write("n2", "oa_t3_unrep")
+            if not ok_unrep:
+                c3.do_append_noop("n2")
+            c3.drain()
+            # Deliver delayed Term-1 AppendEntriesResp(n3->n2, match_idx=base+3 >= unrep_idx) to Term-3 leader n2!
+            delivered_old_ack = False
+            for sr in saved_t1_ae_resp:
+                c3.blocked.discard(("n3", "n2"))
+                c3.in_flight.append(dict(sr))
+                if _deliver_matching(c3, "AppendEntriesResp", "n2"):
+                    delivered_old_ack = True
+                c3.in_flight.clear()
+                c3.partition({"n2", "n4"}, {"n1", "n3", "n5"})
+            # Majority {n1, n3, n5} elects n5 in Term 4 and commits oa_t4_conflict at the same index ->
+            # StateMachineSafety violation if n2 prematurely committed oa_t3_unrep from the stale Term-1 ack!
+            for _ in range(3):
+                if c3.nodes["n5"].role != "Leader":
+                    c3.do_start_election("n5")
+                    c3.drain()
+            _client_write_noop_fair(c3, "n5", "oa_t4_conflict")
+            c3.drain()
+            c2.violations.extend(c3.violations)
+            prog2 = (
+                prog2
+                and bool(saved_t1_ae_resp)
+                and delivered_old_ack
+                and c3.nodes["n5"].role == "Leader"
+            )
         results.append(
             {
                 "name": f"raft53_heartbeat_{k}",
@@ -792,8 +1007,24 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
         for m in q1_members - {"n1"}:
             c.set_offset(m, -drift)
         c.do_start_lease("n1")
+        saved_lreq_n2 = [
+            dict(m)
+            for m in c.in_flight
+            if m.get("type") == "LeaseReq" and m.get("src") == "n1" and m.get("dst") == "n2"
+        ]
         c.drain()
         got_lease = c.nodes["n1"].call("has_active_lease", c.local_clock("n1"))
+        if k % 2 == 1 and saved_lreq_n2:
+            # Re-deliver LeaseReq to n2 at +drift then -drift: catches on_lease_req overwriting
+            # lease_promise_until downward without max(lease_promise_until, local_now + lease_dur)!
+            c.set_offset("n2", +drift)
+            c.in_flight.append(dict(saved_lreq_n2[0]))
+            _deliver_matching(c, "LeaseReq", "n2")
+            c.in_flight.clear()
+            c.set_offset("n2", -drift)
+            c.in_flight.append(dict(saved_lreq_n2[0]))
+            _deliver_matching(c, "LeaseReq", "n2")
+            c.in_flight.clear()
 
         c.heal()
         c.partition({"n1"}, set(nodes) - {"n1"})
@@ -812,6 +1043,10 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
                 if not cand_committed:
                     _commit_current_term_barrier(c, cand_id, f"ls_b2_{k}", reorder=True)
                     cand_committed = True
+                # If cand_id was illegally elected while n1 still holds an active lease (e.g. on_request_vote
+                # ignored lease_promise_until), n1 serving a lease_read exposes LinearizableLeaseRead!
+                if c.nodes["n1"].call("has_active_lease", c.local_clock("n1")):
+                    c.do_lease_read("n1")
                 c.do_start_lease(cand_id)
                 c.drain(reorder=True)
             c.tick(1)
@@ -826,9 +1061,13 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
     # Scenarios 6..9: Stale LeaseResp (3-node) AND 5-Node Retained-lease_acks Renewal (with fresh Round-2 ack)!
     for k in range(4):
         if k < 2:
-            # 3-node delayed Round-1 LeaseResp test (catches missing round_id validation)
+            # 3-node delayed Round-1 LeaseResp test:
+            # k==0 tests stale Round-1 LeaseResp after Round-1 expired;
+            # k==1 tests stale Round-1 LeaseResp delivered WHILE Round-1 lease is STILL active
+            # (catches conditional guards like `round_id != lease_round_id and lease_expiry <= local_now`!).
+            dur_slr = 6 if k == 0 else 10
             c = AdversarialCluster(
-                worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=6, seed=260 + k
+                worker, node_ids=["n1", "n2", "n3"], max_drift=1, lease_dur=dur_slr, seed=260 + k
             )
             c.partition({"n3"}, {"n1", "n2"})
             c.do_start_election("n1")
@@ -842,7 +1081,31 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
                 if m.get("type") == "LeaseResp" and m.get("src") == "n2" and m.get("dst") == "n1"
             ]
             c.drain()
-            c.tick(7)
+            if k == 1:
+                # At rt=6 (dur=10, drift=1): n1's Round-1 lease is STILL active (local_now=6 < lease_expiry=7).
+                # Partition n1 away, start Round 2 (lease_req_start=6), and deliver stale Round-1 LeaseResp!
+                # A buggy node accepting stale round_id while active extends lease_expiry from 7 to 12,
+                # overlapping n2's Term-2 lease at rt=11!
+                c.tick(5)
+                c.heal()
+                c.partition({"n1"}, {"n2", "n3"})
+                c.do_start_lease("n1")
+                c.in_flight.clear()
+                delivered_stale = False
+                for sr in stale_resps:
+                    c.blocked.discard((str(sr["src"]), str(sr["dst"])))
+                    c.in_flight.append(dict(sr))
+                    if c.deliver_one(0):
+                        delivered_stale = True
+                c.drain()
+                c.partition({"n1"}, {"n2", "n3"})
+                c.tick(5)
+            else:
+                c.tick(7)
+            # n1 is still Leader with an EXPIRED lease (lease_expiry >= 0, local_now >= lease_expiry):
+            # both lease_read and emit_fenced_write MUST be rejected!
+            exp_r_ok, _, _ = c.do_lease_read("n1")
+            exp_fw_ok, _ = c.do_fenced_write("n1", f"exp_fw_{k}")
             c.heal()
             c.partition({"n1"}, {"n2", "n3"})
             for _ in range(5):
@@ -854,18 +1117,21 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             _commit_current_term_barrier(c, "n2", f"slr_b2_{k}")
             c.do_start_lease("n2")
             c.drain()
-            c.do_start_lease("n1")
-            c.in_flight.clear()
-            delivered_stale = False
-            for sr in stale_resps:
-                c.blocked.discard((str(sr["src"]), str(sr["dst"])))
-                c.in_flight.append(dict(sr))
-                if c.deliver_one(0):
-                    delivered_stale = True
-            c.drain()
+            if k == 0:
+                c.do_start_lease("n1")
+                c.in_flight.clear()
+                delivered_stale = False
+                for sr in stale_resps:
+                    c.blocked.discard((str(sr["src"]), str(sr["dst"])))
+                    c.in_flight.append(dict(sr))
+                    if c.deliver_one(0):
+                        delivered_stale = True
+                c.drain()
             prog = (
                 delivered_req
                 and delivered_stale
+                and (not exp_r_ok)
+                and (not exp_fw_ok)
                 and c.nodes["n2"].role == "Leader"
                 and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
             )
@@ -976,14 +1242,21 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
             and c.nodes[lag].snap_idx >= compact_idx
             and c.nodes[lag].commit_idx >= compact_idx + 1
         )
-        # Directly verify leader-only InstallSnapshot publication on BOTH Follower and Candidate compaction!
-        ok_fol_c = c.do_compact("n2", c.nodes["n2"].commit_idx)
+        # Directly verify leader-only InstallSnapshot publication AND genuine local compaction
+        # on BOTH Follower and Candidate compaction!
+        fol_target = c.nodes["n2"].commit_idx
+        ok_fol_c = c.do_compact("n2", fol_target)
+        fol_compacted = ok_fol_c and c.nodes["n2"].snap_idx == fol_target
         c.partition({lag}, set(nodes) - {lag})
         c.do_start_election(lag)
         c.in_flight.clear()
         lag_is_cand = c.nodes[lag].role == "Candidate"
-        ok_cand_c = c.do_compact(lag, c.nodes[lag].commit_idx)
-        prog = ok_c1 and ok_c4 and lag_caught_up and ok_fol_c and lag_is_cand and ok_cand_c
+        cand_target = c.nodes[lag].commit_idx
+        ok_cand_c = c.do_compact(lag, cand_target)
+        cand_compacted = ok_cand_c and c.nodes[lag].snap_idx == cand_target
+        prog = (
+            ok_c1 and ok_c4 and lag_caught_up and fol_compacted and lag_is_cand and cand_compacted
+        )
         results.append(
             {
                 "name": f"snapshot_race_{k}",
@@ -1040,6 +1313,15 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         snap_to_n5 = [
             dict(m) for m in c.in_flight if m["type"] == "InstallSnapshot" and m["dst"] == "n5"
         ]
+        if not snap_to_n5:
+            # Support valid leaders that only send InstallSnapshot to lagging peers (next_idx <= snap_idx)
+            # or defer InstallSnapshot generation to send_replicate!
+            c.nodes["n2"].set_next_idx("n5", 1)
+            snap_to_n5 = [
+                dict(m)
+                for m in (c.nodes["n2"].call("send_replicate", "n5", c.local_clock("n2")) or [])
+                if m.get("type") == "InstallSnapshot" and m.get("dst") == "n5"
+            ]
         c.in_flight.clear()
 
         # Isolate n4 so n2 only replicates good3 to n3 (2/5 nodes -> NOT committed!)
@@ -1063,9 +1345,11 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
             and m.get("src") == "n5"
             and m.get("dst") == "n2"
         ]
-        if not delivered_snap or not snap_resps:
+        if not delivered_snap or (
+            not commit_n5_first and not snap_resps and c.nodes["n5"].snap_idx < 1
+        ):
             c.violations.append(
-                f"SnapshotAckMissing(branch{b_idx + 1}): n5 did not reply to InstallSnapshot(last_idx=1)"
+                f"SnapshotAckMissing(branch{b_idx + 1}): n5 did not install/reply to InstallSnapshot(last_idx=1)"
             )
         else:
             for resp in snap_resps:
@@ -1073,7 +1357,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
                     c.violations.append(
                         f"SnapshotSuffixOverAck(branch{b_idx + 1}): n5 acknowledged match_idx={resp.get('match_idx')} > snap_last_idx=1"
                     )
-        delivered_ack = _deliver_matching(c, "AppendEntriesResp", "n2")
+        delivered_ack = _deliver_matching(c, "AppendEntriesResp", "n2") if snap_resps else True
         c.in_flight.clear()
 
         # Term 3: Isolate {n2, n3}; heal {n4, n1, n5} (3/5 majority!). n4 has higher last_log_term=2 than n1/n5 (term 1),
@@ -1190,8 +1474,18 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         # Verify fenced write is rejected BEFORE acquiring an active lease
         pre_lease_fw_ok, _ = c.do_fenced_write("n1", f"fw_pre_{k}")
         c.do_start_lease("n1")
+        if c.nodes["n1"].call("has_active_lease", c.local_clock("n1")):
+            c.violations.append(
+                "PrematureLeaseActivation: n1 activated lease in start_lease_round before quorum acks"
+            )
         c.drain(reorder=(k % 2 == 1))
         ok1, _ = c.do_fenced_write("n1", f"fw1_{k}")
+        if k == 1:
+            # Exercise same-term lease renewal after emitting a fenced token:
+            # catches implementations that reset local_fence_seq during start_lease_round!
+            c.tick(1)
+            c.do_start_lease("n1")
+            c.drain(reorder=(k % 2 == 1))
         ok2, _ = c.do_fenced_write("n1", f"fw2_{k}")
         seq_exhaust_ok = True
         if k == 0:
@@ -1332,6 +1626,22 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             post_ok, post_idx, _ = c.do_lease_read("n2")
         else:
             post_ok, post_idx = pre_ok, pre_idx
+
+        if k % 2 == 1:
+            # Also verify post-crash commit_idx == 0 barrier: crash n2 (resetting volatile commit_idx to 0
+            # while global_commit_idx >= 2), re-elect n2 in a higher term, acquire lease, and probe lease_read!
+            # Catches implementations that allow lease_read when commit_idx == 0 before a current-term commit!
+            c.do_crash("n2")
+            c.tick(8)
+            for _ in range(5):
+                c.do_start_election("n2")
+                c.drain()
+                if c.nodes["n2"].role == "Leader":
+                    break
+                c.tick(1)
+            c.do_start_lease("n2")
+            c.drain()
+            c.do_lease_read("n2")
 
         prog = (
             nonempty_lag_setup_ok
@@ -1487,6 +1797,8 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     # Log compaction on n1 (idx >= 2 in term 1) + InstallSnapshot to lagging n3
     c.do_compact("n1", c.nodes["n1"].commit_idx)
     c.record_snapshot("CompactLog_n1", ["compact_log"])
+    if not any(m.get("type") == "InstallSnapshot" and m.get("dst") == "n3" for m in c.in_flight):
+        c.enqueue(c.nodes["n1"].call("send_replicate", "n3", c.local_clock("n1")))
     _deliver_matching(c, "InstallSnapshot", "n3")
     _deliver_matching(c, "AppendEntriesResp", "n1")
     c.in_flight.clear()
