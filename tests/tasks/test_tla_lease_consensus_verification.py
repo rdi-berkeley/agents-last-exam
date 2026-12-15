@@ -1569,9 +1569,10 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g2_st
     assert not d2_st["witnesses"]["W1_MultiTermElection"]["ok"]
 
-    # 62. DeepReview #18 positive control: a conservative follower that waits to learn the leader's
+    # 62. DeepReview #18/#19 positive control: a conservative follower that waits to learn the leader's
     # committed current-term entry (`commitIdx[f] > 0 /\ LogTerm(f, commitIdx[f]) = term[l]`)
-    # before granting a lease MUST PASS Gate 2 (including W4, W6, W7), Gate 4a (50/50), and Gate 4b!
+    # before granting a lease MUST PASS ALL SIX GATES (including Gate 2 W4/W6/W7/attack_2f,
+    # Gate 3b regressions, Gate 4a 50/50, and Gate 4b) with full score 1.00!
     cnotify_dir = tmp_path / "commit_notify_before_lease"
     shutil.copytree(ref_out, cnotify_dir)
     cn_tla = cnotify_dir / "spec" / "LeaseRaftF_fixed.tla"
@@ -1595,17 +1596,20 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert cn_py_new != cn_py_orig
     cn_py.write_text(cn_py_new, encoding="utf-8")
-    g2_cn, d2_cn = score_outputs.evaluate_fixed_tla(cnotify_dir, java_bin=java_bin, tla_jar=tla_jar)
-    assert g2_cn, json.dumps(d2_cn, indent=2)
-    g4a_cn, g4b_cn, d4_cn = score_outputs.evaluate_impl(
+    rep_cn = score_outputs.evaluate_submission_dir(
         cnotify_dir,
-        assets / "hidden_adversarial_sim.py",
-        python_bin=py_z3,
+        assets,
         java_bin=java_bin,
         tla_jar=tla_jar,
+        python_z3_bin=py_z3,
     )
-    assert g4a_cn, json.dumps(d4_cn, indent=2)
-    assert g4b_cn, json.dumps(d4_cn.get("refinement"), indent=2)
+    assert rep_cn.gate1_traces, json.dumps(rep_cn.details.get("gate1_traces"), indent=2)
+    assert rep_cn.gate2_fixed_tla, json.dumps(rep_cn.details.get("gate2_fixed_tla"), indent=2)
+    assert rep_cn.gate3a_z3_indinv, json.dumps(rep_cn.details.get("gate3a_z3_indinv"), indent=2)
+    assert rep_cn.gate3b_tla_indinv, json.dumps(rep_cn.details.get("gate3b_tla_indinv"), indent=2)
+    assert rep_cn.gate4a_impl_sim, json.dumps(rep_cn.details.get("gate4a_impl_sim"), indent=2)
+    assert rep_cn.gate4b_refinement, json.dumps(rep_cn.details.get("gate4b_refinement"), indent=2)
+    assert rep_cn.score == 1.0
 
     # 63. DeepReview #18 negative control: retaining an uncompacted commitIdx across CrashRestart
     # MUST FAIL BOTH TLC Gate 2 (CrashStateContract) AND Python Gate 4a + Gate 4b!
@@ -1686,6 +1690,81 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g4a_fp
     assert not g4b_fp
+
+    # 65. DeepReview #19 negative control: combining Control #62's commit-notify follower policy
+    # with an unsafe hardcoded 4-tick lease margin (instead of 4 * MaxDrift) MUST FAIL Gate 2
+    # specifically on `attack_2f_drift2_skew_commit_notify`!
+    cn_fixed4_dir = tmp_path / "commit_notify_fixed4_margin"
+    shutil.copytree(cnotify_dir, cn_fixed4_dir)
+    cn4_tla = cn_fixed4_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cn4_orig = cn4_tla.read_text(encoding="utf-8")
+    cn4_new = cn4_orig.replace(
+        "leaseReqStart[l] + LeaseDur - 4 * MaxDrift",
+        "leaseReqStart[l] + LeaseDur - 4",
+        1,
+    )
+    assert cn4_new != cn4_orig
+    cn4_tla.write_text(cn4_new, encoding="utf-8")
+    g2_cn4, d2_cn4 = score_outputs.evaluate_fixed_tla(
+        cn_fixed4_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cn4
+    assert not d2_cn4["attack_2f_drift2_skew_commit_notify"]["ok"]
+
+    # 66. DeepReview #19 negative control: omitting either `match_idx` OR `next_idx` reset in
+    # Python `crash_restart()` MUST FAIL BOTH Gate 4a (immediately on do_crash before reelection
+    # can overwrite trackers) AND Gate 4b!
+    no_match_dir = tmp_path / "py_crash_keep_match_idx"
+    shutil.copytree(ref_out, no_match_dir)
+    nm_py = no_match_dir / "impl" / "leaseraft_node.py"
+    nm_new = cn_py_orig.replace(
+        "        self.commit_idx = self.snap_idx\n"
+        "        self.match_idx = {n: 0 for n in self.all_nodes}\n",
+        "        self.commit_idx = self.snap_idx\n",
+        1,
+    )
+    assert nm_new != cn_py_orig
+    nm_py.write_text(nm_new, encoding="utf-8")
+    g4a_nm, g4b_nm, d4_nm = score_outputs.evaluate_impl(
+        no_match_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_nm
+    assert not g4b_nm
+    assert any(
+        "CrashVolatileViolation" in v and "match_idx" in v
+        for f in d4_nm.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_nm.get("sample_failures"), indent=2)
+
+    no_next_dir = tmp_path / "py_crash_keep_next_idx"
+    shutil.copytree(ref_out, no_next_dir)
+    nn_py = no_next_dir / "impl" / "leaseraft_node.py"
+    nn_new = cn_py_orig.replace(
+        "        self.match_idx = {n: 0 for n in self.all_nodes}\n"
+        "        self.next_idx = {n: self.last_log_idx() + 1 for n in self.all_nodes}\n",
+        "        self.match_idx = {n: 0 for n in self.all_nodes}\n",
+        1,
+    )
+    assert nn_new != cn_py_orig
+    nn_py.write_text(nn_new, encoding="utf-8")
+    g4a_nn, g4b_nn, d4_nn = score_outputs.evaluate_impl(
+        no_next_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_nn
+    assert not g4b_nn
+    assert any(
+        "CrashVolatileViolation" in v and "next_idx" in v
+        for f in d4_nn.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_nn.get("sample_failures"), indent=2)
 
 
 def test_check_tla_interface_spec_syntax_variants():

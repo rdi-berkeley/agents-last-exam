@@ -29,6 +29,20 @@ def main() -> int:
         return _serve_loop(node_py, nonce, reply_pipe)
 
 
+def _extract_tracker_map(inst: Any, attr: str) -> dict[str, Any] | None:
+    raw = getattr(inst, attr, None)
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): v for k, v in raw.items()}
+
+
+def _extract_trackers(inst: Any) -> dict[str, Any]:
+    return {
+        "match_idx": _extract_tracker_map(inst, "match_idx"),
+        "next_idx": _extract_tracker_map(inst, "next_idx"),
+    }
+
+
 def _serve_loop(node_py: str, nonce: str, reply_pipe: Any) -> int:
 
     def send(obj: dict[str, Any]) -> None:
@@ -72,18 +86,37 @@ def _serve_loop(node_py: str, nonce: str, reply_pipe: Any) -> int:
                     lease_dur=int(req["lease_dur"]),
                     fence_stride=int(req["fence_stride"]),
                 )
-                send({"ok": True, "state": instances[cid].snapshot_state()})
+                send(
+                    {
+                        "ok": True,
+                        "state": instances[cid].snapshot_state(),
+                        "trackers": _extract_trackers(instances[cid]),
+                    }
+                )
             elif op == "call":
                 inst = instances[str(req["id"])]
                 method = str(req["method"])
                 args = req.get("args", [])
                 res = getattr(inst, method)(*args)
-                send({"ok": True, "result": res, "state": inst.snapshot_state()})
+                send(
+                    {
+                        "ok": True,
+                        "result": res,
+                        "state": inst.snapshot_state(),
+                        "trackers": _extract_trackers(inst),
+                    }
+                )
             elif op == "set_next_idx":
                 inst = instances[str(req["id"])]
                 if hasattr(inst, "next_idx") and isinstance(inst.next_idx, dict):
                     inst.next_idx[str(req["peer"])] = int(req["val"])
-                send({"ok": True, "state": inst.snapshot_state()})
+                send(
+                    {
+                        "ok": True,
+                        "state": inst.snapshot_state(),
+                        "trackers": _extract_trackers(inst),
+                    }
+                )
             elif op == "reset_all":
                 instances.clear()
                 send({"ok": True})

@@ -20,10 +20,17 @@ from typing import Any
 class RemoteNodeProxy:
     """Proxy to a LeaseRaftNode instance living inside the isolated child worker."""
 
-    def __init__(self, worker: WorkerClient, inst_id: str, initial_state: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        worker: WorkerClient,
+        inst_id: str,
+        initial_state: dict[str, Any],
+        initial_trackers: dict[str, Any] | None = None,
+    ) -> None:
         self._w = worker
         self._id = inst_id
         self.state: dict[str, Any] = initial_state
+        self.trackers: dict[str, Any] = initial_trackers or {}
 
     @property
     def term(self) -> int:
@@ -75,12 +82,15 @@ class RemoteNodeProxy:
         return "none"
 
     def call(self, method: str, *args: Any) -> Any:
-        res, st = self._w.call(self._id, method, list(args))
+        res, st, tr = self._w.call(self._id, method, list(args))
         self.state = st
+        self.trackers = tr
         return res
 
     def set_next_idx(self, peer: str, val: int) -> None:
-        self.state = self._w.set_next_idx(self._id, peer, val)
+        st, tr = self._w.set_next_idx(self._id, peer, val)
+        self.state = st
+        self.trackers = tr
 
 
 class WorkerClient:
@@ -145,15 +155,19 @@ class WorkerClient:
                 "fence_stride": fence_stride,
             }
         )
-        return RemoteNodeProxy(self, inst_id, resp["state"])
+        return RemoteNodeProxy(self, inst_id, resp["state"], resp.get("trackers"))
 
-    def call(self, inst_id: str, method: str, args: list[Any]) -> tuple[Any, dict[str, Any]]:
+    def call(
+        self, inst_id: str, method: str, args: list[Any]
+    ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
         resp = self._req({"op": "call", "id": inst_id, "method": method, "args": args})
-        return resp["result"], resp["state"]
+        return resp["result"], resp["state"], resp.get("trackers", {})
 
-    def set_next_idx(self, inst_id: str, peer: str, val: int) -> dict[str, Any]:
+    def set_next_idx(
+        self, inst_id: str, peer: str, val: int
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         resp = self._req({"op": "set_next_idx", "id": inst_id, "peer": peer, "val": val})
-        return resp["state"]
+        return resp["state"], resp.get("trackers", {})
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
@@ -524,6 +538,44 @@ class AdversarialCluster:
             if after.get(k) != exp:
                 self.violations.append(
                     f"CrashVolatileViolation: {nid} {k}={after.get(k)!r} expected {exp!r}"
+                )
+        trackers = n.trackers
+        expected_next = n.last_log_idx() + 1
+        match_map = trackers.get("match_idx") if isinstance(trackers, dict) else None
+        next_map = trackers.get("next_idx") if isinstance(trackers, dict) else None
+        if not isinstance(match_map, dict):
+            self.violations.append(
+                f"CrashVolatileViolation: {nid} missing dict match_idx tracker after crash_restart"
+            )
+        elif any(
+            isinstance(v, bool) or not isinstance(v, int) or v != 0 for v in match_map.values()
+        ):
+            self.violations.append(
+                f"CrashVolatileViolation: {nid} match_idx={match_map!r} not reset to 0"
+            )
+        if not isinstance(next_map, dict):
+            self.violations.append(
+                f"CrashVolatileViolation: {nid} missing dict next_idx tracker after crash_restart"
+            )
+        else:
+            peer_vals = [v for k, v in next_map.items() if k != nid]
+            self_val = next_map.get(nid)
+            bad_self = nid in next_map and (
+                isinstance(self_val, bool)
+                or not isinstance(self_val, int)
+                or self_val not in (expected_next, 1)
+            )
+            bad_peers = bool(peer_vals) and not (
+                all(
+                    not isinstance(v, bool) and isinstance(v, int) and v == expected_next
+                    for v in peer_vals
+                )
+                or all(not isinstance(v, bool) and isinstance(v, int) and v == 1 for v in peer_vals)
+            )
+            if bad_self or bad_peers:
+                self.violations.append(
+                    f"CrashVolatileViolation: {nid} next_idx={next_map!r} not reset "
+                    f"(expected all {expected_next} or all 1)"
                 )
         self._update_commits(nid, pc, ps, is_crash=True)
         self.check_invariants("crash_restart")
@@ -1114,6 +1166,13 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         c.do_start_election("n1")
         c.drain(reorder=(k % 2 == 1))
         _commit_current_term_barrier(c, "n1", f"cf_b1_{k}", reorder=(k % 2 == 1))
+        # Partition lag peer away for one committed write so leader n1 holds non-default peer
+        # match_idx (>= 2) and non-default next_idx[lag] (== last_log_idx, strictly between 1 and
+        # last_log_idx + 1) immediately before do_crash("n1")!
+        lag = nodes[-1]
+        c.partition({lag}, set(nodes) - {lag})
+        ok_lag_w = c.do_client_write("n1", f"cf_lag_{k}")
+        c.drain(reorder=(k % 2 == 1))
         # Verify fenced write is rejected BEFORE acquiring an active lease
         pre_lease_fw_ok, _ = c.do_fenced_write("n1", f"fw_pre_{k}")
         c.do_start_lease("n1")
@@ -1132,6 +1191,7 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
             if ok10:
                 seq_exhaust_ok = False
         c.do_crash("n1")
+        c.heal()
         # Also crash follower n2 while holding an unexpired lease promise and uncompacted commit_idx > snap_idx
         c.do_crash("n2")
         c.tick(8)
@@ -1179,7 +1239,8 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
 
         distinct_terms = len({e["term"] for e in c.fenced_tokens})
         prog = (
-            (not pre_lease_fw_ok)
+            ok_lag_w
+            and (not pre_lease_fw_ok)
             and seq_exhaust_ok
             and ok1
             and ok2

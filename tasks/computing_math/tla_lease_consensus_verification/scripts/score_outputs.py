@@ -1870,6 +1870,37 @@ def evaluate_fixed_tla(
                 ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
+            # MaxDrift = 2 skew probe notifying granting followers of committed entries in both terms
+            # AND verifying n1's first lease activates at pc = 10 (catches fixed 4-tick margin under commit-notify policies!)
+            "attack_2f_drift2_skew_commit_notify": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 4}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 0}),
+                ("ConfirmLease", {"l": "n1"}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": 10}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("ConfirmLease", {"l": "n2"}),
+            ],
             # Bug 8 (5-node stale-leader AdvanceCommit): AdvanceCommit must require term-valid quorum evidence (term[q] = term[l])!
             "attack_8_five_node_stale_commit": [
                 ("BecomeCandidate", {"n": "n1"}),
@@ -1964,10 +1995,14 @@ def evaluate_fixed_tla(
         }
 
         setup_targets = {
+            "attack_2f_drift2_skew_commit_notify": 10,
             "attack_3_stale_snapshot": 11,
             "attack_5b_stale_lease_read_nonempty": 12,
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
+        }
+        setup_extra_preds = {
+            "attack_2f_drift2_skew_commit_notify": 'EvalHasActiveLease("n1")',
         }
         # Allow term-3 leader n2 in attack_8b to either replicate immediately (22->23) OR append a current-term
         # entry (no-op or client write) before replicating (22->100->23), so valid noop-before-replicate repairs
@@ -1991,6 +2026,10 @@ def evaluate_fixed_tla(
             disj = "\n".join(disj_lines)
             mod_name = f"Atk_{atk_name}"
             setup_pc = setup_targets.get(atk_name, len(atk_steps) - 1)
+            extra_pred = setup_extra_preds.get(atk_name)
+            setup_cond = (
+                f"~(atkPc = {setup_pc} /\\ {extra_pred})" if extra_pred else f"atkPc /= {setup_pc}"
+            )
             mod_src = (
                 f"---- MODULE {mod_name} ----\n"
                 "EXTENDS EvalFixed\n"
@@ -1999,7 +2038,7 @@ def evaluate_fixed_tla(
                 "AtkInit == EvalInit /\\ atkPc = 0\n"
                 "AtkNext ==\n" + disj + "\n"
                 "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
-                f"NotAtkSetupReached == atkPc /= {setup_pc}\n"
+                f"NotAtkSetupReached == {setup_cond}\n"
                 "====\n"
             )
             (wdir / f"{mod_name}.tla").write_text(mod_src, encoding="utf-8")
@@ -2012,7 +2051,11 @@ def evaluate_fixed_tla(
                 )
                 else '{"n1", "n2", "n3"}'
             )
-            if atk_name in ("attack_2d_drift2_skew", "attack_2e_drift2_skew_cbl"):
+            if atk_name in (
+                "attack_2d_drift2_skew",
+                "attack_2e_drift2_skew_cbl",
+                "attack_2f_drift2_skew_commit_notify",
+            ):
                 atk_time_cfg = "  MaxClock = 16\n  MaxDrift = 2\n  LeaseDur = 10\n"
             else:
                 atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"
@@ -2813,7 +2856,8 @@ def evaluate_tla_indinv(
             '    \\/ (regPc = 4  /\\ regPc\' = 5  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (regPc = 5  /\\ regPc\' = 6  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
             '    \\/ (regPc = 6  /\\ regPc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
-            '    \\/ (regPc = 7  /\\ regPc\' = 8  /\\ StartLeaseRound("n1") /\\ Next)\n'
+            '    \\/ (regPc = 7  /\\ regPc\' = 20 /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
+            '    \\/ (regPc \\in {7, 20} /\\ regPc\' = 8 /\\ StartLeaseRound("n1") /\\ Next)\n'
             '    \\/ (regPc = 8  /\\ regPc\' = 9  /\\ GrantLease("n2", "n1") /\\ Next)\n'
             '    \\/ (regPc = 9  /\\ regPc\' = 10 /\\ ConfirmLease("n1") /\\ Next)\n'
             '    \\/ (regPc = 10 /\\ regPc\' = 11 /\\ BecomeCandidate("n3") /\\ Next)\n'
@@ -2879,7 +2923,8 @@ def evaluate_tla_indinv(
             '    \\/ (reg5Pc = 5  /\\ reg5Pc\' = 6  /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
             '    \\/ (reg5Pc = 6  /\\ reg5Pc\' = 7  /\\ ReplicateEntry("n1", "n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 7  /\\ reg5Pc\' = 8  /\\ AdvanceCommit("n1", 1) /\\ Next)\n'
-            '    \\/ (reg5Pc = 8  /\\ reg5Pc\' = 9  /\\ StartLeaseRound("n1") /\\ Next)\n'
+            '    \\/ (reg5Pc = 8  /\\ reg5Pc\' = 30 /\\ ReplicateEntry("n1", "n2") /\\ Next)\n'
+            '    \\/ (reg5Pc \\in {8, 30} /\\ reg5Pc\' = 9 /\\ StartLeaseRound("n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 9  /\\ reg5Pc\' = 10 /\\ GrantLease("n2", "n1") /\\ Next)\n'
             '    \\/ (reg5Pc = 10 /\\ reg5Pc\' = 11 /\\ BecomeCandidate("n3") /\\ Next)\n'
             '    \\/ (reg5Pc = 11 /\\ reg5Pc\' = 12 /\\ HandleRequestVote("n4", "n3") /\\ Next)\n'
