@@ -1766,6 +1766,56 @@ def test_live_reference_and_negative_controls(tmp_path):
         for v in f.get("violations", [])
     ), json.dumps(d4_nn.get("sample_failures"), indent=2)
 
+    # 67. DeepReview #20 negative control: combining Control #62's commit-notify follower policy
+    # with Control #36's missing per-term fencing sequence limit MUST FAIL Gate 2 specifically
+    # on `attack_4b_fence_seq_exhaustion`!
+    cn_ov_dir = tmp_path / "commit_notify_fence_overflow"
+    shutil.copytree(cnotify_dir, cn_ov_dir)
+    cnov_tla = cn_ov_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cnov_orig = cnov_tla.read_text(encoding="utf-8")
+    cnov_new = cnov_orig.replace("    /\\ localFenceSeq[l] < 9\n", "", 1)
+    assert cnov_new != cnov_orig
+    cnov_tla.write_text(cnov_new, encoding="utf-8")
+    g2_cnov, d2_cnov = score_outputs.evaluate_fixed_tla(
+        cn_ov_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cnov
+    assert not d2_cnov["attack_4b_fence_seq_exhaustion"]["ok"]
+
+    # 68. DeepReview #20 negative control: combining Control #62's commit-notify follower policy
+    # with retaining old `leaseAcks` across `StartLeaseRound` MUST FAIL Gate 2 specifically
+    # on `attack_6b_stale_lease_acks_cbl`!
+    cn_acks_dir = tmp_path / "commit_notify_stale_acks"
+    shutil.copytree(cnotify_dir, cn_acks_dir)
+    cnak_tla = cn_acks_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cnak_new = cnov_orig.replace(
+        "leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]",
+        "leaseAcks' = [leaseAcks EXCEPT ![l] = @ \\cup {l}]",
+        1,
+    )
+    assert cnak_new != cnov_orig
+    cnak_tla.write_text(cnak_new, encoding="utf-8")
+    g2_cnak, d2_cnak = score_outputs.evaluate_fixed_tla(
+        cn_acks_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cnak
+    assert not d2_cnak["attack_6b_stale_lease_acks_cbl"]["ok"]
+
+    # 69. DeepReview #20 belt-and-suspenders negative control: combining Control #62's commit-notify
+    # follower policy with missing `CanVoteInTerm` in `BecomeCandidate` MUST FAIL Gate 2 specifically
+    # on `attack_9_follower_crash_lease_promise`!
+    cn_sv_dir = tmp_path / "commit_notify_selfvote_during_lease"
+    shutil.copytree(cnotify_dir, cn_sv_dir)
+    cnsv_tla = cn_sv_dir / "spec" / "LeaseRaftF_fixed.tla"
+    cnsv_new = cnov_orig.replace("        /\\ CanVoteInTerm(n, term[n] + 1, now)\n", "", 1)
+    assert cnsv_new != cnov_orig
+    cnsv_tla.write_text(cnsv_new, encoding="utf-8")
+    g2_cnsv, d2_cnsv = score_outputs.evaluate_fixed_tla(
+        cn_sv_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cnsv
+    assert not d2_cnsv["attack_9_follower_crash_lease_promise"]["ok"]
+
 
 def test_check_tla_interface_spec_syntax_variants():
     base_lines = [

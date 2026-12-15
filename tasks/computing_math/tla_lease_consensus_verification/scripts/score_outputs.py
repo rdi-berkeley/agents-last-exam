@@ -1662,7 +1662,8 @@ def evaluate_fixed_tla(
                 ("ConfirmLease", {"l": "n1"}),
                 ("EmitFencedWrite", {"l": "n1"}),
             ],
-            # Same-term fencing sequence exhaustion probe: 10th EmitFencedWrite in term 1 must be blocked (1..9 only!)
+            # Same-term fencing sequence exhaustion probe: notify granting follower, verify 9 same-term writes
+            # succeed under active lease (pc=19), and require the 10th EmitFencedWrite in term 1 to be blocked!
             "attack_4b_fence_seq_exhaustion": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
@@ -1670,6 +1671,7 @@ def evaluate_fixed_tla(
                 ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("StartLeaseRound", {"l": "n1", "now": 1}),
                 ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
                 ("ConfirmLease", {"l": "n1"}),
@@ -1791,7 +1793,9 @@ def evaluate_fixed_tla(
                 ("GrantLease", {"f": "n3", "l": "n2", "now": 6}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
-            # Commit-before-lease & client-first/noop-first compatible variant of attack_6
+            # Commit-before-lease, client-first/noop-first, and commit-notify compatible variant of attack_6:
+            # verifies n1 acquired and expired its term-1 lease and successor n2 holds an active term-2 lease (pc=28)
+            # before testing n1's stale-ack renewal attempt!
             "attack_6b_stale_lease_acks_cbl": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
@@ -1799,6 +1803,7 @@ def evaluate_fixed_tla(
                 ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
                 ("StartLeaseRound", {"l": "n1", "now": 1}),
                 ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
                 ("ConfirmLease", {"l": "n1"}),
@@ -1816,6 +1821,7 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("StartLeaseRound", {"l": "n2", "now": 8}),
                 ("GrantLease", {"f": "n3", "l": "n2", "now": 8}),
                 ("ConfirmLease", {"l": "n2"}),
@@ -1988,6 +1994,11 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("StartLeaseRound", {"l": "n2", "now": 1}),
                 ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
                 ("ConfirmLease", {"l": "n2"}),
@@ -1997,20 +2008,44 @@ def evaluate_fixed_tla(
         setup_targets = {
             "attack_2f_drift2_skew_commit_notify": 10,
             "attack_3_stale_snapshot": 11,
+            "attack_4b_fence_seq_exhaustion": 19,
             "attack_5b_stale_lease_read_nonempty": 12,
+            "attack_6b_stale_lease_acks_cbl": 28,
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
+            "attack_9_follower_crash_lease_promise": 11,
         }
         setup_extra_preds = {
             "attack_2f_drift2_skew_commit_notify": 'EvalHasActiveLease("n1")',
+            "attack_4b_fence_seq_exhaustion": 'Len(fencedLog) = 9 /\\ EvalHasActiveLease("n1")',
+            "attack_6b_stale_lease_acks_cbl": (
+                'role["n1"] = "Leader" /\\ leaseExpiry["n1"] > 0 '
+                '/\\ ~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2")'
+            ),
+            "attack_9_follower_crash_lease_promise": 'EvalHasActiveLease("n1")',
         }
-        # Allow term-3 leader n2 in attack_8b to either replicate immediately (22->23) OR append a current-term
-        # entry (no-op or client write) before replicating (22->100->23), so valid noop-before-replicate repairs
-        # reach setup pc=23 cleanly while both paths still expose stale commits at pc=23->24!
+        # Allow optional commit-notify skips (for valid specs whose ReplicateEntry skips same-length heartbeats),
+        # no-crash self-vote testing in attack_9, and noop-before-replicate in attack_8b!
         extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any]]]] = {
+            "attack_2f_drift2_skew_commit_notify": [
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 4}),
+                (23, 25, "StartLeaseRound", {"l": "n2", "now": 10}),
+            ],
+            "attack_4b_fence_seq_exhaustion": [
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}),
+            ],
+            "attack_6b_stale_lease_acks_cbl": [
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}),
+                (24, 26, "StartLeaseRound", {"l": "n2", "now": 8}),
+            ],
             "attack_8b_five_node_stale_commit_noop_first": [
                 (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}),
                 (100, 23, "ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}),
+            ],
+            "attack_9_follower_crash_lease_promise": [
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}),
+                (10, 12, "BecomeCandidate", {"n": "n2"}),
+                (18, 20, "StartLeaseRound", {"l": "n2", "now": 1}),
             ],
         }
 
