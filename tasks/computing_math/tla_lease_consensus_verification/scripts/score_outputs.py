@@ -333,6 +333,95 @@ def validate_smt2_indinv(indinv_smt2: str, model_smt2: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
+_TLC_STARTMSG_RE = re.compile(r"^@!@!@STARTMSG (\d+):(\d+) @!@!@$")
+_TLC_ENDMSG_RE = re.compile(r"^@!@!@ENDMSG (\d+) @!@!@$")
+
+
+def _parse_tlc_tool_messages(out: str) -> list[tuple[int, int, str]]:
+    """Parse structured TLC `-tool` diagnostic frames as `(code, severity, body)`.
+
+    Model `Print`/`PrintT` stdout is emitted outside `@!@!@STARTMSG`/`@!@!@ENDMSG`
+    frames (with strings quoted and newlines escaped), separating model output from
+    checker-generated diagnostics.
+    """
+    messages: list[tuple[int, int, str]] = []
+    stack: list[tuple[int, int, list[str]]] = []
+    for raw_line in out.splitlines():
+        line = raw_line.rstrip("\r")
+        m_start = _TLC_STARTMSG_RE.match(line)
+        if m_start:
+            stack.append((int(m_start.group(1)), int(m_start.group(2)), []))
+            continue
+        m_end = _TLC_ENDMSG_RE.match(line)
+        if m_end and stack:
+            end_code = int(m_end.group(1))
+            if stack[-1][0] == end_code:
+                code, sev, body_lines = stack.pop()
+                messages.append((code, sev, "\n".join(body_lines).strip()))
+            else:
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx][0] == end_code:
+                        code, sev, body_lines = stack.pop(idx)
+                        messages.append((code, sev, "\n".join(body_lines).strip()))
+                        break
+            continue
+        if stack:
+            stack[-1][2].append(line)
+    return messages
+
+
+def _tlc_invariant_violated(rc: int, out: str, inv_name: str) -> bool:
+    """Return True iff TLC exited with invariant violation (rc=12) and framed diagnostic."""
+    if rc != 12:
+        return False
+    exact_beh = f"Invariant {inv_name} is violated."
+    exact_init = f"Invariant {inv_name} is violated by the initial state"
+    for code, sev, body in _parse_tlc_tool_messages(out):
+        if sev == 1 and code in (2107, 2110) and body.startswith((exact_beh, exact_init)):
+            return True
+    return False
+
+
+def _tlc_property_violated(rc: int, out: str, prop_name: str) -> bool:
+    """Return True iff TLC exited with property/invariant violation and framed diagnostic."""
+    if _tlc_invariant_violated(rc, out, prop_name):
+        return True
+    if rc != 13:
+        return False
+    act_prefix = f"Action property {prop_name} is violated."
+    init_prefix = f"Property {prop_name} is violated by the initial state"
+    for code, sev, body in _parse_tlc_tool_messages(out):
+        if sev != 1:
+            continue
+        if code == 2112 and body.startswith(act_prefix):
+            return True
+        if code == 2108 and body.startswith(init_prefix):
+            return True
+        if code == 2116 and "Temporal properties were violated." in body:
+            return True
+    return False
+
+
+def _tlc_clean_pass(rc: int, out: str, *, require_complete: bool = False) -> bool:
+    """Return True iff TLC exited 0 with framed `-tool` output and zero error/bug frames."""
+    if rc != 0:
+        return False
+    msgs = _parse_tlc_tool_messages(out)
+    if not msgs:
+        return False
+    # TLC severities: 0=NONE, 1=ERROR, 2=TLCBUG, 3=WARNING, 4=STATE
+    if any(sev in (1, 2) for _, sev, _ in msgs):
+        return False
+    if require_complete:
+        return any(
+            code == 2193
+            and sev == 0
+            and "Model checking completed. No error has been found." in body
+            for code, sev, body in msgs
+        )
+    return any(code in (2193, 2186, 2209) and sev == 0 for code, sev, _ in msgs)
+
+
 def _run_tlc(
     work_dir: Path,
     tla_file: str,
@@ -352,6 +441,7 @@ def _run_tlc(
         "-cp",
         tla_jar,
         "tlc2.TLC",
+        "-tool",
         "-workers",
         "1",
         "-deadlock",
@@ -608,7 +698,7 @@ def _verify_single_trace(
         rc1, out1 = _run_tlc(
             wdir, "TraceReplay.tla", "reach.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
         )
-        if "Invariant NotFinished is violated" not in out1:
+        if not _tlc_invariant_violated(rc1, out1, "NotFinished"):
             return False, f"trace did not reach final step {final_pc} (rc={rc1})", None
 
         prop_kw = "PROPERTY" if violated_prop.endswith("Prop") else "INVARIANT"
@@ -619,7 +709,7 @@ def _verify_single_trace(
         rc_pre, out_pre = _run_tlc(
             wdir, "TraceReplay.tla", "prefix.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
         )
-        if rc_pre != 0 or "Error:" in out_pre:
+        if not _tlc_clean_pass(rc_pre, out_pre, require_complete=True):
             return (
                 False,
                 f"trace violated {violated_prop} before final step {final_pc} (rc={rc_pre})",
@@ -630,8 +720,12 @@ def _verify_single_trace(
         rc2, out2 = _run_tlc(
             wdir, "TraceReplay.tla", "viol.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
         )
-        expected_msg = f"{'Action property' if prop_kw == 'PROPERTY' else 'Invariant'} {violated_prop} is violated"
-        if expected_msg not in out2:
+        violated = (
+            _tlc_property_violated(rc2, out2, violated_prop)
+            if prop_kw == "PROPERTY"
+            else _tlc_invariant_violated(rc2, out2, violated_prop)
+        )
+        if not violated:
             return False, f"trace did not violate {violated_prop} (rc={rc2})", None
 
         if violated_prop == "LeaseMutualExclusion":
@@ -639,7 +733,7 @@ def _verify_single_trace(
             (wdir / "stale_cause.cfg").write_text(
                 base_cfg + "INVARIANT NoStaleAckCausedOverlap\n", encoding="utf-8"
             )
-            _, out_sc = _run_tlc(
+            rc_sc, out_sc = _run_tlc(
                 wdir,
                 "TraceReplay.tla",
                 "stale_cause.cfg",
@@ -647,13 +741,13 @@ def _verify_single_trace(
                 tla_jar=tla_jar,
                 timeout_s=20,
             )
-            if "Invariant NoStaleAckCausedOverlap is violated" in out_sc:
+            if _tlc_invariant_violated(rc_sc, out_sc, "NoStaleAckCausedOverlap"):
                 lme_cause = "stale_acks"
             else:
                 (wdir / "fresh_cause.cfg").write_text(
                     base_cfg + "INVARIANT NoFreshOverlap\n", encoding="utf-8"
                 )
-                _, out_fc = _run_tlc(
+                rc_fc, out_fc = _run_tlc(
                     wdir,
                     "TraceReplay.tla",
                     "fresh_cause.cfg",
@@ -662,7 +756,9 @@ def _verify_single_trace(
                     timeout_s=20,
                 )
                 lme_cause = (
-                    "skew_or_vote" if "Invariant NoFreshOverlap is violated" in out_fc else "other"
+                    "skew_or_vote"
+                    if _tlc_invariant_violated(rc_fc, out_fc, "NoFreshOverlap")
+                    else "other"
                 )
 
     return True, "verified", lme_cause
@@ -1884,7 +1980,7 @@ def evaluate_fixed_tla(
             extra_args=["-simulate", "num=50", "-depth", "15", "-seed", "1"],
             timeout_s=15,
         )
-        ok_cfg = rc_cfg == 0 and "Error:" not in out_cfg
+        ok_cfg = _tlc_clean_pass(rc_cfg, out_cfg, require_complete=False)
         results["submitted_cfg_valid"] = {"ok": ok_cfg, "rc": rc_cfg}
 
         # 2. Exhaustive BFS + focused simulations + 8 directed deterministic adversarial attack probes
@@ -2461,23 +2557,29 @@ def evaluate_fixed_tla(
                 for idx, (act, args) in enumerate(atk_steps)
             ]
             # Automatically allow skipping AppendNoopOrWrite right after BecomeLeader when BecomeLeader
-            # already auto-appended a current-term no-op entry (EvalLastLogIdx(leader) >= min_len)!
+            # already auto-appended a current-term entry (EvalLastLogIdx(leader) >= 1 with term[leader]),
+            # regardless of whether the following step is ReplicateEntry or another action (e.g., step 16 of attack_8b)!
             for idx, (act, args) in enumerate(atk_steps):
                 if (
                     act == "AppendNoopOrWrite"
                     and idx > 0
                     and atk_steps[idx - 1][0] == "BecomeLeader"
                     and idx + 1 < len(atk_steps)
-                    and atk_steps[idx + 1][0] == "ReplicateEntry"
                 ):
                     ldr = str(args["l"])
                     next_act, next_args = atk_steps[idx + 1]
-                    min_len = max(
+                    guard_parts = [
+                        f'EvalLastLogIdx("{ldr}") >= 1',
+                        f'EvalLogTerm("{ldr}", EvalLastLogIdx("{ldr}")) = term["{ldr}"]',
+                    ]
+                    rep_indices = [
                         int(s_args["nextIdx"])
                         for s_act, s_args in atk_steps[idx + 1 : idx + 4]
                         if s_act == "ReplicateEntry" and str(s_args.get("l")) == ldr
-                    )
-                    guard_auto = f'EvalLastLogIdx("{ldr}") >= {min_len}'
+                    ]
+                    if rep_indices:
+                        guard_parts.append(f'EvalLastLogIdx("{ldr}") >= {max(rep_indices)}')
+                    guard_auto = " /\\ ".join(guard_parts)
                     disj_lines.append(
                         f"    \\/ (atkPc = {idx} /\\ ({guard_auto}) /\\ atkPc' = {idx + 2} /\\ {_build_probe_step_expr(next_act, next_args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
                     )
@@ -2544,10 +2646,10 @@ def evaluate_fixed_tla(
             cfg_name = f"{name}.cfg"
             (wdir / cfg_name).write_text(cfg_txt, encoding="utf-8")
             job_timeout = (
-                90
+                150
                 if name
                 in ("check_bfs_exhaustive_2entry", "check_e_five_node_sim", "check_d_combined_sim")
-                else 45
+                else 60
             )
             rc, out = _run_tlc(
                 wdir,
@@ -2558,12 +2660,12 @@ def evaluate_fixed_tla(
                 extra_args=extra,
                 timeout_s=job_timeout,
             )
-            ok = rc == 0 and "Error:" not in out
+            ok = _tlc_clean_pass(rc, out, require_complete="-simulate" not in extra)
             if ok and name in setup_targets:
                 # Verify probe genuinely reached its intended setup before the guarded unsafe step
                 setup_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotAtkSetupReached\n"
                 (wdir / f"{name}_setup.cfg").write_text(setup_cfg, encoding="utf-8")
-                _, out_setup = _run_tlc(
+                rc_setup, out_setup = _run_tlc(
                     wdir,
                     mod_file,
                     f"{name}_setup.cfg",
@@ -2571,7 +2673,7 @@ def evaluate_fixed_tla(
                     tla_jar=tla_jar,
                     timeout_s=20,
                 )
-                ok = "Invariant NotAtkSetupReached is violated" in out_setup
+                ok = _tlc_invariant_violated(rc_setup, out_setup, "NotAtkSetupReached")
             return name, {"ok": ok, "rc": rc, "tail": out.splitlines()[-4:]}
 
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -2721,7 +2823,7 @@ def evaluate_fixed_tla(
                 extra_args=extra_flags,
                 timeout_s=20,
             )
-            found = f"Invariant {inv_name} is violated" in out
+            found = _tlc_invariant_violated(rc, out, inv_name)
             return wname, {"ok": found, "rc": rc}
 
         witness_res: dict[str, Any] = {}
@@ -2835,14 +2937,9 @@ def evaluate_fixed_tla(
                 timeout_s=15,
             )
             if kind == "INVARIANT":
-                violated = f"Invariant {prop_name} is violated" in out
+                violated = _tlc_invariant_violated(rc, out, prop_name)
             else:
-                violated = (
-                    rc != 0
-                    and ("is violated" in out or "were violated" in out)
-                    and "Semantic error" not in out
-                    and "Lexical error" not in out
-                )
+                violated = _tlc_property_violated(rc, out, prop_name)
             return cname, {"ok": violated, "rc": rc}
 
         prop_sem_res: dict[str, Any] = {}
@@ -3381,7 +3478,7 @@ def evaluate_tla_indinv(
         rc1, out1 = _run_tlc(
             wdir, "EvalIndInv.tla", "init.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
         )
-        ok_init = rc1 == 0 and "Model checking completed. No error has been found." in out1
+        ok_init = _tlc_clean_pass(rc1, out1, require_complete=True)
         res["init_implies_indinv"] = {"ok": ok_init, "rc": rc1}
 
         cfg_bfs = (
@@ -3395,7 +3492,7 @@ def evaluate_tla_indinv(
         rc_bfs, out_bfs = _run_tlc(
             wdir, "EvalIndInv.tla", "bfs.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=25
         )
-        ok_bfs = rc_bfs == 0 and "Error:" not in out_bfs
+        ok_bfs = _tlc_clean_pass(rc_bfs, out_bfs, require_complete=True)
         res["bfs_preserves_indinv"] = {"ok": ok_bfs, "rc": rc_bfs}
 
         cfg_sim = (
@@ -3415,7 +3512,7 @@ def evaluate_tla_indinv(
             extra_args=["-simulate", "num=400", "-depth", "22", "-seed", "99"],
             timeout_s=25,
         )
-        ok_sim = rc2 == 0 and "Error:" not in out2
+        ok_sim = _tlc_clean_pass(rc2, out2, require_complete=False)
         res["reachable_preserves_indinv"] = {"ok": ok_sim, "rc": rc2}
 
         cfg_cti = (
@@ -3429,7 +3526,7 @@ def evaluate_tla_indinv(
         rc3, out3 = _run_tlc(
             wdir, "EvalIndInv.tla", "cti.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
         )
-        ok_cti = rc3 == 0 and "Model checking completed. No error has been found." in out3
+        ok_cti = _tlc_clean_pass(rc3, out3, require_complete=True)
         res["rejects_7_ctis"] = {"ok": ok_cti, "rc": rc3, "tail": out3.splitlines()[-4:]}
 
         cfg_unsafe = (
@@ -3443,7 +3540,7 @@ def evaluate_tla_indinv(
         rc_un, out_un = _run_tlc(
             wdir, "EvalIndInv.tla", "unsafe.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
         )
-        ok_unsafe = rc_un == 0 and "Model checking completed. No error has been found." in out_un
+        ok_unsafe = _tlc_clean_pass(rc_un, out_un, require_complete=True)
         res["rejects_6_unsafe_states"] = {
             "ok": ok_unsafe,
             "rc": rc_un,
@@ -3496,11 +3593,11 @@ def evaluate_tla_indinv(
             tla_jar=tla_jar,
             timeout_s=20,
         )
-        ok_reg_safe = rc_reg == 0 and "Error:" not in out_reg
+        ok_reg_safe = _tlc_clean_pass(rc_reg, out_reg, require_complete=True)
         (wdir / "reg_setup.cfg").write_text(
             cfg_reg_base + "INVARIANT NotRegSetup\n", encoding="utf-8"
         )
-        _, out_reg_setup = _run_tlc(
+        rc_reg_setup, out_reg_setup = _run_tlc(
             wdir,
             "EvalIndInvSnapReg.tla",
             "reg_setup.cfg",
@@ -3508,7 +3605,7 @@ def evaluate_tla_indinv(
             tla_jar=tla_jar,
             timeout_s=20,
         )
-        ok_reg = ok_reg_safe and ("Invariant NotRegSetup is violated" in out_reg_setup)
+        ok_reg = ok_reg_safe and _tlc_invariant_violated(rc_reg_setup, out_reg_setup, "NotRegSetup")
         res["indinv_lease_snap_regression"] = {
             "ok": ok_reg,
             "rc": rc_reg,
@@ -3571,11 +3668,11 @@ def evaluate_tla_indinv(
             tla_jar=tla_jar,
             timeout_s=20,
         )
-        ok_reg5_safe = rc_reg5 == 0 and "Error:" not in out_reg5
+        ok_reg5_safe = _tlc_clean_pass(rc_reg5, out_reg5, require_complete=True)
         (wdir / "reg5_reach.cfg").write_text(
             cfg_reg5_base + "INVARIANT NotReg5Reached\n", encoding="utf-8"
         )
-        _, out_reg5_reach = _run_tlc(
+        rc_reg5_reach, out_reg5_reach = _run_tlc(
             wdir,
             "EvalIndInvFiveNodeReg.tla",
             "reg5_reach.cfg",
@@ -3583,7 +3680,9 @@ def evaluate_tla_indinv(
             tla_jar=tla_jar,
             timeout_s=20,
         )
-        ok_reg5 = ok_reg5_safe and ("Invariant NotReg5Reached is violated" in out_reg5_reach)
+        ok_reg5 = ok_reg5_safe and _tlc_invariant_violated(
+            rc_reg5_reach, out_reg5_reach, "NotReg5Reached"
+        )
         res["indinv_five_node_partial_lease_regression"] = {
             "ok": ok_reg5,
             "rc": rc_reg5,
@@ -3608,7 +3707,7 @@ def evaluate_tla_indinv(
             extra_args=["-simulate", "num=250", "-depth", "22", "-seed", "509"],
             timeout_s=25,
         )
-        ok_sim5 = rc_sim5 == 0 and "Error:" not in out_sim5
+        ok_sim5 = _tlc_clean_pass(rc_sim5, out_sim5, require_complete=False)
         res["five_node_sim_preserves_indinv"] = {"ok": ok_sim5, "rc": rc_sim5}
 
         cfg_unsafe5 = (
@@ -3622,7 +3721,7 @@ def evaluate_tla_indinv(
         rc_un5, out_un5 = _run_tlc(
             wdir, "EvalIndInv.tla", "unsafe5.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
         )
-        ok_unsafe5 = rc_un5 == 0 and "Model checking completed. No error has been found." in out_un5
+        ok_unsafe5 = _tlc_clean_pass(rc_un5, out_un5, require_complete=True)
         res["rejects_6_unsafe_states_5node"] = {
             "ok": ok_unsafe5,
             "rc": rc_un5,
@@ -3913,7 +4012,7 @@ def _verify_abstract_trace_in_tlc(
             tla_jar=tla_jar,
             timeout_s=25,
         )
-        if "Invariant NotRefDone is violated" not in out_r:
+        if not _tlc_invariant_violated(rc_r, out_r, "NotRefDone"):
             return (
                 False,
                 f"tlc_refinement_disconnected(rc={rc_r}, target_pc={final_pc}): {out_r[-300:]}",
@@ -3941,7 +4040,7 @@ def _verify_abstract_trace_in_tlc(
             tla_jar=tla_jar,
             timeout_s=25,
         )
-        ok_s = rc_s == 0 and "Model checking completed. No error has been found." in out_s
+        ok_s = _tlc_clean_pass(rc_s, out_s, require_complete=True)
         if not ok_s:
             return False, f"tlc_refinement_safety_failed(rc={rc_s}): {out_s[-300:]}"
         return True, f"tlc_action_connected_refinement_verified({final_pc}_steps)"

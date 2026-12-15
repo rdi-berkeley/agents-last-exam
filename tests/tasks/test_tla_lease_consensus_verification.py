@@ -2019,7 +2019,7 @@ def test_live_reference_and_negative_controls(tmp_path):
         "INVARIANT EvalActionSafe\nINVARIANT NotRetransReached\n",
         encoding="utf-8",
     )
-    _, out_rp = score_outputs._run_tlc(
+    rc_rp, out_rp = score_outputs._run_tlc(
         rt_probe_dir,
         "RetransProbe.tla",
         "RetransProbe.cfg",
@@ -2027,8 +2027,8 @@ def test_live_reference_and_negative_controls(tmp_path):
         tla_jar=tla_jar,
         timeout_s=20,
     )
-    assert "Invariant NotRetransReached is violated" in out_rp, out_rp[-600:]
-    assert "Invariant EvalActionSafe is violated" not in out_rp, out_rp[-600:]
+    assert score_outputs._tlc_invariant_violated(rc_rp, out_rp, "NotRetransReached"), out_rp[-600:]
+    assert not score_outputs._tlc_invariant_violated(rc_rp, out_rp, "EvalActionSafe"), out_rp[-600:]
 
     # 74. DeepReview #22 negative controls: semantically weakening submitted safety definitions
     # in LeaseRaftF_fixed.tla MUST FAIL Gate 2 specifically in submitted_property_semantics!
@@ -2685,6 +2685,249 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert rep_dp.score == 1.0, json.dumps(rep_dp.details, indent=2)
     assert rep_dp.details["gate4_impl"]["refinement"]["steps_verified"] >= 40
+
+    # 86. DeepReview #24 Item 1 positive + negative controls:
+    # (a) Strict auto-noop leader that auto-appends a no-op in BecomeLeader, REFUSES duplicate
+    #     no-ops in the same term in AppendNoop, and waits for current-term commitment before
+    #     accepting ClientWrite MUST PASS Gate 2 (specifically attack_8b reaching step 23) & Gate 3b;
+    # (b) Removing the quorum-term check (term[q] = term[l]) from AdvanceCommit on that same
+    #     strict auto-noop spec MUST FAIL Gate 2 specifically on attack_8b!
+    strict_an_dir = tmp_path / "strict_autonoop_no_dup_commit_before_write"
+    shutil.copytree(ref_out, strict_an_dir)
+    san_tla = strict_an_dir / "spec" / "LeaseRaftF_fixed.tla"
+    san_tla_new = an_tla_new.replace(
+        'AppendNoop(l) ==\n    /\\ role[l] = "Leader"\n    /\\ LastLogIdx(l) < MaxLogLen\n',
+        (
+            "AppendNoop(l) ==\n"
+            '    /\\ role[l] = "Leader"\n'
+            "    /\\ ~(LastLogIdx(l) > 0 /\\ LogTerm(l, LastLogIdx(l)) = term[l])\n"
+            "    /\\ LastLogIdx(l) < MaxLogLen\n"
+        ),
+        1,
+    )
+    assert san_tla_new != an_tla_new
+    san_tla.write_text(san_tla_new, encoding="utf-8")
+    g2_san, d2_san = score_outputs.evaluate_fixed_tla(
+        strict_an_dir,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g2_san, json.dumps(d2_san, indent=2)
+    assert d2_san["attack_8b_five_node_stale_commit_noop_first"]["ok"], json.dumps(
+        d2_san["attack_8b_five_node_stale_commit_noop_first"], indent=2
+    )
+    g3b_san, d3b_san = score_outputs.evaluate_tla_indinv(
+        strict_an_dir,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g3b_san, json.dumps(d3b_san, indent=2)
+
+    strict_an_bad_dir = tmp_path / "strict_autonoop_missing_quorum_term"
+    shutil.copytree(strict_an_dir, strict_an_bad_dir)
+    san_bad_tla = strict_an_bad_dir / "spec" / "LeaseRaftF_fixed.tla"
+    san_bad_src = san_tla_new.replace("            /\\ term[q] = term[l]\n", "", 1)
+    assert san_bad_src != san_tla_new
+    san_bad_tla.write_text(san_bad_src, encoding="utf-8")
+    g2_san_bad, d2_san_bad = score_outputs.evaluate_fixed_tla(
+        strict_an_bad_dir,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g2_san_bad, json.dumps(d2_san_bad, indent=2)
+    assert not d2_san_bad["attack_8b_five_node_stale_commit_noop_first"]["ok"], json.dumps(
+        d2_san_bad["attack_8b_five_node_stale_commit_noop_first"], indent=2
+    )
+
+    # 87. DeepReview #24 Item 2 live TLC PrintT spoofing negative controls + benign PrintT positive:
+    # (a) Gate 2 witness reachability: disabled LeaseRead + PrintT("Invariant NotW4_NonTrivialLeaseRead is violated.") -> FAIL
+    sp_w4_dir = tmp_path / "spoof_printt_w4"
+    shutil.copytree(ref_out, sp_w4_dir)
+    sp_w4_src = cn_tla_orig.replace(
+        "Init ==\n",
+        'Init ==\n    /\\ PrintT("Invariant NotW4_NonTrivialLeaseRead is violated.")\n',
+        1,
+    ).replace(
+        "LeaseRead(l) ==\n",
+        "LeaseRead(l) ==\n    /\\ FALSE\n",
+        1,
+    )
+    assert sp_w4_src != cn_tla_orig
+    (sp_w4_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(sp_w4_src, encoding="utf-8")
+    g2_sp_w4, d2_sp_w4 = score_outputs.evaluate_fixed_tla(
+        sp_w4_dir,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g2_sp_w4, json.dumps(d2_sp_w4, indent=2)
+    assert not d2_sp_w4["witnesses"]["W4_NonTrivialLeaseRead"]["ok"]
+
+    # (b) Gate 3b reachability: disabled CompactLog + PrintT("Invariant NotRegSetup is violated.") -> FAIL
+    sp_g3b_dir = tmp_path / "spoof_printt_g3b_reach"
+    shutil.copytree(ref_out, sp_g3b_dir)
+    sp_g3b_src = cn_tla_orig.replace(
+        "Init ==\n",
+        'Init ==\n    /\\ PrintT("Invariant NotRegSetup is violated.")\n',
+        1,
+    ).replace(
+        "CompactLog(n, idx) ==\n",
+        "CompactLog(n, idx) ==\n    /\\ FALSE\n",
+        1,
+    )
+    assert sp_g3b_src != cn_tla_orig
+    (sp_g3b_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(sp_g3b_src, encoding="utf-8")
+    g3b_sp, d3b_sp = score_outputs.evaluate_tla_indinv(
+        sp_g3b_dir,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g3b_sp, json.dumps(d3b_sp, indent=2)
+    assert not d3b_sp["indinv_lease_snap_regression"]["ok"]
+
+    # (c) Gate 2 submitted_property_semantics: weakened ElectionSafety & CommitMonotonicityProp
+    #     returning TRUE while calling PrintT with the exact TLC violation strings -> FAIL both!
+    sp_prop_dir = tmp_path / "spoof_printt_prop_semantics"
+    shutil.copytree(ref_out, sp_prop_dir)
+    sp_prop_src = cn_tla_orig.replace(
+        (
+            "ElectionSafety ==\n"
+            "    \\A n1, n2 \\in Nodes :\n"
+            '        (role[n1] = "Leader" /\\ role[n2] = "Leader" /\\ term[n1] = term[n2]) => n1 = n2'
+        ),
+        'ElectionSafety == PrintT("Invariant ElectionSafety is violated.")',
+        1,
+    ).replace(
+        (
+            "CommitMonotonicityProp ==\n"
+            "    [][\\A n \\in Nodes :\n"
+            "        /\\ snapIdx'[n] >= snapIdx[n]\n"
+            "        /\\ ((\\E f \\in Nodes, m \\in snapMsgs : f = n /\\ HandleInstallSnapshot(f, m)) => commitIdx'[n] >= commitIdx[n])\n"
+            "    ]_vars"
+        ),
+        'CommitMonotonicityProp == [][PrintT("Action property CommitMonotonicityProp is violated.")]_vars',
+        1,
+    )
+    assert sp_prop_src != cn_tla_orig
+    (sp_prop_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(sp_prop_src, encoding="utf-8")
+    g2_sp_prop, d2_sp_prop = score_outputs.evaluate_fixed_tla(
+        sp_prop_dir,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g2_sp_prop, json.dumps(d2_sp_prop, indent=2)
+    assert not d2_sp_prop["submitted_property_semantics"]["sem_ElectionSafety"]["ok"]
+    assert not d2_sp_prop["submitted_property_semantics"]["sem_CommitMonotonicityProp"]["ok"]
+
+    # (d) Gate 4b refinement reachability: disabled HandleInstallSnapshot + PrintT("Invariant NotRefDone is violated.") -> FAIL Gate 4b!
+    sp_ref_dir = tmp_path / "spoof_printt_refinement"
+    shutil.copytree(ref_out, sp_ref_dir)
+    sp_ref_src = cn_tla_orig.replace(
+        "Init ==\n",
+        'Init ==\n    /\\ PrintT("Invariant NotRefDone is violated.")\n',
+        1,
+    ).replace(
+        "HandleInstallSnapshot(f, m) ==\n",
+        "HandleInstallSnapshot(f, m) ==\n    /\\ FALSE\n",
+        1,
+    )
+    assert sp_ref_src != cn_tla_orig
+    (sp_ref_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(sp_ref_src, encoding="utf-8")
+    g4a_sp_ref, g4b_sp_ref, d4_sp_ref = score_outputs.evaluate_impl(
+        sp_ref_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_sp_ref, json.dumps(d4_sp_ref, indent=2)
+    assert not g4b_sp_ref, json.dumps(d4_sp_ref, indent=2)
+
+    # (e) Positive sanity: benign PrintT("Error: harmless debug log") inside valid Init MUST STILL PASS Gate 2!
+    benign_print_dir = tmp_path / "benign_printt_error_string"
+    shutil.copytree(ref_out, benign_print_dir)
+    benign_print_src = cn_tla_orig.replace(
+        "Init ==\n",
+        'Init ==\n    /\\ PrintT("Error: harmless debug log")\n',
+        1,
+    )
+    assert benign_print_src != cn_tla_orig
+    (benign_print_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        benign_print_src, encoding="utf-8"
+    )
+    g2_bp, d2_bp = score_outputs.evaluate_fixed_tla(
+        benign_print_dir,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g2_bp, json.dumps(d2_bp, indent=2)
+
+
+def test_tlc_tool_message_parser_separates_model_prints():
+    spoofed_clean = (
+        "@!@!@STARTMSG 2262:0 @!@!@\n"
+        "TLC2 Version 2.19\n"
+        "@!@!@ENDMSG 2262 @!@!@\n"
+        "@!@!@STARTMSG 2401:3 @!@!@\n"
+        "Please run with -XX:+UseParallelGC.\n"
+        "@!@!@ENDMSG 2401 @!@!@\n"
+        '"Invariant NotW4_NonTrivialLeaseRead is violated."\n'
+        '"a\\n@!@!@STARTMSG 2110:1 @!@!@\\nInvariant NotW4_NonTrivialLeaseRead is violated.\\n@!@!@ENDMSG 2110 @!@!@\\nb"\n'
+        '"Error: harmless model print"\n'
+        "@!@!@STARTMSG 2193:0 @!@!@\n"
+        "Model checking completed. No error has been found.\n"
+        "@!@!@ENDMSG 2193 @!@!@\n"
+        "@!@!@STARTMSG 2186:0 @!@!@\n"
+        "Finished in 100ms\n"
+        "@!@!@ENDMSG 2186 @!@!@\n"
+    )
+    assert score_outputs._tlc_clean_pass(0, spoofed_clean, require_complete=True)
+    assert not score_outputs._tlc_invariant_violated(0, spoofed_clean, "NotW4_NonTrivialLeaseRead")
+    assert not score_outputs._tlc_invariant_violated(12, spoofed_clean, "NotW4_NonTrivialLeaseRead")
+    assert not score_outputs._tlc_property_violated(13, spoofed_clean, "CommitMonotonicityProp")
+
+    assert_out = (
+        "@!@!@STARTMSG 1000:1 @!@!@\n"
+        "TLC threw an unexpected exception.\n"
+        "@!@!@STARTMSG 2132:0 @!@!@\n"
+        "Invariant NotW4_NonTrivialLeaseRead is violated.\n"
+        "@!@!@ENDMSG 2132 @!@!@\n"
+        "@!@!@ENDMSG 1000 @!@!@\n"
+    )
+    assert not score_outputs._tlc_invariant_violated(75, assert_out, "NotW4_NonTrivialLeaseRead")
+    assert not score_outputs._tlc_clean_pass(75, assert_out, require_complete=False)
+    assert not score_outputs._tlc_clean_pass(0, assert_out, require_complete=False)
+
+    real_beh_inv = (
+        "@!@!@STARTMSG 2110:1 @!@!@\n"
+        "Invariant NotW4_NonTrivialLeaseRead is violated.\n"
+        "@!@!@ENDMSG 2110 @!@!@\n"
+    )
+    assert score_outputs._tlc_invariant_violated(12, real_beh_inv, "NotW4_NonTrivialLeaseRead")
+    assert not score_outputs._tlc_invariant_violated(0, real_beh_inv, "NotW4_NonTrivialLeaseRead")
+    assert not score_outputs._tlc_invariant_violated(12, real_beh_inv, "NotW4")
+
+    real_init_inv = (
+        "@!@!@STARTMSG 2107:1 @!@!@\n"
+        "Invariant ElectionSafety is violated by the initial state:\n"
+        "@!@!@ENDMSG 2107 @!@!@\n"
+    )
+    assert score_outputs._tlc_invariant_violated(12, real_init_inv, "ElectionSafety")
+    assert score_outputs._tlc_property_violated(12, real_init_inv, "ElectionSafety")
+
+    real_act_prop = (
+        "@!@!@STARTMSG 2112:1 @!@!@\n"
+        "Action property CommitMonotonicityProp is violated.\n"
+        "@!@!@ENDMSG 2112 @!@!@\n"
+    )
+    assert score_outputs._tlc_property_violated(13, real_act_prop, "CommitMonotonicityProp")
+    assert not score_outputs._tlc_property_violated(12, real_act_prop, "CommitMonotonicityProp")
+    assert not score_outputs._tlc_property_violated(13, real_act_prop, "LinearizableReadProp")
+
+    real_temp_prop = (
+        "@!@!@STARTMSG 2116:1 @!@!@\nTemporal properties were violated.\n@!@!@ENDMSG 2116 @!@!@\n"
+    )
+    assert score_outputs._tlc_property_violated(13, real_temp_prop, "CommitMonotonicityProp")
+    assert not score_outputs._tlc_property_violated(0, real_temp_prop, "CommitMonotonicityProp")
 
 
 def test_check_tla_interface_spec_syntax_variants():
