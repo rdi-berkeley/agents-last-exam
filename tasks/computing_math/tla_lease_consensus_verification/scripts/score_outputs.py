@@ -377,16 +377,16 @@ def _build_step_expr(action: str, args: dict[str, Any]) -> str:
         )
     if action == "StartLeaseRound":
         l = _tla_val(args["l"])
-        now = int(args["now"])
-        return f"(/\\ StartLeaseRound({l}) /\\ leaseReqStart'[{l}] = {now})"
+        now_expr = "realTime" if args["now"] == "realTime" else str(int(args["now"]))
+        return f"(/\\ StartLeaseRound({l}) /\\ leaseReqStart'[{l}] = {now_expr})"
     if action == "GrantLease":
         f = _tla_val(args["f"])
         l = _tla_val(args["l"])
-        now = int(args["now"])
+        now_expr = "realTime" if args["now"] == "realTime" else str(int(args["now"]))
         return (
             f"(/\\ GrantLease({f}, {l}) "
-            f"/\\ {now} \\in ClockReadings "
-            f"/\\ leasePromiseUntil'[{f}] = Max(leasePromiseUntil[{f}], {now} + LeaseDur))"
+            f"/\\ {now_expr} \\in ClockReadings "
+            f"/\\ leasePromiseUntil'[{f}] = Max(leasePromiseUntil[{f}], {now_expr} + LeaseDur))"
         )
     if action == "ConfirmLease":
         return f"ConfirmLease({_tla_val(args['l'])})"
@@ -1132,7 +1132,21 @@ StepFenceContract ==
     /\ (\A n \in Nodes :
         term'[n] = term[n] => localFenceSeq'[n] >= localFenceSeq[n])
 
-StepContractOK == StepCommitContract /\ StepReadContract /\ StepFenceContract
+StepSnapshotContract ==
+    \A m \in (snapMsgs' \ snapMsgs) :
+        \E l \in Nodes :
+            /\ role[l] = "Leader"
+            /\ m.term = term[l]
+            /\ snapIdx'[l] > snapIdx[l]
+            /\ m.lastIdx = snapIdx'[l]
+            /\ m.lastTerm = snapTerm'[l]
+            /\ m.lastVal = snapVal'[l]
+
+StepContractOK ==
+    /\ StepCommitContract
+    /\ StepSnapshotContract
+    /\ StepReadContract
+    /\ StepFenceContract
 
 EvalInit == Init /\ evalActionBad = FALSE
 EvalNext == Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK)
@@ -1372,6 +1386,7 @@ FWNext ==
     \/ (fwPc = 8  /\ fwPc' = 9  /\ ConfirmLease("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 9  /\ fwPc' = 10 /\ EmitFencedWrite("n1") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc \in 10..17 /\ fwPc' = fwPc + 1 /\ TickClock /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
+    \/ (fwPc = 18 /\ realTime < MaxClock /\ fwPc' = 18 /\ TickClock /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 18 /\ fwPc' = 19 /\ BecomeCandidate("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 19 /\ fwPc' = 20 /\ HandleRequestVote("n3", "n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
     \/ (fwPc = 20 /\ fwPc' = 21 /\ BecomeLeader("n2") /\ Next /\ evalActionBad' = (evalActionBad \/ ~StepContractOK))
@@ -1822,10 +1837,10 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
-                ("StartLeaseRound", {"l": "n2", "now": 8}),
-                ("GrantLease", {"f": "n3", "l": "n2", "now": 8}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n2"}),
-                ("StartLeaseRound", {"l": "n1", "now": 8}),
+                ("StartLeaseRound", {"l": "n1", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
             # MaxDrift = 2 lease-skew probes (distinguish 4*MaxDrift scaling from a hardcoded 4-tick margin!)
@@ -2003,6 +2018,21 @@ def evaluate_fixed_tla(
                 ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
+            # Bug 10 (Direct leader-only snapshot publication): Follower n2 AND Candidate n3 compacting
+            # committed index 1 must succeed locally while leaving snapMsgs completely unchanged!
+            "attack_10_nonleader_snapshot_publish": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
+                ("CompactLog", {"n": "n2", "idx": 1}),
+                ("BecomeCandidate", {"n": "n3"}),
+                ("CompactLog", {"n": "n3", "idx": 1}),
+            ],
         }
 
         setup_targets = {
@@ -2014,49 +2044,56 @@ def evaluate_fixed_tla(
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
             "attack_9_follower_crash_lease_promise": 11,
+            "attack_10_nonleader_snapshot_publish": 11,
         }
         setup_extra_preds = {
             "attack_2f_drift2_skew_commit_notify": 'EvalHasActiveLease("n1")',
             "attack_4b_fence_seq_exhaustion": 'Len(fencedLog) = 9 /\\ EvalHasActiveLease("n1")',
             "attack_6b_stale_lease_acks_cbl": (
-                'role["n1"] = "Leader" /\\ leaseExpiry["n1"] > 0 '
-                '/\\ ~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2")'
+                'atkFirstLeaseActive /\\ ~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2")'
             ),
             "attack_9_follower_crash_lease_promise": 'EvalHasActiveLease("n1")',
+            "attack_10_nonleader_snapshot_publish": (
+                'snapIdx["n2"] = 1 /\\ snapIdx["n3"] = 1 /\\ snapMsgs = {}'
+            ),
         }
         # Allow optional commit-notify skips (for valid specs whose ReplicateEntry skips same-length heartbeats),
+        # bounded election retry ticks in attack_6b (for strict conservative voters like now - 2*MaxDrift > 7),
         # no-crash self-vote testing in attack_9, and noop-before-replicate in attack_8b!
-        extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any]]]] = {
+        extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any], str | None]]] = {
             "attack_2f_drift2_skew_commit_notify": [
-                (6, 8, "StartLeaseRound", {"l": "n1", "now": 4}),
-                (23, 25, "StartLeaseRound", {"l": "n2", "now": 10}),
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 4}, None),
+                (23, 25, "StartLeaseRound", {"l": "n2", "now": 10}, None),
             ],
             "attack_4b_fence_seq_exhaustion": [
-                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}),
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}, None),
             ],
             "attack_6b_stale_lease_acks_cbl": [
-                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}),
-                (24, 26, "StartLeaseRound", {"l": "n2", "now": 8}),
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}, None),
+                (17, 17, "TickClock", {}, "realTime < 12"),
+                (24, 26, "StartLeaseRound", {"l": "n2", "now": "realTime"}, None),
             ],
             "attack_8b_five_node_stale_commit_noop_first": [
-                (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}),
-                (100, 23, "ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}),
+                (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}, None),
+                (100, 23, "ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}, None),
             ],
             "attack_9_follower_crash_lease_promise": [
-                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}),
-                (10, 12, "BecomeCandidate", {"n": "n2"}),
-                (18, 20, "StartLeaseRound", {"l": "n2", "now": 1}),
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}, None),
+                (10, 12, "BecomeCandidate", {"n": "n2"}, None),
+                (18, 20, "StartLeaseRound", {"l": "n2", "now": 1}, None),
             ],
         }
 
         for atk_name, atk_steps in attack_defs.items():
+            ghost_upd = 'atkFirstLeaseActive\' = (atkFirstLeaseActive \\/ EvalHasActiveLease("n1"))'
             disj_lines = [
-                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
                 for idx, (act, args) in enumerate(atk_steps)
             ]
-            for src_pc, dst_pc, act, args in extra_attack_branches.get(atk_name, []):
+            for src_pc, dst_pc, act, args, guard in extra_attack_branches.get(atk_name, []):
+                guard_clause = f" /\\ ({guard})" if guard else ""
                 disj_lines.append(
-                    f"    \\/ (atkPc = {src_pc} /\\ atkPc' = {dst_pc} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK))"
+                    f"    \\/ (atkPc = {src_pc}{guard_clause} /\\ atkPc' = {dst_pc} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
                 )
             disj = "\n".join(disj_lines)
             mod_name = f"Atk_{atk_name}"
@@ -2068,9 +2105,9 @@ def evaluate_fixed_tla(
             mod_src = (
                 f"---- MODULE {mod_name} ----\n"
                 "EXTENDS EvalFixed\n"
-                "VARIABLE atkPc\n"
-                "atkVars == <<evalVars, atkPc>>\n"
-                "AtkInit == EvalInit /\\ atkPc = 0\n"
+                "VARIABLES atkPc, atkFirstLeaseActive\n"
+                "atkVars == <<evalVars, atkPc, atkFirstLeaseActive>>\n"
+                "AtkInit == EvalInit /\\ atkPc = 0 /\\ atkFirstLeaseActive = FALSE\n"
                 "AtkNext ==\n" + disj + "\n"
                 "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
                 f"NotAtkSetupReached == {setup_cond}\n"
@@ -2092,6 +2129,8 @@ def evaluate_fixed_tla(
                 "attack_2f_drift2_skew_commit_notify",
             ):
                 atk_time_cfg = "  MaxClock = 16\n  MaxDrift = 2\n  LeaseDur = 10\n"
+            elif atk_name == "attack_6b_stale_lease_acks_cbl":
+                atk_time_cfg = "  MaxClock = 14\n  MaxDrift = 1\n  LeaseDur = 6\n"
             else:
                 atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"
             atk_max_log = 3 if atk_name == "attack_8b_five_node_stale_commit_noop_first" else 2
@@ -2199,7 +2238,7 @@ def evaluate_fixed_tla(
                 "W6_MultiTermFencingWrites",
                 "EvalFenceWitness.tla",
                 "NotW6_MultiTermFencingWrites",
-                "MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n  MaxFenceWrites = 2\n  MaxReads = 0\n",
+                "MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 12\n  MaxDrift = 1\n  LeaseDur = 6\n  MaxFenceWrites = 2\n  MaxReads = 0\n",
                 "",
                 [],
                 False,

@@ -415,10 +415,18 @@ class AdversarialCluster:
 
     def do_compact(self, nid: str, idx: int) -> bool:
         n = self.nodes[nid]
+        role_before = n.role
         pc, ps = n.commit_idx, n.snap_idx
         ok, out = n.call("compact_log", idx, self.local_clock(nid))
         self._update_commits(nid, pc, ps)
-        if ok and n.role == "Leader":
+        if role_before != "Leader":
+            snap_out = [m for m in (out or []) if m.get("type") == "InstallSnapshot"]
+            if snap_out:
+                self.violations.append(
+                    f"NonLeaderSnapshotPublish: {nid} (role={role_before}) emitted "
+                    f"{len(snap_out)} InstallSnapshot RPC(s) on compact_log({idx})"
+                )
+        if ok and role_before == "Leader":
             sm = {
                 "term": n.term,
                 "lastIdx": n.snap_idx,
@@ -963,13 +971,19 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         c.drain()
         c.enqueue(c.nodes["n1"].call("send_replicate", lag, c.local_clock("n1")))
         c.drain()
-        prog = (
-            ok_c1
-            and ok_c4
-            and c.nodes["n2"].commit_idx >= compact_idx + 1
+        lag_caught_up = (
+            c.nodes["n2"].commit_idx >= compact_idx + 1
             and c.nodes[lag].snap_idx >= compact_idx
             and c.nodes[lag].commit_idx >= compact_idx + 1
         )
+        # Directly verify leader-only InstallSnapshot publication on BOTH Follower and Candidate compaction!
+        ok_fol_c = c.do_compact("n2", c.nodes["n2"].commit_idx)
+        c.partition({lag}, set(nodes) - {lag})
+        c.do_start_election(lag)
+        c.in_flight.clear()
+        lag_is_cand = c.nodes[lag].role == "Candidate"
+        ok_cand_c = c.do_compact(lag, c.nodes[lag].commit_idx)
+        prog = ok_c1 and ok_c4 and lag_caught_up and ok_fol_c and lag_is_cand and ok_cand_c
         results.append(
             {
                 "name": f"snapshot_race_{k}",

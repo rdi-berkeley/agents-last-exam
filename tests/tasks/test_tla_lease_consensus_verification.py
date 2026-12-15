@@ -1816,6 +1816,127 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g2_cnsv
     assert not d2_cnsv["attack_9_follower_crash_lease_promise"]["ok"]
 
+    # 70. DeepReview #21 positive control: a strict safe voter requiring
+    # `now - 2 * MaxDrift > leasePromiseUntil` (cannot vote at rt=8 when promise ends at 7 and drift=1)
+    # MUST PASS ALL SIX GATES (score == 1.0, including attack_6b bounded retries & W6)!
+    strict_voter_dir = tmp_path / "strict_voter_2drift_gt"
+    shutil.copytree(ref_out, strict_voter_dir)
+    sv_tla = strict_voter_dir / "spec" / "LeaseRaftF_fixed.tla"
+    sv_tla_new = cn_tla_orig.replace(
+        "now >= leasePromiseUntil[n]",
+        "now - 2 * MaxDrift > leasePromiseUntil[n]",
+    ).replace(
+        "now >= leasePromiseUntil[f]",
+        "now - 2 * MaxDrift > leasePromiseUntil[f]",
+    )
+    assert sv_tla_new != cn_tla_orig
+    sv_tla.write_text(sv_tla_new, encoding="utf-8")
+    sv_py = strict_voter_dir / "impl" / "leaseraft_node.py"
+    sv_py_new = cn_py_orig.replace(
+        "local_now >= self.lease_promise_until",
+        "local_now - 2 * self.max_drift > self.lease_promise_until",
+    ).replace(
+        "local_now < self.lease_promise_until",
+        "local_now - 2 * self.max_drift <= self.lease_promise_until",
+    )
+    assert sv_py_new != cn_py_orig
+    sv_py.write_text(sv_py_new, encoding="utf-8")
+    rep_sv = score_outputs.evaluate_submission_dir(
+        strict_voter_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert rep_sv.gate2_fixed_tla, json.dumps(rep_sv.details.get("gate2_fixed_tla"), indent=2)
+    assert rep_sv.gate3b_tla_indinv, json.dumps(rep_sv.details.get("gate3b_tla_indinv"), indent=2)
+    assert rep_sv.gate4a_impl_sim, json.dumps(rep_sv.details.get("gate4a_impl_sim"), indent=2)
+    assert rep_sv.gate4b_refinement, json.dumps(rep_sv.details.get("gate4b_refinement"), indent=2)
+    assert rep_sv.score == 1.0
+
+    # 71. DeepReview #21 positive control: a valid spec that clears expired `leaseExpiry` timestamps
+    # back to -1 inside `TickClock` MUST PASS Gate 2 (including attack_6b) and Gate 3b!
+    clear_exp_dir = tmp_path / "clear_expired_lease_expiry"
+    shutil.copytree(ref_out, clear_exp_dir)
+    ce_exp_tla = clear_exp_dir / "spec" / "LeaseRaftF_fixed.tla"
+    ce_exp_new = cn_tla_orig.replace(
+        "TickClock ==\n"
+        "    /\\ realTime < MaxClock\n"
+        "    /\\ realTime' = realTime + 1\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   leaseReqStart, leaseAcks, leaseExpiry, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>",
+        "TickClock ==\n"
+        "    /\\ realTime < MaxClock\n"
+        "    /\\ realTime' = realTime + 1\n"
+        "    /\\ leaseExpiry' = [n \\in Nodes |->\n"
+        "            IF leaseExpiry[n] >= 0 /\\ (realTime + 1 - MaxDrift) >= leaseExpiry[n]\n"
+        "            THEN -1 ELSE leaseExpiry[n]]\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   leaseReqStart, leaseAcks, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>",
+        1,
+    )
+    assert ce_exp_new != cn_tla_orig
+    ce_exp_tla.write_text(ce_exp_new, encoding="utf-8")
+    g2_ce_exp, d2_ce_exp = score_outputs.evaluate_fixed_tla(
+        clear_exp_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_ce_exp, json.dumps(d2_ce_exp, indent=2)
+    assert d2_ce_exp["attack_6b_stale_lease_acks_cbl"]["ok"]
+    g3b_ce_exp, d3b_ce_exp = score_outputs.evaluate_tla_indinv(
+        clear_exp_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g3b_ce_exp, json.dumps(d3b_ce_exp, indent=2)
+
+    # 72. DeepReview #21 negative controls: direct leader-only snapshot publication enforcement
+    # in BOTH Gate 2 (independent of Gate 3b IndInv) AND Gate 4a for BOTH Candidate and Follower!
+    for role_tag, tla_roles, py_roles in [
+        ("cand", '{"Leader", "Candidate"}', '("Leader", "Candidate")'),
+        ("fol", '{"Leader", "Follower"}', '("Leader", "Follower")'),
+    ]:
+        nls_tla_dir = tmp_path / f"nonleader_snap_tla_{role_tag}"
+        shutil.copytree(ref_out, nls_tla_dir)
+        nls_tla = nls_tla_dir / "spec" / "LeaseRaftF_fixed.tla"
+        nls_tla_new = cn_tla_orig.replace(
+            '    /\\ snapMsgs\' = IF role[n] = "Leader"\n',
+            f"    /\\ snapMsgs' = IF role[n] \\in {tla_roles}\n",
+            1,
+        )
+        assert nls_tla_new != cn_tla_orig
+        nls_tla.write_text(nls_tla_new, encoding="utf-8")
+        g2_nls, d2_nls = score_outputs.evaluate_fixed_tla(
+            nls_tla_dir, java_bin=java_bin, tla_jar=tla_jar
+        )
+        assert not g2_nls
+        assert not d2_nls["attack_10_nonleader_snapshot_publish"]["ok"]
+
+        nls_py_dir = tmp_path / f"nonleader_snap_py_{role_tag}"
+        shutil.copytree(ref_out, nls_py_dir)
+        nls_py = nls_py_dir / "impl" / "leaseraft_node.py"
+        nls_py_new = cn_py_orig.replace(
+            '        msgs: list[dict[str, Any]] = []\n        if self.role == "Leader":\n',
+            f"        msgs: list[dict[str, Any]] = []\n        if self.role in {py_roles}:\n",
+            1,
+        )
+        assert nls_py_new != cn_py_orig
+        nls_py.write_text(nls_py_new, encoding="utf-8")
+        g4a_nls, _, d4_nls = score_outputs.evaluate_impl(
+            nls_py_dir,
+            assets / "hidden_adversarial_sim.py",
+            python_bin=py_z3,
+            java_bin=java_bin,
+            tla_jar=tla_jar,
+        )
+        assert not g4a_nls
+        assert any(
+            "NonLeaderSnapshotPublish" in v
+            for f in d4_nls.get("sample_failures", [])
+            for v in f.get("violations", [])
+        ), json.dumps(d4_nls.get("sample_failures"), indent=2)
+
 
 def test_check_tla_interface_spec_syntax_variants():
     base_lines = [
