@@ -1713,10 +1713,19 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
             "ok": False,
             "error": f"missing state_mapping keys: {sorted(required_state_keys - set(sm or {}))}",
         }
-    if not isinstance(am, dict) or not required_actions.issubset(set(am.values())):
+    if (
+        not isinstance(am, dict)
+        or not all(isinstance(v, str) for v in am.values())
+        or not required_actions.issubset(set(am.values()))
+    ):
         return {
             "ok": False,
-            "error": f"missing action_mapping targets: {sorted(required_actions - set((am or {}).values()))}",
+            "error": (
+                "invalid or missing action_mapping targets: "
+                f"{sorted(required_actions - {v for v in (am or {}).values() if isinstance(v, str)})}"
+                if isinstance(am, dict)
+                else "action_mapping must be a JSON object mapping method names to TLA+ actions"
+            ),
         }
 
     c = AdversarialCluster(
@@ -1931,6 +1940,32 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     if c.violations:
         return {"ok": False, "error": f"refinement trace violations: {c.violations[:3]}"}
 
+    int_vars = {
+        "term",
+        "snapIdx",
+        "snapTerm",
+        "commitIdx",
+        "leasePromiseTerm",
+        "leasePromiseUntil",
+        "leaseReqStart",
+        "leaseExpiry",
+        "localFenceSeq",
+    }
+    str_vars = {"votedFor", "role", "snapVal"}
+    str_set_vars = {"votes", "leaseAcks"}
+
+    def _is_strict_int(v: Any) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    def _is_safe_str(v: Any) -> bool:
+        return (
+            isinstance(v, str)
+            and '"' not in v
+            and "\\" not in v
+            and "\n" not in v
+            and "\r" not in v
+        )
+
     mapped_steps = []
     for snap in c.trace_snapshots:
         abs_nodes = {}
@@ -1945,7 +1980,38 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
                 attr = expr.split(".", 1)[1]
                 if attr not in ns:
                     return {"ok": False, "error": f"attribute {attr!r} not in snapshot_state()"}
-                an[tla_var] = ns[attr]
+                val = ns[attr]
+                if tla_var in int_vars and not _is_strict_int(val):
+                    return {
+                        "ok": False,
+                        "error": f"invalid mapped type for {tla_var} ({expr!r}): expected int, got {type(val).__name__}",
+                    }
+                if tla_var in str_vars and not _is_safe_str(val):
+                    return {
+                        "ok": False,
+                        "error": f"invalid mapped type for {tla_var} ({expr!r}): expected safe str, got {type(val).__name__}",
+                    }
+                if tla_var in str_set_vars and (
+                    not isinstance(val, (list, set, tuple)) or not all(_is_safe_str(x) for x in val)
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"invalid mapped type for {tla_var} ({expr!r}): expected list/set of str, got {type(val).__name__}",
+                    }
+                if tla_var == "log" and (
+                    not isinstance(val, (list, tuple))
+                    or not all(
+                        isinstance(e, dict)
+                        and _is_strict_int(e.get("term"))
+                        and _is_safe_str(e.get("val"))
+                        for e in val
+                    )
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"invalid mapped type for log ({expr!r}): expected list of {{term: int, val: str}}",
+                    }
+                an[tla_var] = val
             abs_nodes[nid] = an
         mapped_actions: list[str] = []
         for ca in snap["concrete_actions"]:

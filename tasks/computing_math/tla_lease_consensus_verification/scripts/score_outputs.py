@@ -437,6 +437,7 @@ def _run_tlc(
         java_bin,
         f"-Djava.io.tmpdir={meta_dir}",
         "-XX:+UseParallelGC",
+        "-XX:ParallelGCThreads=2",
         "-Xmx768m",
         "-cp",
         tla_jar,
@@ -696,7 +697,7 @@ def _verify_single_trace(
 
         (wdir / "reach.cfg").write_text(base_cfg + "INVARIANT NotFinished\n", encoding="utf-8")
         rc1, out1 = _run_tlc(
-            wdir, "TraceReplay.tla", "reach.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+            wdir, "TraceReplay.tla", "reach.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         if not _tlc_invariant_violated(rc1, out1, "NotFinished"):
             return False, f"trace did not reach final step {final_pc} (rc={rc1})", None
@@ -707,7 +708,7 @@ def _verify_single_trace(
             prefix_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8"
         )
         rc_pre, out_pre = _run_tlc(
-            wdir, "TraceReplay.tla", "prefix.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+            wdir, "TraceReplay.tla", "prefix.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         if not _tlc_clean_pass(rc_pre, out_pre, require_complete=True):
             return (
@@ -718,7 +719,7 @@ def _verify_single_trace(
 
         (wdir / "viol.cfg").write_text(base_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8")
         rc2, out2 = _run_tlc(
-            wdir, "TraceReplay.tla", "viol.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=20
+            wdir, "TraceReplay.tla", "viol.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         violated = (
             _tlc_property_violated(rc2, out2, violated_prop)
@@ -739,7 +740,7 @@ def _verify_single_trace(
                 "stale_cause.cfg",
                 java_bin=java_bin,
                 tla_jar=tla_jar,
-                timeout_s=20,
+                timeout_s=60,
             )
             if _tlc_invariant_violated(rc_sc, out_sc, "NoStaleAckCausedOverlap"):
                 lme_cause = "stale_acks"
@@ -753,7 +754,7 @@ def _verify_single_trace(
                     "fresh_cause.cfg",
                     java_bin=java_bin,
                     tla_jar=tla_jar,
-                    timeout_s=20,
+                    timeout_s=60,
                 )
                 lme_cause = (
                     "skew_or_vote"
@@ -1359,6 +1360,13 @@ EvalFencingTokenFormat ==
 
 NoLeaseConstraint ==
     \A n \in Nodes : leaseReqStart[n] = -1 /\ leaseExpiry[n] = -1 /\ leasePromiseTerm[n] = 0
+
+NoLeaseNoSnapConstraint ==
+    /\ NoLeaseConstraint
+    /\ \A n \in Nodes : snapIdx[n] = 0
+
+NotBfsClientCommitReached ==
+    ~(\E e \in committedHistory : e.val \in Values)
 
 NoLeaseNoSnapNoNoopConstraint ==
     /\ NoLeaseConstraint
@@ -1978,7 +1986,7 @@ def evaluate_fixed_tla(
             java_bin=java_bin,
             tla_jar=tla_jar,
             extra_args=["-simulate", "num=50", "-depth", "15", "-seed", "1"],
-            timeout_s=15,
+            timeout_s=60,
         )
         ok_cfg = _tlc_clean_pass(rc_cfg, out_cfg, require_complete=False)
         results["submitted_cfg_valid"] = {"ok": ok_cfg, "rc": rc_cfg}
@@ -2001,6 +2009,17 @@ def evaluate_fixed_tla(
                 "EvalFixed.tla",
                 "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\nCONSTRAINT NoLeaseNoSnapNoNoopConstraint\n"
                 "CONSTANTS\n  Nodes = {n1, n2, n3}\n  Values = {v1, v2}\n"
+                "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n"
+                "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
+                [],
+            ),
+            # True Exhaustive BFS on 2-entry logs PERMITTING no-ops (MaxLogLen = 2, Values = {v1},
+            # so entries range over {"noop", "v1"}) + mandatory client-value commit reachability check!
+            (
+                "check_bfs_exhaustive_2entry_noop",
+                "EvalFixed.tla",
+                "SPECIFICATION EvalSpec\nSYMMETRY SymNodes\nCONSTRAINT NoLeaseNoSnapConstraint\n"
+                "CONSTANTS\n  Nodes = {n1, n2, n3}\n  Values = {v1}\n"
                 "  MaxTerm = 2\n  MaxLogLen = 2\n  MaxClock = 1\n  MaxDrift = 1\n"
                 "  LeaseDur = 5\n  MaxFenceWrites = 0\n  MaxReads = 0\n" + safety_invs,
                 [],
@@ -2630,7 +2649,15 @@ def evaluate_fixed_tla(
                 atk_time_cfg = "  MaxClock = 14\n  MaxDrift = 1\n  LeaseDur = 6\n"
             else:
                 atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"
-            atk_max_log = 3 if atk_name == "attack_8b_five_node_stale_commit_noop_first" else 2
+            atk_max_log = (
+                3
+                if atk_name
+                in (
+                    "attack_5b_stale_lease_read_nonempty",
+                    "attack_8b_five_node_stale_commit_noop_first",
+                )
+                else 2
+            )
             atk_max_fence = 10 if atk_name == "attack_4b_fence_seq_exhaustion" else 2
             atk_cfg = (
                 "SPECIFICATION AtkSpec\n"
@@ -2646,10 +2673,15 @@ def evaluate_fixed_tla(
             cfg_name = f"{name}.cfg"
             (wdir / cfg_name).write_text(cfg_txt, encoding="utf-8")
             job_timeout = (
-                150
+                180
                 if name
-                in ("check_bfs_exhaustive_2entry", "check_e_five_node_sim", "check_d_combined_sim")
-                else 60
+                in (
+                    "check_bfs_exhaustive_2entry",
+                    "check_bfs_exhaustive_2entry_noop",
+                    "check_e_five_node_sim",
+                    "check_d_combined_sim",
+                )
+                else 120
             )
             rc, out = _run_tlc(
                 wdir,
@@ -2661,7 +2693,20 @@ def evaluate_fixed_tla(
                 timeout_s=job_timeout,
             )
             ok = _tlc_clean_pass(rc, out, require_complete="-simulate" not in extra)
-            if ok and name in setup_targets:
+            if ok and name == "check_bfs_exhaustive_2entry_noop":
+                # Confirm a client value commit (\in Values) is genuinely reachable inside the no-op-permitting BFS!
+                reach_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotBfsClientCommitReached\n"
+                (wdir / f"{name}_reach.cfg").write_text(reach_cfg, encoding="utf-8")
+                rc_reach, out_reach = _run_tlc(
+                    wdir,
+                    mod_file,
+                    f"{name}_reach.cfg",
+                    java_bin=java_bin,
+                    tla_jar=tla_jar,
+                    timeout_s=60,
+                )
+                ok = _tlc_invariant_violated(rc_reach, out_reach, "NotBfsClientCommitReached")
+            elif ok and name in setup_targets:
                 # Verify probe genuinely reached its intended setup before the guarded unsafe step
                 setup_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotAtkSetupReached\n"
                 (wdir / f"{name}_setup.cfg").write_text(setup_cfg, encoding="utf-8")
@@ -2671,7 +2716,7 @@ def evaluate_fixed_tla(
                     f"{name}_setup.cfg",
                     java_bin=java_bin,
                     tla_jar=tla_jar,
-                    timeout_s=20,
+                    timeout_s=60,
                 )
                 ok = _tlc_invariant_violated(rc_setup, out_setup, "NotAtkSetupReached")
             return name, {"ok": ok, "rc": rc, "tail": out.splitlines()[-4:]}
@@ -2821,7 +2866,7 @@ def evaluate_fixed_tla(
                 java_bin=java_bin,
                 tla_jar=tla_jar,
                 extra_args=extra_flags,
-                timeout_s=20,
+                timeout_s=60,
             )
             found = _tlc_invariant_violated(rc, out, inv_name)
             return wname, {"ok": found, "rc": rc}
@@ -2934,7 +2979,7 @@ def evaluate_fixed_tla(
                 cfg_name,
                 java_bin=java_bin,
                 tla_jar=tla_jar,
-                timeout_s=15,
+                timeout_s=60,
             )
             if kind == "INVARIANT":
                 violated = _tlc_invariant_violated(rc, out, prop_name)
@@ -3476,7 +3521,7 @@ def evaluate_tla_indinv(
         )
         (wdir / "init.cfg").write_text(cfg_init, encoding="utf-8")
         rc1, out1 = _run_tlc(
-            wdir, "EvalIndInv.tla", "init.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+            wdir, "EvalIndInv.tla", "init.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         ok_init = _tlc_clean_pass(rc1, out1, require_complete=True)
         res["init_implies_indinv"] = {"ok": ok_init, "rc": rc1}
@@ -3490,7 +3535,7 @@ def evaluate_tla_indinv(
         )
         (wdir / "bfs.cfg").write_text(cfg_bfs, encoding="utf-8")
         rc_bfs, out_bfs = _run_tlc(
-            wdir, "EvalIndInv.tla", "bfs.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=25
+            wdir, "EvalIndInv.tla", "bfs.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=90
         )
         ok_bfs = _tlc_clean_pass(rc_bfs, out_bfs, require_complete=True)
         res["bfs_preserves_indinv"] = {"ok": ok_bfs, "rc": rc_bfs}
@@ -3510,7 +3555,7 @@ def evaluate_tla_indinv(
             java_bin=java_bin,
             tla_jar=tla_jar,
             extra_args=["-simulate", "num=400", "-depth", "22", "-seed", "99"],
-            timeout_s=25,
+            timeout_s=60,
         )
         ok_sim = _tlc_clean_pass(rc2, out2, require_complete=False)
         res["reachable_preserves_indinv"] = {"ok": ok_sim, "rc": rc2}
@@ -3524,7 +3569,7 @@ def evaluate_tla_indinv(
         )
         (wdir / "cti.cfg").write_text(cfg_cti, encoding="utf-8")
         rc3, out3 = _run_tlc(
-            wdir, "EvalIndInv.tla", "cti.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+            wdir, "EvalIndInv.tla", "cti.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         ok_cti = _tlc_clean_pass(rc3, out3, require_complete=True)
         res["rejects_7_ctis"] = {"ok": ok_cti, "rc": rc3, "tail": out3.splitlines()[-4:]}
@@ -3538,7 +3583,7 @@ def evaluate_tla_indinv(
         )
         (wdir / "unsafe.cfg").write_text(cfg_unsafe, encoding="utf-8")
         rc_un, out_un = _run_tlc(
-            wdir, "EvalIndInv.tla", "unsafe.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+            wdir, "EvalIndInv.tla", "unsafe.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         ok_unsafe = _tlc_clean_pass(rc_un, out_un, require_complete=True)
         res["rejects_6_unsafe_states"] = {
@@ -3591,7 +3636,7 @@ def evaluate_tla_indinv(
             "reg.cfg",
             java_bin=java_bin,
             tla_jar=tla_jar,
-            timeout_s=20,
+            timeout_s=60,
         )
         ok_reg_safe = _tlc_clean_pass(rc_reg, out_reg, require_complete=True)
         (wdir / "reg_setup.cfg").write_text(
@@ -3603,7 +3648,7 @@ def evaluate_tla_indinv(
             "reg_setup.cfg",
             java_bin=java_bin,
             tla_jar=tla_jar,
-            timeout_s=20,
+            timeout_s=60,
         )
         ok_reg = ok_reg_safe and _tlc_invariant_violated(rc_reg_setup, out_reg_setup, "NotRegSetup")
         res["indinv_lease_snap_regression"] = {
@@ -3666,7 +3711,7 @@ def evaluate_tla_indinv(
             "reg5.cfg",
             java_bin=java_bin,
             tla_jar=tla_jar,
-            timeout_s=20,
+            timeout_s=60,
         )
         ok_reg5_safe = _tlc_clean_pass(rc_reg5, out_reg5, require_complete=True)
         (wdir / "reg5_reach.cfg").write_text(
@@ -3678,7 +3723,7 @@ def evaluate_tla_indinv(
             "reg5_reach.cfg",
             java_bin=java_bin,
             tla_jar=tla_jar,
-            timeout_s=20,
+            timeout_s=60,
         )
         ok_reg5 = ok_reg5_safe and _tlc_invariant_violated(
             rc_reg5_reach, out_reg5_reach, "NotReg5Reached"
@@ -3705,7 +3750,7 @@ def evaluate_tla_indinv(
             java_bin=java_bin,
             tla_jar=tla_jar,
             extra_args=["-simulate", "num=250", "-depth", "22", "-seed", "509"],
-            timeout_s=25,
+            timeout_s=60,
         )
         ok_sim5 = _tlc_clean_pass(rc_sim5, out_sim5, require_complete=False)
         res["five_node_sim_preserves_indinv"] = {"ok": ok_sim5, "rc": rc_sim5}
@@ -3719,7 +3764,7 @@ def evaluate_tla_indinv(
         )
         (wdir / "unsafe5.cfg").write_text(cfg_unsafe5, encoding="utf-8")
         rc_un5, out_un5 = _run_tlc(
-            wdir, "EvalIndInv.tla", "unsafe5.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=15
+            wdir, "EvalIndInv.tla", "unsafe5.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         ok_unsafe5 = _tlc_clean_pass(rc_un5, out_un5, require_complete=True)
         res["rejects_6_unsafe_states_5node"] = {
@@ -3786,6 +3831,127 @@ TLA_REFINEMENT_ACTION_DISJ: dict[str, str] = {
 }
 
 
+_REF_INT_VARS = (
+    "term",
+    "snapIdx",
+    "snapTerm",
+    "commitIdx",
+    "leasePromiseTerm",
+    "leasePromiseUntil",
+    "leaseReqStart",
+    "leaseExpiry",
+    "localFenceSeq",
+)
+_REF_STR_VARS = ("votedFor", "role", "snapVal")
+_REF_STR_SET_VARS = ("votes", "leaseAcks")
+
+
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_safe_tla_str(v: Any) -> bool:
+    return isinstance(v, str) and '"' not in v and "\\" not in v and "\n" not in v and "\r" not in v
+
+
+def _validate_abstract_trace(abstract_trace: list[dict[str, Any]]) -> tuple[bool, str]:
+    """Validate all mapped variable and record types in `abstract_trace` before TLA+ codegen."""
+    for idx, step in enumerate(abstract_trace):
+        if not isinstance(step, dict):
+            return False, f"step {idx} must be a dict, got {type(step).__name__}"
+        nodes = step.get("nodes")
+        if not isinstance(nodes, dict) or not nodes:
+            return False, f"step {idx} missing non-empty nodes mapping"
+        for nid, nstate in nodes.items():
+            if not _is_safe_tla_str(nid) or not isinstance(nstate, dict):
+                return False, f"step {idx} invalid node entry {nid!r}"
+            for var in _REF_INT_VARS:
+                if var not in nstate or not _is_strict_int(nstate[var]):
+                    return (
+                        False,
+                        f"step {idx} node {nid} variable {var!r} expected int, got {type(nstate.get(var)).__name__}",
+                    )
+            for var in _REF_STR_VARS:
+                if var not in nstate or not _is_safe_tla_str(nstate[var]):
+                    return (
+                        False,
+                        f"step {idx} node {nid} variable {var!r} expected safe str, got {type(nstate.get(var)).__name__}",
+                    )
+            for var in _REF_STR_SET_VARS:
+                val = nstate.get(var)
+                if not isinstance(val, (list, set, tuple)) or not all(
+                    _is_safe_tla_str(x) for x in val
+                ):
+                    return (
+                        False,
+                        f"step {idx} node {nid} variable {var!r} expected list/set of str, got {type(val).__name__}",
+                    )
+            log_val = nstate.get("log")
+            if not isinstance(log_val, (list, tuple)):
+                return (
+                    False,
+                    f"step {idx} node {nid} variable 'log' expected list, got {type(log_val).__name__}",
+                )
+            for e_i, entry in enumerate(log_val):
+                if (
+                    not isinstance(entry, dict)
+                    or not _is_strict_int(entry.get("term"))
+                    or not _is_safe_tla_str(entry.get("val"))
+                ):
+                    return (
+                        False,
+                        f"step {idx} node {nid} log[{e_i}] must be {{term: int, val: str}}",
+                    )
+        if not _is_strict_int(step.get("realTime")):
+            return False, f"step {idx} realTime expected int"
+        snap_msgs = step.get("snapMsgs", [])
+        if not isinstance(snap_msgs, list):
+            return False, f"step {idx} snapMsgs expected list"
+        for m in snap_msgs:
+            if (
+                not isinstance(m, dict)
+                or not _is_strict_int(m.get("term"))
+                or not _is_strict_int(m.get("lastIdx"))
+                or not _is_strict_int(m.get("lastTerm"))
+                or not _is_safe_tla_str(m.get("lastVal"))
+            ):
+                return False, f"step {idx} invalid snapMsgs entry"
+        committed = step.get("committed")
+        if not isinstance(committed, dict):
+            return False, f"step {idx} committed expected dict"
+        for ck, cv in committed.items():
+            try:
+                int(ck)
+            except (TypeError, ValueError):
+                return False, f"step {idx} invalid committed index {ck!r}"
+            if not _is_safe_tla_str(cv):
+                return False, f"step {idx} invalid committed value for idx {ck!r}"
+        fenced = step.get("fenced")
+        if not isinstance(fenced, list):
+            return False, f"step {idx} fenced expected list"
+        for fe in fenced:
+            if (
+                not isinstance(fe, dict)
+                or not _is_strict_int(fe.get("tok"))
+                or not _is_strict_int(fe.get("term"))
+                or not _is_safe_tla_str(fe.get("node"))
+            ):
+                return False, f"step {idx} invalid fenced entry"
+        reads = step.get("reads")
+        if not isinstance(reads, list):
+            return False, f"step {idx} reads expected list"
+        for re_entry in reads:
+            if (
+                not isinstance(re_entry, dict)
+                or not _is_safe_tla_str(re_entry.get("node"))
+                or not _is_strict_int(re_entry.get("term"))
+                or not _is_strict_int(re_entry.get("idx"))
+                or not _is_safe_tla_str(re_entry.get("val"))
+            ):
+                return False, f"step {idx} invalid reads entry"
+    return True, "ok"
+
+
 def _verify_abstract_trace_in_tlc(
     abstract_trace: list[dict[str, Any]],
     fixed_tla_path: Path,
@@ -3797,6 +3963,10 @@ def _verify_abstract_trace_in_tlc(
     and step-by-step action connectivity RefState_k --(mapped_actions)--> RefState_{k+1}."""
     if len(abstract_trace) < 2 or not fixed_tla_path.is_file():
         return False, "missing abstract_trace or LeaseRaftF_fixed.tla"
+
+    types_ok, type_msg = _validate_abstract_trace(abstract_trace)
+    if not types_ok:
+        return False, f"invalid_refinement_trace_type: {type_msg}"
 
     state_defs = []
     for idx, step in enumerate(abstract_trace):
@@ -4010,7 +4180,7 @@ def _verify_abstract_trace_in_tlc(
             "ref_reach.cfg",
             java_bin=java_bin,
             tla_jar=tla_jar,
-            timeout_s=25,
+            timeout_s=60,
         )
         if not _tlc_invariant_violated(rc_r, out_r, "NotRefDone"):
             return (
@@ -4038,7 +4208,7 @@ def _verify_abstract_trace_in_tlc(
             "ref_safe.cfg",
             java_bin=java_bin,
             tla_jar=tla_jar,
-            timeout_s=25,
+            timeout_s=60,
         )
         ok_s = _tlc_clean_pass(rc_s, out_s, require_complete=True)
         if not ok_s:
@@ -4065,7 +4235,7 @@ def evaluate_impl(
             check=False,
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=90,
         )
         if proc.returncode != 0:
             return False, False, {"error": f"sim exited rc={proc.returncode}: {proc.stderr[:400]}"}
@@ -4078,15 +4248,20 @@ def evaluate_impl(
     violations = int(data.get("total_violations", 1))
     g4a = total == 50 and passed == 50 and violations == 0
 
-    ref_info = data.get("refinement") or {}
+    ref_info = data.get("refinement")
+    if not isinstance(ref_info, dict):
+        ref_info = {"ok": False, "error": "malformed refinement section"}
     g4b = False
     if g4a and ref_info.get("ok") and isinstance(ref_info.get("abstract_trace"), list):
-        tlc_ok, tlc_msg = _verify_abstract_trace_in_tlc(
-            ref_info["abstract_trace"],
-            output_dir / "spec" / "LeaseRaftF_fixed.tla",
-            java_bin=java_bin,
-            tla_jar=tla_jar,
-        )
+        try:
+            tlc_ok, tlc_msg = _verify_abstract_trace_in_tlc(
+                ref_info["abstract_trace"],
+                output_dir / "spec" / "LeaseRaftF_fixed.tla",
+                java_bin=java_bin,
+                tla_jar=tla_jar,
+            )
+        except Exception as exc:  # noqa: BLE001
+            tlc_ok, tlc_msg = False, f"tlc_refinement_error: {type(exc).__name__}: {exc}"
         ref_info["tlc_verification"] = {"ok": tlc_ok, "msg": tlc_msg}
         g4b = tlc_ok
     ref_info.pop("abstract_trace", None)

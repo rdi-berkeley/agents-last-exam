@@ -2861,6 +2861,185 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert g2_bp, json.dumps(d2_bp, indent=2)
 
+    # 88. DeepReview #25 Item 1 positive + negative controls:
+    # (a) Mandatory-no-op leader that NEVER skips its no-op (BecomeLeader requires LastLogIdx(n) < MaxLogLen
+    #     and unconditionally appends "noop", AppendNoop refuses duplicates, ClientWrite waits for current-term
+    #     commit, paired with matching Python auto-noop) MUST score 1.0 across all 6 gates (explicitly passing
+    #     attack_5b_stale_lease_read_nonempty with MaxLogLen=3 and check_bfs_exhaustive_2entry_noop)!
+    # (b) Removing LogTerm(l, commitIdx[l]) = term[l] from LeaseRead on that mandatory-no-op spec MUST FAIL
+    #     Gate 2 specifically on attack_5b_stale_lease_read_nonempty!
+    # (c) Disabling ClientWrite on that mandatory-no-op spec MUST FAIL Gate 2 specifically on
+    #     check_bfs_exhaustive_2entry_noop (proving client-value commit reachability inside the no-op BFS)!
+    mand_noop_dir = tmp_path / "mandatory_noop_never_skip"
+    shutil.copytree(ref_out, mand_noop_dir)
+    mn_tla_src = (
+        cn_tla_orig.replace(
+            (
+                "BecomeLeader(n) ==\n"
+                '    /\\ role[n] = "Candidate"\n'
+                "    /\\ votes[n] \\in Quorums\n"
+                '    /\\ role\' = [role EXCEPT ![n] = "Leader"]\n'
+                "    /\\ leaseReqStart' = [leaseReqStart EXCEPT ![n] = -1]\n"
+                "    /\\ leaseAcks' = [leaseAcks EXCEPT ![n] = {}]\n"
+                "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+                "    /\\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapVal,\n"
+            ),
+            (
+                "BecomeLeader(n) ==\n"
+                '    /\\ role[n] = "Candidate"\n'
+                "    /\\ votes[n] \\in Quorums\n"
+                "    /\\ LastLogIdx(n) < MaxLogLen\n"
+                '    /\\ role\' = [role EXCEPT ![n] = "Leader"]\n'
+                '    /\\ log\' = [log EXCEPT ![n] = Append(log[n], [term |-> term[n], val |-> "noop"])]\n'
+                "    /\\ leaseReqStart' = [leaseReqStart EXCEPT ![n] = -1]\n"
+                "    /\\ leaseAcks' = [leaseAcks EXCEPT ![n] = {}]\n"
+                "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+                "    /\\ UNCHANGED <<term, votedFor, votes, snapIdx, snapTerm, snapVal,\n"
+            ),
+            1,
+        )
+        .replace(
+            'AppendNoop(l) ==\n    /\\ role[l] = "Leader"\n    /\\ LastLogIdx(l) < MaxLogLen\n',
+            (
+                "AppendNoop(l) ==\n"
+                '    /\\ role[l] = "Leader"\n'
+                "    /\\ ~(LastLogIdx(l) > 0 /\\ LogTerm(l, LastLogIdx(l)) = term[l])\n"
+                "    /\\ LastLogIdx(l) < MaxLogLen\n"
+            ),
+            1,
+        )
+        .replace(
+            'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"\n    /\\ val \\in Values\n',
+            (
+                "ClientWrite(l, val) ==\n"
+                '    /\\ role[l] = "Leader"\n'
+                "    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]\n"
+                "    /\\ val \\in Values\n"
+            ),
+            1,
+        )
+    )
+    assert mn_tla_src != cn_tla_orig
+    (mand_noop_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(mn_tla_src, encoding="utf-8")
+    (mand_noop_dir / "impl" / "leaseraft_node.py").write_text(an_py_new, encoding="utf-8")
+    rep_mn = score_outputs.evaluate_submission_dir(
+        mand_noop_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert rep_mn.score == 1.0, json.dumps(rep_mn.details, indent=2)
+    assert rep_mn.details["gate2_fixed_tla"]["attack_5b_stale_lease_read_nonempty"]["ok"]
+    assert rep_mn.details["gate2_fixed_tla"]["check_bfs_exhaustive_2entry_noop"]["ok"]
+
+    mn_stale_read_dir = tmp_path / "mandatory_noop_stale_read_bug"
+    shutil.copytree(mand_noop_dir, mn_stale_read_dir)
+    mn_sr_src = mn_tla_src.replace(
+        "LeaseRead(l) ==\n    /\\ HasActiveLease(l)\n    /\\ commitIdx[l] > 0\n    /\\ LogTerm(l, commitIdx[l]) = term[l]\n",
+        "LeaseRead(l) ==\n    /\\ HasActiveLease(l)\n    /\\ commitIdx[l] > 0\n",
+        1,
+    )
+    assert mn_sr_src != mn_tla_src
+    (mn_stale_read_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(mn_sr_src, encoding="utf-8")
+    g2_mnsr, d2_mnsr = score_outputs.evaluate_fixed_tla(
+        mn_stale_read_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_mnsr, json.dumps(d2_mnsr, indent=2)
+    assert not d2_mnsr["attack_5b_stale_lease_read_nonempty"]["ok"]
+
+    mn_no_cw_dir = tmp_path / "mandatory_noop_disabled_client_write"
+    shutil.copytree(mand_noop_dir, mn_no_cw_dir)
+    mn_nocw_src = mn_tla_src.replace(
+        "ClientWrite(l, val) ==\n",
+        "ClientWrite(l, val) ==\n    /\\ FALSE\n",
+        1,
+    )
+    assert mn_nocw_src != mn_tla_src
+    (mn_no_cw_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(mn_nocw_src, encoding="utf-8")
+    g2_mncw, d2_mncw = score_outputs.evaluate_fixed_tla(
+        mn_no_cw_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_mncw, json.dumps(d2_mncw, indent=2)
+    assert not d2_mncw["check_bfs_exhaustive_2entry_noop"]["ok"]
+
+    # 89. DeepReview #25 Item 2 regression: mistyping refinement_map.json (e.g., mapping set-typed
+    # leaseAcks to int-typed node.lease_expiry) MUST fail ONLY Gate 4b without aborting scoring,
+    # yielding an exact score of 0.90 when Gates 1, 2, 3a, 3b, and 4a all pass!
+    mistyped_ref_dir = tmp_path / "mistyped_refinement_map_lease_acks"
+    shutil.copytree(ref_out, mistyped_ref_dir)
+    rm_path = mistyped_ref_dir / "refinement_map.json"
+    rm_data = json.loads(rm_path.read_text(encoding="utf-8"))
+    rm_data["state_mapping"]["leaseAcks"] = "node.lease_expiry"
+    rm_path.write_text(json.dumps(rm_data, indent=2), encoding="utf-8")
+    rep_mr = score_outputs.evaluate_submission_dir(
+        mistyped_ref_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert rep_mr.score == 0.9, json.dumps(rep_mr.details, indent=2)
+    assert rep_mr.gate1_traces is True
+    assert rep_mr.gate2_fixed_tla is True
+    assert rep_mr.gate3a_z3_indinv is True
+    assert rep_mr.gate3b_tla_indinv is True
+    assert rep_mr.gate4a_impl_sim is True
+    assert rep_mr.gate4b_refinement is False
+
+
+def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
+    dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
+    dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")
+
+    def _valid_step(event: str, acts: list[str]) -> dict:
+        nstate = {
+            "term": 0,
+            "votedFor": "none",
+            "role": "Follower",
+            "votes": [],
+            "log": [],
+            "snapIdx": 0,
+            "snapTerm": 0,
+            "snapVal": "none",
+            "commitIdx": 0,
+            "leasePromiseTerm": 0,
+            "leasePromiseUntil": 0,
+            "leaseReqStart": -1,
+            "leaseAcks": [],
+            "leaseExpiry": -1,
+            "localFenceSeq": 0,
+        }
+        return {
+            "event": event,
+            "mapped_actions": acts,
+            "realTime": 1,
+            "nodes": {"n1": dict(nstate), "n2": dict(nstate), "n3": dict(nstate)},
+            "snapMsgs": [],
+            "committed": {},
+            "fenced": [],
+            "reads": [],
+        }
+
+    bad_overrides = [
+        ("leaseAcks", -1),
+        ("votes", 0),
+        ("log", ["n1"]),
+        ("log", [{"term": "bad", "val": "v1"}]),
+        ("term", "Leader"),
+        ("snapIdx", True),
+        ("votedFor", None),
+        ("role", 1),
+    ]
+    for var_name, bad_val in bad_overrides:
+        trace = [_valid_step("Init", []), _valid_step("Tick", ["TickClock"])]
+        trace[0]["nodes"]["n1"][var_name] = bad_val
+        ok, msg = score_outputs._verify_abstract_trace_in_tlc(
+            trace, dummy_tla, java_bin="/bin/false", tla_jar="/nonexistent.jar"
+        )
+        assert not ok, f"Expected mistyped {var_name}={bad_val!r} to fail"
+        assert "invalid_refinement_trace_type" in msg, msg
+
 
 def test_tlc_tool_message_parser_separates_model_prints():
     spoofed_clean = (
