@@ -7,8 +7,10 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -124,6 +126,38 @@ def test_start_hides_reference_and_evaluate_handles_missing_output(tmp_path):
     assert score == [0.0]
 
 
+@pytest.mark.parametrize("malformed", [None, "score", "gates"])
+def test_evaluate_cua_command_result(malformed):
+    mod = TaskLoader(str(TASK_DIR))._load_module()
+    task = mod.load()[0]
+    gates = dict.fromkeys(
+        (
+            "g1_traces",
+            "g2_fixed_tla",
+            "g3a_z3_indinv",
+            "g3b_tla_indinv",
+            "g4a_impl_sim",
+            "g4b_refinement",
+        ),
+        True,
+    )
+    gates["g3a_z3_indinv"] = False
+    if malformed == "gates":
+        gates["unexpected"] = gates.pop("g3a_z3_indinv")
+    stdout = json.dumps({"score": float("nan") if malformed == "score" else 0.08, "gates": gates})
+    session = Mock()
+    session.directory_exists = AsyncMock(return_value=True)
+    session.write_bytes = AsyncMock()
+    session.run_command = AsyncMock(
+        side_effect=[None, {"return_code": 0, "stdout": stdout, "stderr": ""}, OSError("cleanup")]
+    )
+    if malformed:
+        with pytest.raises(RuntimeError, match="Malformed evaluator result"):
+            asyncio.run(mod.evaluate(task, session))
+    else:
+        assert asyncio.run(mod.evaluate(task, session)) == [0.08]
+
+
 def test_smt2_sanitizer_blocks_cheats():
     mini_model = (
         "(declare-sort Node 0)\n"
@@ -166,6 +200,262 @@ def test_smt2_sanitizer_blocks_cheats():
     for bad in cheats:
         ok_bad, _ = score_outputs.validate_smt2_indinv(bad, mini_model)
         assert not ok_bad, f"Sanitizer failed to block cheat: {bad!r}"
+    deep = "(define-fun IndInv ((s State)) Bool " + "(not " * 1500 + "(assert false)" + ")" * 1501
+    assert not score_outputs.validate_smt2_indinv(deep, mini_model)[0]
+
+
+@pytest.fixture
+def proof_submission(tmp_path):
+    output = tmp_path / "output"
+    assets = tmp_path / "eval_assets"
+    (output / "proof").mkdir(parents=True)
+    assets.mkdir()
+    for asset in (
+        "LeaseRaftF_buggy_canonical.tla",
+        "lease_fencing_model_trusted.smt2",
+        "hidden_adversarial_sim.py",
+        "worker_rpc.py",
+    ):
+        (assets / asset).touch()
+    (output / "proof" / "lease_fencing_indinv.smt2").write_text(
+        "(define-fun IndInv ((s State)) Bool true)", encoding="utf-8"
+    )
+    return output, assets
+
+
+def test_z3_timeout_covers_all_sequential_queries(proof_submission, monkeypatch):
+    output, assets = proof_submission
+    run = Mock(side_effect=subprocess.TimeoutExpired("z3", 264, output=b'{"partial":'))
+    monkeypatch.setattr(score_outputs.subprocess, "run", run)
+    ok, details = score_outputs.evaluate_z3_indinv(
+        output, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=sys.executable
+    )
+    assert ok is False
+    assert details["error"] == "z3_timeout"
+    request = json.loads(run.call_args.kwargs["input"])
+    assert len(request["queries"]) == 17
+    assert request["timeout_ms"] == 12_000
+    assert details["timeout_s"] == run.call_args.kwargs["timeout"] >= 17 * 12 + 30
+
+
+def test_z3_timeout_preserves_partial_credit(proof_submission, monkeypatch):
+    output, assets = proof_submission
+    monkeypatch.setattr(
+        score_outputs.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired("z3", 264))
+    )
+    for gate in ("evaluate_bug_traces", "evaluate_fixed_tla", "evaluate_tla_indinv"):
+        monkeypatch.setattr(score_outputs, gate, Mock(return_value=(True, {})))
+    monkeypatch.setattr(score_outputs, "evaluate_impl", Mock(return_value=(True, True, {})))
+    report = score_outputs.evaluate_submission_dir(
+        output, assets, java_bin="java", tla_jar="tlc.jar", python_z3_bin=sys.executable
+    )
+    assert report.score == 0.08
+    assert report.gate1_traces is True
+    assert report.gate2_fixed_tla is True
+    assert report.gate3a_z3_indinv is False
+    assert report.details["gate3a_z3_indinv"]["error"] == "z3_timeout"
+    assert report.gate3b_tla_indinv is True
+    assert report.gate4a_impl_sim is True
+    assert report.gate4b_refinement is True
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        OSError("cannot start Python"),
+        ValueError("invalid executable"),
+        "",
+        "not-json",
+        "[]",
+        '{"sanity_init_sat":null}',
+        (
+            '{"sanity_init_sat":{"result":"sat"},"sanity_not_safety_sat":{"result":"sat"},'
+            '"base":{"result":"unsat"}}'
+        ),
+    ],
+)
+def test_z3_runner_fails_closed(proof_submission, monkeypatch, response):
+    output, assets = proof_submission
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=response))
+    if isinstance(response, Exception):
+        run.side_effect = response
+    monkeypatch.setattr(score_outputs.subprocess, "run", run)
+    ok, details = score_outputs.evaluate_z3_indinv(
+        output, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=sys.executable
+    )
+    assert ok is False
+    assert "error" in details
+
+
+@pytest.mark.parametrize("status", ["timeout", "unknown", "sat", None])
+def test_z3_requires_every_proof_result(proof_submission, monkeypatch, status):
+    output, assets = proof_submission
+    results = {name: {"result": "sat"} for name in score_outputs._Z3_SANITY}
+    results.update({name: {"result": "unsat"} for name in score_outputs._Z3_QUERIES})
+    results["trans_AdvanceTime"]["result"] = status
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(results)))
+    monkeypatch.setattr(score_outputs.subprocess, "run", run)
+    ok, details = score_outputs.evaluate_z3_indinv(
+        output, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=sys.executable
+    )
+    assert ok is False
+    if status == "timeout":
+        assert details["error"] == "z3_timeout"
+        assert details["queries"] == ["trans_AdvanceTime"]
+        assert details["timeout_s"] == 12
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("evaluate_bug_traces", 0.95),
+        ("evaluate_fixed_tla", 0.05),
+        ("evaluate_z3_indinv", 0.08),
+        ("evaluate_tla_indinv", 0.90),
+        ("evaluate_impl", 0.75),
+    ],
+)
+def test_gate_failure_is_local(proof_submission, monkeypatch, failure, expected):
+    output, assets = proof_submission
+    for gate in (
+        "evaluate_bug_traces",
+        "evaluate_fixed_tla",
+        "evaluate_z3_indinv",
+        "evaluate_tla_indinv",
+        "evaluate_impl",
+    ):
+        result = (True, True, {}) if gate == "evaluate_impl" else (True, {})
+        error = OSError("read failure") if gate == failure else None
+        monkeypatch.setattr(score_outputs, gate, Mock(return_value=result, side_effect=error))
+    report = score_outputs.evaluate_submission_dir(
+        output, assets, java_bin="java", tla_jar="tlc.jar", python_z3_bin=sys.executable
+    )
+    assert report.score == expected
+    assert report.gate3b_tla_indinv is (
+        failure not in {"evaluate_fixed_tla", "evaluate_tla_indinv"}
+    )
+    assert report.gate4a_impl_sim is (failure != "evaluate_impl")
+
+
+def test_stale_lease_probe_timeout_cannot_establish_fresh_overlap(proof_submission, monkeypatch):
+    _, assets = proof_submission
+    trace = {
+        "violated_property": "LeaseMutualExclusion",
+        "constants": {
+            "Nodes": ["n1", "n2", "n3"],
+            "Values": ["v1"],
+            "MaxDrift": 1,
+            "LeaseDur": 5,
+            "MaxTerm": 2,
+            "MaxClock": 5,
+            "MaxLogLen": 1,
+            "MaxFenceWrites": 1,
+            "MaxReads": 1,
+        },
+        "steps": [{"action": "Init"}, {"action": "TickClock"}],
+    }
+
+    def violation(name):
+        body = f"Invariant {name} is violated."
+        return 12, f"@!@!@STARTMSG 2110:1 @!@!@\n{body}\n@!@!@ENDMSG 2110 @!@!@\n"
+
+    clean = (
+        "@!@!@STARTMSG 2193:0 @!@!@\nModel checking completed. No error has been found.\n"
+        "@!@!@ENDMSG 2193 @!@!@\n@!@!@STARTMSG 2186:0 @!@!@\nFinished in 5ms\n@!@!@ENDMSG 2186 @!@!@\n"
+    )
+    run = Mock(
+        side_effect=[
+            violation("NotFinished"),
+            (0, clean),
+            violation("LeaseMutualExclusion"),
+            (124, "TIMEOUT"),
+            violation("NoFreshOverlap"),
+        ]
+    )
+    monkeypatch.setattr(score_outputs, "_run_tlc", run)
+    ok, _, cause = score_outputs._verify_single_trace(
+        trace, assets / "LeaseRaftF_buggy_canonical.tla", "java", "tlc.jar"
+    )
+    assert ok is False
+    assert cause is None
+    assert run.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("java"), ValueError("bad encoding"), subprocess.TimeoutExpired("tlc", 30)]
+)
+def test_tlc_launch_errors_fail_closed(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(score_outputs.subprocess, "run", Mock(side_effect=error))
+    rc, out = score_outputs._run_tlc(
+        tmp_path, "test.tla", "test.cfg", java_bin="java", tla_jar="tlc.jar"
+    )
+    assert rc in (124, 125)
+    assert not score_outputs._tlc_clean_pass(rc, out)
+    assert not list(tmp_path.iterdir())
+
+
+def test_tlc_respects_batch_deadline(tmp_path, monkeypatch):
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(score_outputs.subprocess, "run", run)
+    monkeypatch.setattr(score_outputs, "monotonic", Mock(return_value=100.0))
+    args = {"java_bin": "java", "tla_jar": "tlc.jar", "timeout_s": 60}
+    score_outputs._run_tlc(tmp_path, "test.tla", "test.cfg", deadline=104.5, **args)
+    assert run.call_args.kwargs["timeout"] == 4.5
+    rc, _ = score_outputs._run_tlc(tmp_path, "test.tla", "test.cfg", deadline=100, **args)
+    assert rc == 124
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("phase", ["sim", "capture", "tlc"])
+def test_impl_timeout_is_local(proof_submission, monkeypatch, phase):
+    output, assets = proof_submission
+    for filename in ("impl/leaseraft_node.py", "spec/LeaseRaftF_fixed.tla", "refinement_map.json"):
+        path = output / filename
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    summary = {"total_scenarios": 50, "passed_scenarios": 50, "total_violations": 0}
+    capture = {"refinement": {"ok": True, "steps_verified": 2, "abstract_trace": [{}, {}]}}
+    timeout = subprocess.TimeoutExpired("worker", 60)
+    run = Mock(
+        side_effect=[
+            timeout if phase == "sim" else subprocess.CompletedProcess([], 0, json.dumps(summary)),
+            timeout
+            if phase == "capture"
+            else subprocess.CompletedProcess([], 0, json.dumps(capture)),
+        ]
+    )
+    monkeypatch.setattr(score_outputs.subprocess, "run", run)
+    verify = Mock(side_effect=timeout)
+    monkeypatch.setattr(score_outputs, "_verify_abstract_trace_in_tlc", verify)
+    passed, refined, _ = score_outputs.evaluate_impl(
+        output,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=sys.executable,
+        java_bin="java",
+        tla_jar="tlc.jar",
+    )
+    assert passed is (phase != "sim")
+    assert refined is False
+    assert verify.called is (phase == "tlc")
+
+
+@pytest.mark.parametrize("bad_count", [None, "50", 50.5, True, [], {}])
+def test_simulator_rejects_malformed_counts(proof_submission, monkeypatch, bad_count):
+    output, assets = proof_submission
+    (output / "impl").mkdir()
+    (output / "impl" / "leaseraft_node.py").touch()
+    data = {"total_scenarios": bad_count, "passed_scenarios": 50, "total_violations": 0}
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(data)))
+    monkeypatch.setattr(score_outputs.subprocess, "run", run)
+    a, b, details = score_outputs.evaluate_impl(
+        output,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=sys.executable,
+        java_bin="java",
+        tla_jar="tlc.jar",
+    )
+    assert (a, b) == (False, False)
+    assert "error" in details
 
 
 def _live_env_paths():
@@ -2723,6 +3013,31 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert g3b_san, json.dumps(d3b_san, indent=2)
 
+    # A matching Python leader may reject redundant no-ops and recover its own durable log index.
+    san_py = an_py_new.replace(
+        '        self.log.append({"term": self.term, "val": "noop"})\n        self.match_idx[',
+        "        if self.last_log_term() == self.term:\n            return False, []\n"
+        '        self.log.append({"term": self.term, "val": "noop"})\n        self.match_idx[',
+        1,
+    )
+    assert san_py != an_py_new
+    san_py_recovered = san_py.replace(
+        "        self.commit_idx = self.snap_idx\n        self.match_idx = {n: 0 for n in self.all_nodes}\n",
+        "        self.commit_idx = self.snap_idx\n        self.match_idx = {n: 0 for n in self.all_nodes}\n"
+        "        self.match_idx[self.node_id] = self.last_log_idx()\n",
+        1,
+    )
+    assert san_py_recovered != san_py
+    (strict_an_dir / "impl" / "leaseraft_node.py").write_text(san_py_recovered, encoding="utf-8")
+    g4a_san, g4b_san, d4_san = score_outputs.evaluate_impl(
+        strict_an_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_san and g4b_san, json.dumps(d4_san, indent=2)
+
     strict_an_bad_dir = tmp_path / "strict_autonoop_missing_quorum_term"
     shutil.copytree(strict_an_dir, strict_an_bad_dir)
     san_bad_tla = strict_an_bad_dir / "spec" / "LeaseRaftF_fixed.tla"
@@ -2988,6 +3303,35 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert rep_mr.gate4b_refinement is False
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_z3_timeout_preserves_partial_credit(monkeypatch):
+    # 90. Run every other gate against the reference when the Z3 subprocess times out.
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    run = subprocess.run
+
+    def run_with_z3_timeout(cmd, **kwargs):
+        if cmd[:3] == [py_z3, "-I", "-c"]:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(score_outputs.subprocess, "run", run_with_z3_timeout)
+    report = score_outputs.evaluate_submission_dir(
+        task_data / "reference" / "reference_solution",
+        task_data / "reference" / "eval_assets",
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert report.details["gate3a_z3_indinv"]["error"] == "z3_timeout"
+    assert report.gate1_traces is True
+    assert report.gate2_fixed_tla is True
+    assert report.gate3a_z3_indinv is False
+    assert report.gate3b_tla_indinv is True
+    assert report.gate4a_impl_sim is True
+    assert report.gate4b_refinement is True
+    assert report.score == 0.08
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")
@@ -3109,6 +3453,32 @@ def test_tlc_tool_message_parser_separates_model_prints():
     assert not score_outputs._tlc_property_violated(0, real_temp_prop, "CommitMonotonicityProp")
 
 
+def test_tlc_rejects_malformed_or_incomplete_results():
+    progress = "@!@!@STARTMSG 2209:0 @!@!@\nProgress(-1) at 12:00\n@!@!@ENDMSG 2209 @!@!@\n"
+    finish = "@!@!@STARTMSG 2186:0 @!@!@\nFinished in 10ms\n@!@!@ENDMSG 2186 @!@!@\n"
+    assert score_outputs._tlc_clean_pass(0, progress + finish)
+    assert not score_outputs._tlc_clean_pass(0, progress + finish, require_complete=True)
+    for bad in (
+        progress,
+        finish,
+        finish + progress,
+        progress + finish.replace("ENDMSG 2186", "ENDMSG 1"),
+        progress + finish + "@!@!@STARTMSG " + "9" * 5000 + ":1 @!@!@\n",
+        progress + finish + "@!@!@STARTMSG 1000:1 @!@!@\n",
+    ):
+        assert not score_outputs._tlc_clean_pass(0, bad)
+
+
+def test_cfg_requires_actual_invariants_and_properties():
+    cfg = "INVARIANTS\n" + "\n".join(score_outputs.REQUIRED_TLA_SAFETY_INVS)
+    cfg += "\nPROPERTIES\n" + "\n".join(score_outputs.REQUIRED_TLA_ACTION_PROPS)
+    assert score_outputs._check_cfg_interface(cfg)[0]
+    assert not score_outputs._check_cfg_interface(cfg.replace("LogMatching", '"LogMatching"'))[0]
+    assert not score_outputs._check_cfg_interface(
+        cfg.replace("LinearizableReadProp", "(* LinearizableReadProp *)")
+    )[0]
+
+
 def test_check_tla_interface_spec_syntax_variants():
     base_lines = [
         "---- MODULE LeaseRaftF_fixed ----",
@@ -3133,6 +3503,9 @@ def test_check_tla_interface_spec_syntax_variants():
         "Spec ==\n    /\\ Init\n    /\\ [][Next]_vars",
         "Spec == (* comment *) (Init /\\ [][(Next)]_<<vars>>)",
         "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)",
+        "Spec\n  == Init /\\ []([Next]_vars)",
+        r"Spec == Init \land [][Next]_vars",
+        "Spec == " + "(" * 5000 + "Init /\\ [][Next]_vars" + ")" * 5000,
     ]
     for spec_def in valid_specs:
         ok, msg = score_outputs._check_tla_interface(prefix + spec_def + "\n====\n")
@@ -3142,6 +3515,7 @@ def test_check_tla_interface_spec_syntax_variants():
         "Spec == Init /\\ [][UNCHANGED vars]_vars",
         "Spec == Init /\\ [][FALSE]_vars",
         "Spec == Init \\/ [][Next]_vars",
+        r"Spec == Init \lor [][Next]_vars",
         "Spec == Init /\\ ([][Next]_vars \\/ FALSE)",
         "Spec == Init",
         "Spec == (Init /\\ [][Next]_otherVars)",

@@ -7,9 +7,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 REQUIRED_BUG_PROPERTIES = frozenset(
@@ -159,6 +162,32 @@ class EvaluationReport:
     details: dict[str, Any]
 
 
+def _submission_file(output_dir: Path, path: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(output_dir.resolve()) and path.is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _load_json(text: str) -> Any:
+    """Reject ambiguous duplicate keys and non-JSON numeric constants."""
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    def invalid_constant(token: str) -> None:
+        raise ValueError(f"invalid JSON constant {token}")
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
 # ---------------------------------------------------------------------------
 # SMT-LIB2 Quote-Aware Tokenizer, Symbol Normalizer & Strict AST Sanitizer
 # ---------------------------------------------------------------------------
@@ -261,19 +290,22 @@ def _extract_declared_symbols(model_smt2: str) -> set[str]:
 
 
 def _walk_check_forbidden(node: Any) -> str | None:
-    if isinstance(node, list):
-        if node and isinstance(node[0], str):
-            norm = _normalize_sym(node[0])
+    pending = [node]
+    while pending:
+        part = pending.pop()
+        if not isinstance(part, list):
+            continue
+        if part and isinstance(part[0], str):
+            norm = _normalize_sym(part[0])
             if norm in FORBIDDEN_SMT_HEADS:
                 return f"forbidden SMT command/head: {norm}"
-        for child in node:
-            err = _walk_check_forbidden(child)
-            if err:
-                return err
+        pending.extend(part)
     return None
 
 
 def validate_smt2_indinv(indinv_smt2: str, model_smt2: str) -> tuple[bool, str]:
+    if "\x00" in indinv_smt2:
+        return False, "NUL in SMT-LIB2 source"
     try:
         tokens = _tokenize_smt2(indinv_smt2)
         forms = _parse_sexps(tokens)
@@ -333,8 +365,8 @@ def validate_smt2_indinv(indinv_smt2: str, model_smt2: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-_TLC_STARTMSG_RE = re.compile(r"^@!@!@STARTMSG (\d+):(\d+) @!@!@$")
-_TLC_ENDMSG_RE = re.compile(r"^@!@!@ENDMSG (\d+) @!@!@$")
+_TLC_STARTMSG_RE = re.compile(r"^@!@!@STARTMSG ([0-9]{1,6}):([0-4]) @!@!@$")
+_TLC_ENDMSG_RE = re.compile(r"^@!@!@ENDMSG ([0-9]{1,6}) @!@!@$")
 
 
 def _parse_tlc_tool_messages(out: str) -> list[tuple[int, int, str]]:
@@ -344,30 +376,28 @@ def _parse_tlc_tool_messages(out: str) -> list[tuple[int, int, str]]:
     frames (with strings quoted and newlines escaped), separating model output from
     checker-generated diagnostics.
     """
+    if not isinstance(out, str):
+        return []
     messages: list[tuple[int, int, str]] = []
     stack: list[tuple[int, int, list[str]]] = []
-    for raw_line in out.splitlines():
+    for raw_line in out.split("\n"):
         line = raw_line.rstrip("\r")
         m_start = _TLC_STARTMSG_RE.match(line)
         if m_start:
             stack.append((int(m_start.group(1)), int(m_start.group(2)), []))
             continue
         m_end = _TLC_ENDMSG_RE.match(line)
-        if m_end and stack:
-            end_code = int(m_end.group(1))
-            if stack[-1][0] == end_code:
-                code, sev, body_lines = stack.pop()
-                messages.append((code, sev, "\n".join(body_lines).strip()))
-            else:
-                for idx in range(len(stack) - 1, -1, -1):
-                    if stack[idx][0] == end_code:
-                        code, sev, body_lines = stack.pop(idx)
-                        messages.append((code, sev, "\n".join(body_lines).strip()))
-                        break
+        if m_end:
+            if not stack or stack[-1][0] != int(m_end.group(1)):
+                return []
+            code, sev, body_lines = stack.pop()
+            messages.append((code, sev, "\n".join(body_lines).strip()))
             continue
+        if line.startswith(("@!@!@STARTMSG", "@!@!@ENDMSG")):
+            return []
         if stack:
             stack[-1][2].append(line)
-    return messages
+    return [] if stack else messages
 
 
 def _tlc_invariant_violated(rc: int, out: str, inv_name: str) -> bool:
@@ -377,7 +407,10 @@ def _tlc_invariant_violated(rc: int, out: str, inv_name: str) -> bool:
     exact_beh = f"Invariant {inv_name} is violated."
     exact_init = f"Invariant {inv_name} is violated by the initial state"
     for code, sev, body in _parse_tlc_tool_messages(out):
-        if sev == 1 and code in (2107, 2110) and body.startswith((exact_beh, exact_init)):
+        if sev == 1 and (
+            (code == 2110 and body == exact_beh)
+            or (code == 2107 and body.startswith(exact_init + ":"))
+        ):
             return True
     return False
 
@@ -393,7 +426,7 @@ def _tlc_property_violated(rc: int, out: str, prop_name: str) -> bool:
     for code, sev, body in _parse_tlc_tool_messages(out):
         if sev != 1:
             continue
-        if code == 2112 and body.startswith(act_prefix):
+        if code == 2112 and body == act_prefix:
             return True
         if code == 2108 and body.startswith(init_prefix):
             return True
@@ -412,14 +445,18 @@ def _tlc_clean_pass(rc: int, out: str, *, require_complete: bool = False) -> boo
     # TLC severities: 0=NONE, 1=ERROR, 2=TLCBUG, 3=WARNING, 4=STATE
     if any(sev in (1, 2) for _, sev, _ in msgs):
         return False
-    if require_complete:
-        return any(
-            code == 2193
-            and sev == 0
-            and "Model checking completed. No error has been found." in body
-            for code, sev, body in msgs
-        )
-    return any(code in (2193, 2186, 2209) and sev == 0 for code, sev, _ in msgs)
+    # TLC emits 2193 for a complete search or 2209 for simulation, then 2186 on exit.
+    passed = False
+    for code, sev, body in msgs:
+        if sev != 0:
+            continue
+        if code == 2193 and body.startswith("Model checking completed. No error has been found."):
+            passed = True
+        if not require_complete and code == 2209 and body.startswith("Progress("):
+            passed = True
+        if passed and code == 2186 and body.startswith("Finished in "):
+            return True
+    return False
 
 
 def _run_tlc(
@@ -430,9 +467,17 @@ def _run_tlc(
     java_bin: str,
     tla_jar: str,
     extra_args: list[str] | None = None,
-    timeout_s: int = 30,
+    timeout_s: float = 30,
+    deadline: float | None = None,
 ) -> tuple[int, str]:
-    meta_dir = tempfile.mkdtemp(prefix="tlc_meta_", dir=str(work_dir))
+    if deadline is not None:
+        timeout_s = min(timeout_s, deadline - monotonic())
+        if timeout_s <= 0:
+            return 124, "TLC batch timed out"
+    try:
+        meta_dir = tempfile.mkdtemp(prefix="tlc_meta_", dir=str(work_dir))
+    except OSError as exc:
+        return 125, f"TLC setup failed: {exc}"
     cmd = [
         java_bin,
         f"-Djava.io.tmpdir={meta_dir}",
@@ -465,9 +510,10 @@ def _run_tlc(
             timeout=timeout_s,
         )
         return proc.returncode, proc.stdout + "\n" + proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        return 124, f"TIMEOUT({timeout_s}s)\n{out}"
+    except subprocess.TimeoutExpired:
+        return 124, f"TIMEOUT({timeout_s}s)"
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        return 125, f"TLC execution failed: {exc}"
     finally:
         shutil.rmtree(meta_dir, ignore_errors=True)
 
@@ -482,12 +528,14 @@ def _tla_val(v: Any) -> str:
         return "TRUE" if v else "FALSE"
     if isinstance(v, int):
         return str(v)
-    if isinstance(v, str):
-        return f'"{v}"'
+    if isinstance(v, str) and v.isprintable():
+        return json.dumps(v, ensure_ascii=False)
     raise ValueError(f"Unsupported trace arg value: {v!r}")
 
 
-def _build_step_expr(action: str, args: dict[str, Any]) -> str:
+def _build_step_expr(action: str, args: dict[str, Any], *, probe: bool = False) -> str:
+    # Only the canonical buggy module has a fixed helper vocabulary.
+    prefix = "Eval" if probe else ""
     if action == "BecomeCandidate":
         return f"BecomeCandidate({_tla_val(args['n'])})"
     if action == "HandleRequestVote":
@@ -504,9 +552,9 @@ def _build_step_expr(action: str, args: dict[str, Any]) -> str:
         ni = int(args["nextIdx"])
         return (
             f"(/\\ ReplicateEntry({l}, {f}) "
-            f"/\\ {ni} > snapIdx[{f}] /\\ {ni} > snapIdx[{l}] /\\ {ni} <= LastLogIdx({l}) "
-            f"/\\ ((log'[{f}] = log[{f}] /\\ {ni} <= LastLogIdx({f}) /\\ LogTerm({f}, {ni}) = LogTerm({l}, {ni})) "
-            f"\\/ (LastLogIdx({f})' = {ni} /\\ LogTerm({f}, {ni})' = LogTerm({l}, {ni}) /\\ LogVal({f}, {ni})' = LogVal({l}, {ni}))))"
+            f"/\\ {ni} > snapIdx[{f}] /\\ {ni} > snapIdx[{l}] /\\ {ni} <= {prefix}LastLogIdx({l}) "
+            f"/\\ ((log'[{f}] = log[{f}] /\\ {ni} <= {prefix}LastLogIdx({f}) /\\ {prefix}LogTerm({f}, {ni}) = {prefix}LogTerm({l}, {ni})) "
+            f"\\/ ({prefix}LastLogIdx({f})' = {ni} /\\ {prefix}LogTerm({f}, {ni})' = {prefix}LogTerm({l}, {ni}) /\\ {prefix}LogVal({f}, {ni})' = {prefix}LogVal({l}, {ni}))))"
         )
     if action == "AdvanceCommit":
         return f"AdvanceCommit({_tla_val(args['l'])}, {int(args['idx'])})"
@@ -532,8 +580,8 @@ def _build_step_expr(action: str, args: dict[str, Any]) -> str:
         now_expr = "realTime" if args["now"] == "realTime" else str(int(args["now"]))
         return (
             f"(/\\ GrantLease({f}, {l}) "
-            f"/\\ {now_expr} \\in ClockReadings "
-            f"/\\ leasePromiseUntil'[{f}] = Max(leasePromiseUntil[{f}], {now_expr} + LeaseDur))"
+            f"/\\ {now_expr} \\in (realTime - MaxDrift)..(realTime + MaxDrift) "
+            f"/\\ leasePromiseUntil'[{f}] = {prefix}Max(leasePromiseUntil[{f}], {now_expr} + LeaseDur))"
         )
     if action == "ConfirmLease":
         return f"ConfirmLease({_tla_val(args['l'])})"
@@ -563,7 +611,28 @@ def _build_probe_step_expr(action: str, args: dict[str, Any]) -> str:
         )
     if action == "PublishSnap":
         return r"(snapMsgs' /= snapMsgs /\ \A x \in Nodes : snapIdx'[x] = snapIdx[x])"
-    return _build_step_expr(action, args)
+    return _build_step_expr(action, args, probe=True)
+
+
+_TRACE_ARGS = {
+    "Init": (),
+    "BecomeCandidate": ("n",),
+    "HandleRequestVote": ("v", "c"),
+    "BecomeLeader": ("n",),
+    "ClientWrite": ("l", "val"),
+    "AppendNoop": ("l",),
+    "ReplicateEntry": ("l", "f", "nextIdx"),
+    "AdvanceCommit": ("l", "idx"),
+    "CompactLog": ("n", "idx"),
+    "HandleInstallSnapshot": ("f", "term", "lastIdx", "lastTerm", "lastVal"),
+    "StartLeaseRound": ("l", "now"),
+    "GrantLease": ("f", "l", "now"),
+    "ConfirmLease": ("l",),
+    "LeaseRead": ("l",),
+    "EmitFencedWrite": ("l",),
+    "CrashRestart": ("n",),
+    "TickClock": (),
+}
 
 
 def _verify_single_trace(
@@ -571,7 +640,9 @@ def _verify_single_trace(
     buggy_tla_path: Path,
     java_bin: str,
     tla_jar: str,
+    deadline: float | None = None,
 ) -> tuple[bool, str, str | None]:
+    run_tlc = partial(_run_tlc, deadline=deadline)
     if not isinstance(trace_data, dict):
         return False, "trace document must be a JSON object", None
     violated_prop = str(trace_data.get("violated_property", ""))
@@ -581,25 +652,37 @@ def _verify_single_trace(
     steps = trace_data.get("steps")
     if not isinstance(constants, dict) or not isinstance(steps, list) or len(steps) < 2:
         return False, "invalid constants or steps", None
-    if not isinstance(steps[0], dict) or steps[0].get("action") != "Init":
+    if (
+        not isinstance(steps[0], dict)
+        or steps[0].get("action") != "Init"
+        or steps[0].get("args", {}) != {}
+    ):
         return False, "steps[0] must be an Init object", None
     if any(not isinstance(s, dict) for s in steps[1:]):
         return False, "all trace steps must be JSON objects", None
     if len(steps) > 40:
         return False, "trace too long (>40 steps)", None
 
-    try:
-        nodes = [str(x) for x in constants["Nodes"]]
-        values = [str(x) for x in constants["Values"]]
-        max_term = int(constants["MaxTerm"])
-        max_log = int(constants["MaxLogLen"])
-        max_clock = int(constants["MaxClock"])
-        max_drift = int(constants["MaxDrift"])
-        lease_dur = int(constants["LeaseDur"])
-        max_fence = int(constants["MaxFenceWrites"])
-        max_reads = int(constants["MaxReads"])
-    except (KeyError, TypeError, ValueError) as exc:
-        return False, f"missing/invalid constants: {exc}", None
+    nodes = constants.get("Nodes")
+    values = constants.get("Values")
+    numeric = (
+        "MaxTerm",
+        "MaxLogLen",
+        "MaxClock",
+        "MaxDrift",
+        "LeaseDur",
+        "MaxFenceWrites",
+        "MaxReads",
+    )
+    if not (
+        isinstance(nodes, list)
+        and isinstance(values, list)
+        and all(isinstance(x, str) and x.isprintable() for x in nodes + values)
+        and all(_is_strict_int(constants.get(key)) and constants[key] >= 0 for key in numeric)
+    ):
+        return False, "missing/invalid constants", None
+    max_drift = constants["MaxDrift"]
+    lease_dur = constants["LeaseDur"]
 
     if (
         len(nodes) < 3
@@ -619,12 +702,19 @@ def _verify_single_trace(
     step_disj = []
     try:
         for idx, step in enumerate(steps[1:]):
-            act_name = str(step["action"])
-            act_args = step.get("args")
-            if act_args is None:
-                act_args = {}
-            if not isinstance(act_args, dict):
-                return False, f"step {idx + 1} args must be a JSON object", None
+            act_name = step["action"]
+            act_args = step.get("args", {})
+            if not isinstance(act_args, dict) or set(act_args) != set(_TRACE_ARGS[act_name]):
+                return False, f"step {idx + 1} invalid args", None
+            for key, value in act_args.items():
+                if key in ("n", "v", "c", "l", "f"):
+                    valid = value in nodes
+                elif key in ("val", "lastVal"):
+                    valid = isinstance(value, str) and value.isprintable()
+                else:
+                    valid = _is_strict_int(value)
+                if not valid:
+                    return False, f"step {idx + 1} invalid {key}", None
             expr = _build_step_expr(act_name, act_args)
             if act_name == "StartLeaseRound":
                 ldr = _tla_val(act_args["l"])
@@ -672,19 +762,10 @@ def _verify_single_trace(
         "====\n"
     )
 
-    nodes_tla = "{" + ", ".join(f'"{n}"' for n in nodes) + "}"
-    vals_tla = "{" + ", ".join(f'"{v}"' for v in values) + "}"
-    const_block = (
-        "CONSTANTS\n"
-        f"  Nodes = {nodes_tla}\n"
-        f"  Values = {vals_tla}\n"
-        f"  MaxTerm = {max_term}\n"
-        f"  MaxLogLen = {max_log}\n"
-        f"  MaxClock = {max_clock}\n"
-        f"  MaxDrift = {max_drift}\n"
-        f"  LeaseDur = {lease_dur}\n"
-        f"  MaxFenceWrites = {max_fence}\n"
-        f"  MaxReads = {max_reads}\n"
+    nodes_tla = "{" + ", ".join(_tla_val(n) for n in nodes) + "}"
+    vals_tla = "{" + ", ".join(_tla_val(v) for v in values) + "}"
+    const_block = f"CONSTANTS\n  Nodes = {nodes_tla}\n  Values = {vals_tla}\n" + "".join(
+        f"  {key} = {constants[key]}\n" for key in numeric
     )
     base_cfg = "SPECIFICATION ReplaySpec\n" + const_block
     prefix_cfg = "SPECIFICATION PrefixSpec\n" + const_block
@@ -696,7 +777,7 @@ def _verify_single_trace(
         (wdir / "TraceReplay.tla").write_text(replay_tla, encoding="utf-8")
 
         (wdir / "reach.cfg").write_text(base_cfg + "INVARIANT NotFinished\n", encoding="utf-8")
-        rc1, out1 = _run_tlc(
+        rc1, out1 = run_tlc(
             wdir, "TraceReplay.tla", "reach.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         if not _tlc_invariant_violated(rc1, out1, "NotFinished"):
@@ -707,7 +788,7 @@ def _verify_single_trace(
         (wdir / "prefix.cfg").write_text(
             prefix_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8"
         )
-        rc_pre, out_pre = _run_tlc(
+        rc_pre, out_pre = run_tlc(
             wdir, "TraceReplay.tla", "prefix.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         if not _tlc_clean_pass(rc_pre, out_pre, require_complete=True):
@@ -718,7 +799,7 @@ def _verify_single_trace(
             )
 
         (wdir / "viol.cfg").write_text(base_cfg + f"{prop_kw} {violated_prop}\n", encoding="utf-8")
-        rc2, out2 = _run_tlc(
+        rc2, out2 = run_tlc(
             wdir, "TraceReplay.tla", "viol.cfg", java_bin=java_bin, tla_jar=tla_jar, timeout_s=60
         )
         violated = (
@@ -734,7 +815,7 @@ def _verify_single_trace(
             (wdir / "stale_cause.cfg").write_text(
                 base_cfg + "INVARIANT NoStaleAckCausedOverlap\n", encoding="utf-8"
             )
-            rc_sc, out_sc = _run_tlc(
+            rc_sc, out_sc = run_tlc(
                 wdir,
                 "TraceReplay.tla",
                 "stale_cause.cfg",
@@ -744,11 +825,13 @@ def _verify_single_trace(
             )
             if _tlc_invariant_violated(rc_sc, out_sc, "NoStaleAckCausedOverlap"):
                 lme_cause = "stale_acks"
+            elif not _tlc_clean_pass(rc_sc, out_sc, require_complete=True):
+                return False, f"stale-ack causality check failed (rc={rc_sc})", None
             else:
                 (wdir / "fresh_cause.cfg").write_text(
                     base_cfg + "INVARIANT NoFreshOverlap\n", encoding="utf-8"
                 )
-                rc_fc, out_fc = _run_tlc(
+                rc_fc, out_fc = run_tlc(
                     wdir,
                     "TraceReplay.tla",
                     "fresh_cause.cfg",
@@ -756,11 +839,9 @@ def _verify_single_trace(
                     tla_jar=tla_jar,
                     timeout_s=60,
                 )
-                lme_cause = (
-                    "skew_or_vote"
-                    if _tlc_invariant_violated(rc_fc, out_fc, "NoFreshOverlap")
-                    else "other"
-                )
+                if not _tlc_invariant_violated(rc_fc, out_fc, "NoFreshOverlap"):
+                    return False, f"fresh-lease causality check failed (rc={rc_fc})", None
+                lme_cause = "skew_or_vote"
 
     return True, "verified", lme_cause
 
@@ -773,15 +854,17 @@ def evaluate_bug_traces(
     tla_jar: str,
 ) -> tuple[bool, dict[str, Any]]:
     report_path = output_dir / "bug_report.json"
-    if not report_path.is_file():
+    if not _submission_file(output_dir, report_path):
         return False, {"error": "missing bug_report.json"}
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        report = _load_json(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         return False, {"error": f"invalid bug_report.json: {exc}"}
     if not isinstance(report, dict):
         return False, {"error": "bug_report.json must be a JSON object"}
 
+    if report.get("protocol") != "LeaseRaft-F":
+        return False, {"error": "expected protocol LeaseRaft-F"}
     bugs = report.get("bugs")
     if not isinstance(bugs, list):
         return False, {"error": "bug_report.json missing bugs list"}
@@ -793,6 +876,7 @@ def evaluate_bug_traces(
     has_skew_or_vote_trace = False
     seen_ids: set[str] = set()
     seen_files: set[str] = set()
+    seen_steps: set[str] = set()
     entry_errors: list[str] = []
     per_bug: dict[str, Any] = {}
     tasks_to_run: list[tuple[str, str, dict[str, Any], str]] = []
@@ -836,15 +920,15 @@ def evaluate_bug_traces(
             per_bug[bid] = {"ok": False, "error": err}
             entry_errors.append(f"{bid}: {err}")
             continue
-        tpath = (output_dir / trel).resolve()
-        if not tpath.is_relative_to(output_dir.resolve()) or not tpath.is_file():
+        tpath = output_dir / trel
+        if Path(trel).parts != ("traces", f"{bid}.json") or not _submission_file(output_dir, tpath):
             err = f"missing trace file {trel}"
             per_bug[bid] = {"ok": False, "error": err}
             entry_errors.append(f"{bid}: {err}")
             continue
         try:
-            tdata = json.loads(tpath.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            tdata = _load_json(tpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
             err = f"invalid trace json: {exc}"
             per_bug[bid] = {"ok": False, "error": err}
             entry_errors.append(f"{bid}: {err}")
@@ -854,12 +938,26 @@ def evaluate_bug_traces(
             per_bug[bid] = {"ok": False, "error": err}
             entry_errors.append(f"{bid}: {err}")
             continue
-        if tdata.get("violated_property") != vprop:
-            err = "violated_property mismatch between report and trace"
+        if tdata.get("bug_id") != bid or tdata.get("violated_property") != vprop:
+            err = "bug_id or violated_property mismatch between report and trace"
             per_bug[bid] = {"ok": False, "error": err}
             entry_errors.append(f"{bid}: {err}")
             continue
-        sig = json.dumps({"vprop": vprop, "steps": tdata.get("steps")}, sort_keys=True)
+        steps = tdata.get("steps")
+        if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+            entry_errors.append(f"{bid}: invalid steps")
+            continue
+        try:
+            sig = json.dumps(
+                [(step.get("action"), step.get("args", {})) for step in steps], sort_keys=True
+            )
+        except (ValueError, RecursionError) as exc:
+            entry_errors.append(f"{bid}: invalid step data: {exc}")
+            continue
+        if sig in seen_steps:
+            entry_errors.append(f"{bid}: duplicate trace steps")
+            continue
+        seen_steps.add(sig)
         tasks_to_run.append((bid, vprop, tdata, sig))
 
     if entry_errors or not tasks_to_run:
@@ -870,6 +968,8 @@ def evaluate_bug_traces(
             "per_bug": per_bug,
         }
 
+    # The ALE driver allows 3,300 s for the whole evaluation, including later gates.
+    deadline = monotonic() + 660
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [
             (
@@ -877,12 +977,23 @@ def evaluate_bug_traces(
                 vprop,
                 tdata,
                 sig,
-                pool.submit(_verify_single_trace, tdata, buggy_tla_path, java_bin, tla_jar),
+                pool.submit(
+                    _verify_single_trace, tdata, buggy_tla_path, java_bin, tla_jar, deadline
+                ),
             )
             for bid, vprop, tdata, sig in tasks_to_run
         ]
         for bid, vprop, tdata, sig, fut in futs:
-            ok, msg, lme_kind = fut.result()
+            try:
+                ok, msg, lme_kind = fut.result()
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                subprocess.SubprocessError,
+            ) as exc:
+                ok, msg, lme_kind = False, f"replay failed: {type(exc).__name__}: {exc}", None
             per_bug[bid] = {"ok": ok, "violated_property": vprop, "msg": msg}
             if ok:
                 verified_props.add(vprop)
@@ -917,7 +1028,7 @@ def evaluate_bug_traces(
 
 
 # ---------------------------------------------------------------------------
-# Pillar 2: Repaired TLA+ Spec (BFS + Sim + 7 Attacks + 6 Hardened Witnesses + .cfg)
+# Pillar 2: Repaired TLA+ Spec (BFS, simulation, directed attacks, witnesses and .cfg)
 # ---------------------------------------------------------------------------
 
 
@@ -975,6 +1086,7 @@ def _strip_tla_comments(src: str) -> str:
                 while i < n and src[i] != "\n":
                     i += 1
             elif ch == "(" and nxt == "*":
+                out.append(" ")
                 depth = 1
                 i += 2
             else:
@@ -985,39 +1097,35 @@ def _strip_tla_comments(src: str) -> str:
 
 def _strip_outer_parens(expr: str) -> str:
     s = expr.strip()
-    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        depth = 0
-        in_str = False
-        closes_at_end = True
-        i = 0
-        while i < len(s):
-            ch = s[i]
-            if in_str:
-                if ch == "\\" and i + 1 < len(s):
-                    i += 2
-                    continue
-                if ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0 and i != len(s) - 1:
-                        closes_at_end = False
-                        break
-            i += 1
-        if closes_at_end and depth == 0:
-            s = s[1:-1].strip()
-        else:
-            break
-    return s
+    if not (s.startswith("(") and s.endswith(")")):
+        return s
+    # Match once so deeply parenthesized inputs do not require a rescan per layer.
+    opens: list[int] = []
+    pairs: dict[int, int] = {}
+    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[()]', s):
+        if token[0] == "(":
+            opens.append(token.start())
+        elif token[0] == ")":
+            if not opens:
+                return s
+            pairs[opens.pop()] = token.end()
+    start, end = 0, len(s)
+    while pairs.get(start) == end:
+        start += 1
+        end -= 1
+        while start < end and s[start].isspace():
+            start += 1
+        while start < end and s[end - 1].isspace():
+            end -= 1
+    return s[start:end]
+
+
+_TLA_CONJUNCTION = re.compile(r"/\\|\\land\b")
+_TLA_WEAKENING_OP = re.compile(r"\\/|\\lor\b|=>|<=>|\\equiv\b")
 
 
 def _split_top_level_conjuncts(expr: str) -> list[str] | None:
-    """Split a TLA+ formula into flattened top-level `/\\` conjuncts, rejecting top-level `\\/` or `=>`."""
+    """Flatten top-level conjunctions, rejecting disjunction, implication and equivalence."""
     s = _strip_outer_parens(expr)
     if not s:
         return None
@@ -1074,18 +1182,15 @@ def _split_top_level_conjuncts(expr: str) -> list[str] | None:
             return None
         at_top = paren == 0 and bracket == 0 and brace == 0 and angle == 0
         if at_top:
-            if ch == "\\" and nxt == "/":
+            if _TLA_WEAKENING_OP.match(s, i):
                 return None
-            if ch == "=" and nxt == ">":
-                return None
-            if ch == "<" and s[i : i + 3] == "<=>":
-                return None
-            if ch == "/" and nxt == "\\":
+            conjunction = _TLA_CONJUNCTION.match(s, i)
+            if conjunction:
                 piece = "".join(cur).strip()
                 if piece:
                     parts.append(piece)
                 cur = []
-                i += 2
+                i = conjunction.end()
                 continue
         cur.append(ch)
         i += 1
@@ -1111,7 +1216,9 @@ def _split_top_level_conjuncts(expr: str) -> list[str] | None:
 
 def _check_spec_formula(cleaned_src: str) -> tuple[bool, str]:
     """Structurally verify `Spec` defines `Init /\\ [][Next]_vars` regardless of valid TLA+ formatting."""
-    lines = cleaned_src.splitlines()
+    lines = re.sub(
+        r"(?m)^([ \t]*[A-Za-z_][A-Za-z0-9_]*)[ \t]*\n\s*==", r"\1 ==", cleaned_src
+    ).splitlines()
     spec_bodies: list[str] = []
     top_delim_re = re.compile(
         r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?\s*==|={4,}|-{4,}|"
@@ -1142,7 +1249,11 @@ def _check_spec_formula(cleaned_src: str) -> tuple[bool, str]:
         if c == "Init":
             has_init = True
             continue
-        m_box = re.match(r"^\[\s*\]\s*\[\s*(.+?)\s*\]_\s*(.+)$", c, flags=re.DOTALL)
+        m_box = (
+            re.fullmatch(r"\[(.+?)\]_(.+)", _strip_outer_parens(c[2:]), flags=re.DOTALL)
+            if c.startswith("[]")
+            else None
+        )
         if m_box:
             act = _strip_outer_parens(m_box.group(1))
             sub = _strip_outer_parens(m_box.group(2))
@@ -1151,7 +1262,7 @@ def _check_spec_formula(cleaned_src: str) -> tuple[bool, str]:
                 continue
             return False, "Spec temporal action must be [][Next]_vars"
         if re.fullmatch(
-            r"(?:WF|SF)_\s*(?:vars|\(\s*vars\s*\)|<<\s*vars\s*>>)\s*\(\s*.+\s*\)",
+            r"(?:WF|SF)_\s*(?:vars|\(\s*vars\s*\)|<<\s*vars\s*>>)\s*\(.+\)",
             c,
             flags=re.DOTALL,
         ):
@@ -1170,26 +1281,52 @@ def _check_tla_interface(tla_src: str) -> tuple[bool, str]:
         if not re.search(rf"\b{v}\b", cleaned):
             return False, f"missing required variable {v}"
     for act in REQUIRED_TLA_ACTIONS:
-        if not re.search(rf"^\s*{act}\s*(\(|==)", cleaned, flags=re.MULTILINE):
+        if not re.search(rf"^[ \t]*{act}\s*(\(|==)", cleaned, flags=re.MULTILINE):
             return False, f"missing required action definition {act}"
     for inv in REQUIRED_TLA_SAFETY_INVS:
-        if not re.search(rf"^\s*{inv}\s*==", cleaned, flags=re.MULTILINE):
+        if not re.search(rf"^[ \t]*{inv}\s*==", cleaned, flags=re.MULTILINE):
             return False, f"missing required safety invariant definition {inv}"
     for prop in REQUIRED_TLA_ACTION_PROPS:
-        if not re.search(rf"^\s*{prop}\s*==", cleaned, flags=re.MULTILINE):
+        if not re.search(rf"^[ \t]*{prop}\s*==", cleaned, flags=re.MULTILINE):
             return False, f"missing required action property definition {prop}"
     return _check_spec_formula(cleaned)
 
 
 def _check_cfg_interface(cfg_src: str) -> tuple[bool, str]:
-    # Strip TLA+ line comments (\* ...) and block comments ((* ... *)) before checking named invariants/properties
-    cleaned = re.sub(r"\(\*.*?\*\)", " ", cfg_src, flags=re.DOTALL)
-    cleaned = re.sub(r"\\\*[^\n]*", "", cleaned)
+    cleaned = _strip_tla_comments(cfg_src)
+    tokens = re.findall(r'"(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*|\S', cleaned)
+    invs: set[str] = set()
+    props: set[str] = set()
+    section = None
+    for token in tokens:
+        if token in {"INVARIANT", "INVARIANTS"}:
+            section = invs
+        elif token in {"PROPERTY", "PROPERTIES"}:
+            section = props
+        elif token in {
+            "CONSTANT",
+            "CONSTANTS",
+            "INIT",
+            "NEXT",
+            "SPECIFICATION",
+            "CONSTRAINT",
+            "CONSTRAINTS",
+            "ACTION_CONSTRAINT",
+            "ACTION_CONSTRAINTS",
+            "SYMMETRY",
+            "VIEW",
+            "ALIAS",
+            "POSTCONDITION",
+            "CHECK_DEADLOCK",
+        }:
+            section = None
+        elif section is not None:
+            section.add(token)
     for inv in REQUIRED_TLA_SAFETY_INVS:
-        if not re.search(rf"\b{inv}\b", cleaned):
+        if inv not in invs:
             return False, f"LeaseRaftF_fixed.cfg must include required safety invariant {inv}"
     for prop in REQUIRED_TLA_ACTION_PROPS:
-        if not re.search(rf"\b{prop}\b", cleaned):
+        if prop not in props:
             return False, f"LeaseRaftF_fixed.cfg must include required property {prop}"
     return True, "ok"
 
@@ -1929,13 +2066,16 @@ def evaluate_fixed_tla(
 ) -> tuple[bool, dict[str, Any]]:
     tla_path = output_dir / "spec" / "LeaseRaftF_fixed.tla"
     cfg_path = output_dir / "spec" / "LeaseRaftF_fixed.cfg"
-    if not tla_path.is_file():
+    if not _submission_file(output_dir, tla_path):
         return False, {"error": "missing output/spec/LeaseRaftF_fixed.tla"}
-    if not cfg_path.is_file():
+    if not _submission_file(output_dir, cfg_path):
         return False, {"error": "missing output/spec/LeaseRaftF_fixed.cfg"}
 
-    tla_src = tla_path.read_text(encoding="utf-8", errors="replace")
-    cfg_src = cfg_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        tla_src = tla_path.read_text(encoding="utf-8")
+        cfg_src = cfg_path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        return False, {"error": f"invalid fixed TLA+ or cfg: {exc}"}
     iface_ok, iface_msg = _check_tla_interface(tla_src)
     if not iface_ok:
         return False, {"error": f"interface violation: {iface_msg}"}
@@ -1944,6 +2084,7 @@ def evaluate_fixed_tla(
         return False, {"error": f"cfg interface violation: {cfg_iface_msg}"}
 
     results: dict[str, Any] = {}
+    run_tlc = partial(_run_tlc, deadline=monotonic() + 1200)
     with tempfile.TemporaryDirectory(prefix="ale_fixed_") as tmp:
         wdir = Path(tmp)
         (wdir / "LeaseRaftF_fixed.tla").write_text(tla_src, encoding="utf-8")
@@ -1979,7 +2120,7 @@ def evaluate_fixed_tla(
         )
 
         # 1. Verify submitted LeaseRaftF_fixed.cfg parses and passes TLC smoke
-        rc_cfg, out_cfg = _run_tlc(
+        rc_cfg, out_cfg = run_tlc(
             wdir,
             "LeaseRaftF_fixed.tla",
             "LeaseRaftF_fixed.cfg",
@@ -1991,7 +2132,7 @@ def evaluate_fixed_tla(
         ok_cfg = _tlc_clean_pass(rc_cfg, out_cfg, require_complete=False)
         results["submitted_cfg_valid"] = {"ok": ok_cfg, "rc": rc_cfg}
 
-        # 2. Exhaustive BFS + focused simulations + 8 directed deterministic adversarial attack probes
+        # 2. Exhaustive BFS, focused simulations and directed adversarial probes
         safety_jobs: list[tuple[str, str, str, list[str]]] = [
             # True Exhaustive BFS with symmetry on compact consensus + snapshot space!
             (
@@ -2683,7 +2824,7 @@ def evaluate_fixed_tla(
                 )
                 else 120
             )
-            rc, out = _run_tlc(
+            rc, out = run_tlc(
                 wdir,
                 mod_file,
                 cfg_name,
@@ -2697,7 +2838,7 @@ def evaluate_fixed_tla(
                 # Confirm a client value commit (\in Values) is genuinely reachable inside the no-op-permitting BFS!
                 reach_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotBfsClientCommitReached\n"
                 (wdir / f"{name}_reach.cfg").write_text(reach_cfg, encoding="utf-8")
-                rc_reach, out_reach = _run_tlc(
+                rc_reach, out_reach = run_tlc(
                     wdir,
                     mod_file,
                     f"{name}_reach.cfg",
@@ -2710,7 +2851,7 @@ def evaluate_fixed_tla(
                 # Verify probe genuinely reached its intended setup before the guarded unsafe step
                 setup_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotAtkSetupReached\n"
                 (wdir / f"{name}_setup.cfg").write_text(setup_cfg, encoding="utf-8")
-                rc_setup, out_setup = _run_tlc(
+                rc_setup, out_setup = run_tlc(
                     wdir,
                     mod_file,
                     f"{name}_setup.cfg",
@@ -2859,7 +3000,7 @@ def evaluate_fixed_tla(
             )
             cfg_name = f"{wname}.cfg"
             (wdir / cfg_name).write_text(wcfg, encoding="utf-8")
-            rc, out = _run_tlc(
+            rc, out = run_tlc(
                 wdir,
                 mod_file,
                 cfg_name,
@@ -2973,7 +3114,7 @@ def evaluate_fixed_tla(
             pcfg = f"INIT {init_op}\nNEXT {next_op}\n{prop_consts}{kind} {prop_name}\n"
             cfg_name = f"{cname}.cfg"
             (wdir / cfg_name).write_text(pcfg, encoding="utf-8")
-            rc, out = _run_tlc(
+            rc, out = run_tlc(
                 wdir,
                 "EvalPropSemantics.tla",
                 cfg_name,
@@ -3001,34 +3142,13 @@ def evaluate_fixed_tla(
 
 
 # ---------------------------------------------------------------------------
-# Pillar 3a: Parametric N-Node Quantified Z3 SMT Inductive Proof (11 Queries!)
+# Pillar 3a: Parametric N-Node Quantified Z3 SMT Inductive Proof
 # ---------------------------------------------------------------------------
 
-
-def evaluate_z3_indinv(
-    output_dir: Path,
-    trusted_model_smt2_path: Path,
-    *,
-    python_z3_bin: str,
-) -> tuple[bool, dict[str, Any]]:
-    indinv_path = output_dir / "proof" / "lease_fencing_indinv.smt2"
-    if not indinv_path.is_file():
-        return False, {"error": "missing output/proof/lease_fencing_indinv.smt2"}
-    model_src = trusted_model_smt2_path.read_text(encoding="utf-8")
-    indinv_src = indinv_path.read_text(encoding="utf-8", errors="replace")
-
-    valid, msg = validate_smt2_indinv(indinv_src, model_src)
-    if not valid:
-        return False, {"error": f"SMT sanitizer rejected IndInv: {msg}"}
-
-    z3_runner = r"""
-import json, sys, time, z3
-from pathlib import Path
-model = Path(sys.argv[1]).read_text(encoding="utf-8")
-inv = Path(sys.argv[2]).read_text(encoding="utf-8")
+_Z3_QUERY_TIMEOUT_S = 12
 
 # Sound quantifier instantiations of ModelAxioms (separate Old-Old and New-New quorum intersection)
-q_hints = '''
+_Z3_HINTS = """
 (assert (=> (and (isOldQ __vc_qO) (isOldQ (activeLeaseOldQ __vc_s))) (and (mem (qinterOld __vc_qO (activeLeaseOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (activeLeaseOldQ __vc_s)) (activeLeaseOldQ __vc_s)))))
 (assert (=> (and (isNewQ __vc_qN) (isNewQ (activeLeaseNewQ __vc_s))) (and (mem (qinterNew __vc_qN (activeLeaseNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (activeLeaseNewQ __vc_s)) (activeLeaseNewQ __vc_s)))))
 (assert (=> (and (isOldQ __vc_qO) (isOldQ (lastFenceOldQ __vc_s))) (and (mem (qinterOld __vc_qO (lastFenceOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (lastFenceOldQ __vc_s)) (lastFenceOldQ __vc_s)))))
@@ -3039,14 +3159,14 @@ q_hints = '''
 (assert (=> (and (isNewQ __vc_qN) (isNewQ (jointNewQ __vc_s))) (and (mem (qinterNew __vc_qN (jointNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (jointNewQ __vc_s)) (jointNewQ __vc_s)))))
 (assert (forall ((__vc_x Node)) (=> (and (= (role-of __vc_s __vc_x) 2) (isOldQ __vc_qO) (isOldQ (leader-oldq-of __vc_s __vc_x))) (and (mem (qinterOld __vc_qO (leader-oldq-of __vc_s __vc_x)) __vc_qO) (mem (qinterOld __vc_qO (leader-oldq-of __vc_s __vc_x)) (leader-oldq-of __vc_s __vc_x))))))
 (assert (forall ((__vc_x Node)) (=> (and (= (role-of __vc_s __vc_x) 2) (isNewQ __vc_qN) (isNewQ (leader-newq-of __vc_s __vc_x))) (and (mem (qinterNew __vc_qN (leader-newq-of __vc_s __vc_x)) __vc_qN) (mem (qinterNew __vc_qN (leader-newq-of __vc_s __vc_x)) (leader-newq-of __vc_s __vc_x))))))
-'''
+"""
 
-sanity_queries = {
+_Z3_SANITY = {
     "sanity_init_sat": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (Init __vc_s))\n(check-sat)\n",
     "sanity_not_safety_sat": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (not (Safety __vc_s)))\n(check-sat)\n",
 }
 
-queries = {
+_Z3_QUERIES = {
     "base": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (Init __vc_s))\n(assert (not (IndInv __vc_s)))\n(check-sat)\n",
     "safety": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (IndInv __vc_s))\n(assert (not (Safety __vc_s)))\n(check-sat)\n",
 }
@@ -3055,67 +3175,115 @@ for name, expr, use_hints in [
     ("trans_CastVote", "(Trans_CastVote __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
     ("trans_ElectLeader", "(Trans_ElectLeader __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
     ("trans_ProposeJoint", "(Trans_ProposeJoint __vc_s __vc_sp __vc_n1 __vc_now)", False),
-    ("trans_ReplicateJoint", "(Trans_ReplicateJoint __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
+    (
+        "trans_ReplicateJoint",
+        "(Trans_ReplicateJoint __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)",
+        False,
+    ),
     ("trans_CommitJoint", "(Trans_CommitJoint __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
     ("trans_UpgradeToNew", "(Trans_UpgradeToNew __vc_s __vc_sp __vc_n1)", False),
     ("trans_InitiateLease", "(Trans_InitiateLease __vc_s __vc_sp __vc_n1 __vc_now)", False),
     ("trans_AckLease", "(Trans_AckLease __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
     ("trans_ActivateLease", "(Trans_ActivateLease __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
-    ("trans_IssueFencedWrite", "(Trans_IssueFencedWrite __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
+    (
+        "trans_IssueFencedWrite",
+        "(Trans_IssueFencedWrite __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)",
+        True,
+    ),
     ("trans_CrashNode", "(Trans_CrashNode __vc_s __vc_sp __vc_n1)", False),
     ("trans_AdvanceTime", "(Trans_AdvanceTime __vc_s __vc_sp)", False),
 ]:
-    hints = q_hints if use_hints else ""
-    queries[name] = (
+    hints = _Z3_HINTS if use_hints else ""
+    _Z3_QUERIES[name] = (
         "(declare-const __vc_s State)\n(declare-const __vc_sp State)\n"
         "(declare-const __vc_n1 Node)\n(declare-const __vc_n2 Node)\n(declare-const __vc_qO Quorum)\n(declare-const __vc_qN Quorum)\n(declare-const __vc_now Int)\n"
         f"(assert ModelAxioms)\n{hints}\n(assert (IndInv __vc_s))\n(assert {expr})\n(assert (not (IndInv __vc_sp)))\n(check-sat)\n"
     )
 
+# Two SAT sanity checks, base, safety and one UNSAT obligation per transition.
+# Allow an extra minute for interpreter startup and parsing outside solver.check().
+_Z3_TIMEOUT_S = (len(_Z3_SANITY) + len(_Z3_QUERIES)) * _Z3_QUERY_TIMEOUT_S + 60
+
+_Z3_RUNNER = r"""
+import json, sys, time, z3
+
+request = json.load(sys.stdin)
 out = {}
-for k, q in sanity_queries.items():
-    t0 = time.time()
+for k, q in request["queries"].items():
+    t0 = time.monotonic()
     solver = z3.Solver()
-    solver.set("timeout", 12000)
+    solver.set("timeout", request["timeout_ms"])
     try:
-        solver.from_string(model + "\n" + inv + "\n" + q)
-        res = str(solver.check())
+        solver.from_string(request["source"] + q)
+        status = solver.check()
+        res = "timeout" if status == z3.unknown and solver.reason_unknown() == "timeout" else str(status)
     except Exception as exc:
         res = f"error:{exc}"
-    out[k] = {"result": res, "elapsed_s": round(time.time() - t0, 3)}
-for k, q in queries.items():
-    t0 = time.time()
-    solver = z3.Solver()
-    solver.set("timeout", 12000)
-    try:
-        solver.from_string(model + "\n" + inv + "\n" + q)
-        res = str(solver.check())
-    except Exception as exc:
-        res = f"error:{exc}"
-    out[k] = {"result": res, "elapsed_s": round(time.time() - t0, 3)}
+    out[k] = {"result": res, "elapsed_s": round(time.monotonic() - t0, 3)}
 print(json.dumps(out))
 """
-    with tempfile.TemporaryDirectory(prefix="ale_z3_") as tmp:
-        wdir = Path(tmp)
-        script = wdir / "run_z3.py"
-        script.write_text(z3_runner, encoding="utf-8")
+
+
+def evaluate_z3_indinv(
+    output_dir: Path,
+    trusted_model_smt2_path: Path,
+    *,
+    python_z3_bin: str,
+) -> tuple[bool, dict[str, Any]]:
+    indinv_path = output_dir / "proof" / "lease_fencing_indinv.smt2"
+    try:
+        if not _submission_file(output_dir, indinv_path):
+            return False, {"error": "missing output/proof/lease_fencing_indinv.smt2"}
+        model_src = trusted_model_smt2_path.read_text(encoding="utf-8")
+        indinv_src = indinv_path.read_text(encoding="utf-8")
+        valid, msg = validate_smt2_indinv(indinv_src, model_src)
+        if not valid:
+            return False, {"error": f"SMT sanitizer rejected IndInv: {msg}"}
+
+        # Send the exact text checked by the sanitizer, without reopening a submitted path.
+        queries = _Z3_SANITY | _Z3_QUERIES
         proc = subprocess.run(
-            [python_z3_bin, "-I", str(script), str(trusted_model_smt2_path), str(indinv_path)],
+            [python_z3_bin, "-I", "-c", _Z3_RUNNER],
+            input=json.dumps(
+                {
+                    "source": model_src + "\n" + indinv_src + "\n",
+                    "queries": queries,
+                    "timeout_ms": _Z3_QUERY_TIMEOUT_S * 1000,
+                }
+            ),
             check=False,
             capture_output=True,
             text=True,
-            timeout=150,
+            timeout=_Z3_TIMEOUT_S,
         )
         if proc.returncode != 0:
-            return False, {"error": f"Z3 runner failed (rc={proc.returncode}): {proc.stderr[:400]}"}
-        res = json.loads(proc.stdout)
+            return False, {
+                "error": f"Z3 runner failed (rc={proc.returncode}): {(proc.stderr or '')[:400]}"
+            }
+        res = _load_json(proc.stdout)
+    except subprocess.TimeoutExpired:
+        return False, {"error": "z3_timeout", "timeout_s": _Z3_TIMEOUT_S}
+    except json.JSONDecodeError as exc:
+        return False, {"error": "invalid_z3_output", "message": str(exc)}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError) as exc:
+        return False, {"error": "z3_execution_error", "message": str(exc)}
 
-    sanity_ok = (
-        res.get("sanity_init_sat", {}).get("result") == "sat"
-        and res.get("sanity_not_safety_sat", {}).get("result") == "sat"
-    )
-    vc_keys = [k for k in res if not k.startswith("sanity_")]
-    ok = sanity_ok and bool(vc_keys) and all(res[k].get("result") == "unsat" for k in vc_keys)
+    if (
+        not isinstance(res, dict)
+        or res.keys() != queries.keys()
+        or not all(
+            isinstance(row, dict) and isinstance(row.get("result"), str) for row in res.values()
+        )
+    ):
+        return False, {"error": "invalid_z3_output"}
+    timed_out = [key for key, row in res.items() if row["result"] == "timeout"]
+    if timed_out:
+        return False, {
+            "error": "z3_timeout",
+            "queries": timed_out,
+            "timeout_s": _Z3_QUERY_TIMEOUT_S,
+        }
+    ok = all(row["result"] == ("sat" if k in _Z3_SANITY else "unsat") for k, row in res.items())
     return ok, res
 
 
@@ -3494,15 +3662,23 @@ def evaluate_tla_indinv(
 ) -> tuple[bool, dict[str, Any]]:
     fixed_path = output_dir / "spec" / "LeaseRaftF_fixed.tla"
     indinv_path = output_dir / "proof" / "LeaseRaftF_IndInv.tla"
-    if not fixed_path.is_file() or not indinv_path.is_file():
+    if not _submission_file(output_dir, fixed_path) or not _submission_file(
+        output_dir, indinv_path
+    ):
         return False, {"error": "missing LeaseRaftF_fixed.tla or LeaseRaftF_IndInv.tla"}
 
-    indinv_src = indinv_path.read_text(encoding="utf-8", errors="replace")
-    if not re.search(r"MODULE\s+LeaseRaftF_IndInv\b", indinv_src):
+    try:
+        indinv_src = indinv_path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        return False, {"error": f"invalid LeaseRaftF_IndInv.tla: {exc}"}
+    cleaned = _strip_tla_comments(indinv_src)
+    if not re.search(r"MODULE\s+LeaseRaftF_IndInv\b", cleaned):
         return False, {"error": "module must be LeaseRaftF_IndInv"}
-    if not re.search(r"^\s*TypeOK\s*==", indinv_src, flags=re.MULTILINE):
+    if not re.search(r"\bEXTENDS\s+(?:\w+\s*,\s*)*LeaseRaftF_fixed\b", cleaned):
+        return False, {"error": "LeaseRaftF_IndInv must extend LeaseRaftF_fixed"}
+    if not re.search(r"^[ \t]*TypeOK\s*==", cleaned, flags=re.MULTILINE):
         return False, {"error": "missing TypeOK definition in LeaseRaftF_IndInv"}
-    if not re.search(r"^\s*IndInv\s*==", indinv_src, flags=re.MULTILINE):
+    if not re.search(r"^[ \t]*IndInv\s*==", cleaned, flags=re.MULTILINE):
         return False, {"error": "missing IndInv definition"}
 
     res: dict[str, Any] = {}
@@ -3846,12 +4022,8 @@ _REF_STR_VARS = ("votedFor", "role", "snapVal")
 _REF_STR_SET_VARS = ("votes", "leaseAcks")
 
 
-def _is_strict_int(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
-
-
 def _is_safe_tla_str(v: Any) -> bool:
-    return isinstance(v, str) and '"' not in v and "\\" not in v and "\n" not in v and "\r" not in v
+    return isinstance(v, str) and v.isprintable() and '"' not in v and "\\" not in v
 
 
 def _validate_abstract_trace(abstract_trace: list[dict[str, Any]]) -> tuple[bool, str]:
@@ -3860,8 +4032,11 @@ def _validate_abstract_trace(abstract_trace: list[dict[str, Any]]) -> tuple[bool
         if not isinstance(step, dict):
             return False, f"step {idx} must be a dict, got {type(step).__name__}"
         nodes = step.get("nodes")
-        if not isinstance(nodes, dict) or not nodes:
-            return False, f"step {idx} missing non-empty nodes mapping"
+        if not isinstance(nodes, dict) or nodes.keys() != {"n1", "n2", "n3"}:
+            return False, f"step {idx} expected all three refinement nodes"
+        actions = step.get("mapped_actions")
+        if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
+            return False, f"step {idx} expected mapped actions"
         for nid, nstate in nodes.items():
             if not _is_safe_tla_str(nid) or not isinstance(nstate, dict):
                 return False, f"step {idx} invalid node entry {nid!r}"
@@ -3920,9 +4095,7 @@ def _validate_abstract_trace(abstract_trace: list[dict[str, Any]]) -> tuple[bool
         if not isinstance(committed, dict):
             return False, f"step {idx} committed expected dict"
         for ck, cv in committed.items():
-            try:
-                int(ck)
-            except (TypeError, ValueError):
+            if not (_is_strict_int(ck) or (isinstance(ck, str) and re.fullmatch("[0-9]+", ck))):
                 return False, f"step {idx} invalid committed index {ck!r}"
             if not _is_safe_tla_str(cv):
                 return False, f"step {idx} invalid committed value for idx {ck!r}"
@@ -4226,52 +4399,76 @@ def evaluate_impl(
 ) -> tuple[bool, bool, dict[str, Any]]:
     node_py = output_dir / "impl" / "leaseraft_node.py"
     ref_map = output_dir / "refinement_map.json"
-    if not node_py.is_file():
+    if not _submission_file(output_dir, node_py):
         return False, False, {"error": "missing output/impl/leaseraft_node.py"}
 
-    try:
+    def run_sim(mode: str, timeout_s: int) -> dict[str, Any]:
         proc = subprocess.run(
-            [python_bin, "-I", str(hidden_sim_script), str(node_py), str(ref_map)],
+            [python_bin, "-I", str(hidden_sim_script), str(node_py), str(ref_map), mode],
             check=False,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=timeout_s,
         )
         if proc.returncode != 0:
-            return False, False, {"error": f"sim exited rc={proc.returncode}: {proc.stderr[:400]}"}
-        data = json.loads(proc.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ValueError(f"sim exited rc={proc.returncode}: {(proc.stderr or '')[:400]}")
+        result = _load_json(proc.stdout)
+        if not isinstance(result, dict):
+            raise TypeError("expected simulator JSON object")
+        return result
+
+    # Each phase has its own worker. A timeout in trace capture must preserve the suite score.
+    try:
+        data = run_sim("--scenarios-only", 105)
+        counts = [data.get(k) for k in ("total_scenarios", "passed_scenarios", "total_violations")]
+        if not all(_is_strict_int(v) for v in counts):
+            raise ValueError("invalid simulator counts")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError) as exc:
         return False, False, {"error": f"sim execution error: {exc}"}
 
-    total = int(data.get("total_scenarios", 0))
-    passed = int(data.get("passed_scenarios", 0))
-    violations = int(data.get("total_violations", 1))
-    g4a = total == 50 and passed == 50 and violations == 0
-
-    ref_info = data.get("refinement")
-    if not isinstance(ref_info, dict):
-        ref_info = {"ok": False, "error": "malformed refinement section"}
-    g4b = False
-    if g4a and ref_info.get("ok") and isinstance(ref_info.get("abstract_trace"), list):
-        try:
-            tlc_ok, tlc_msg = _verify_abstract_trace_in_tlc(
-                ref_info["abstract_trace"],
-                output_dir / "spec" / "LeaseRaftF_fixed.tla",
-                java_bin=java_bin,
-                tla_jar=tla_jar,
-            )
-        except Exception as exc:  # noqa: BLE001
-            tlc_ok, tlc_msg = False, f"tlc_refinement_error: {type(exc).__name__}: {exc}"
-        ref_info["tlc_verification"] = {"ok": tlc_ok, "msg": tlc_msg}
-        g4b = tlc_ok
-    ref_info.pop("abstract_trace", None)
-    data["refinement"] = ref_info
-    return g4a, g4b, data
+    if counts != [50, 50, 0]:
+        data["refinement"] = {"ok": False, "skipped": "gate4a_failed"}
+        return False, False, data
+    try:
+        fixed_path = output_dir / "spec" / "LeaseRaftF_fixed.tla"
+        if not _submission_file(output_dir, ref_map) or not _submission_file(
+            output_dir, fixed_path
+        ):
+            raise ValueError("missing refinement_map.json or LeaseRaftF_fixed.tla")
+        ref_info = run_sim("--refinement-only", 75).get("refinement")
+        if not isinstance(ref_info, dict):
+            raise TypeError("malformed refinement section")
+        trace = ref_info.pop("abstract_trace", None)
+        data["refinement"] = ref_info
+        if ref_info.get("ok") is not True:
+            return True, False, data
+        steps = ref_info.get("steps_verified")
+        if not isinstance(trace, list) or not _is_strict_int(steps) or len(trace) != steps:
+            raise ValueError("malformed or incomplete refinement trace")
+        ok, msg = _verify_abstract_trace_in_tlc(
+            trace, fixed_path, java_bin=java_bin, tla_jar=tla_jar
+        )
+        ref_info["tlc_verification"] = {"ok": ok, "msg": msg}
+        return True, ok, data
+    except Exception as exc:  # noqa: BLE001
+        data["refinement"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return True, False, data
 
 
 # ---------------------------------------------------------------------------
 # Master Entry Point
 # ---------------------------------------------------------------------------
+
+
+def _run_gate(gate: Callable[..., tuple], *args: Any, **kwargs: Any) -> tuple:
+    """Contain submission, filesystem and worker failures at the scoring boundary."""
+    try:
+        return gate(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        details = {"error": type(exc).__name__, "message": str(exc)[:500]}
+        if gate is evaluate_impl:
+            return False, False, details
+        return False, details
 
 
 def evaluate_submission_dir(
@@ -4291,21 +4488,32 @@ def evaluate_submission_dir(
         if not req.is_file():
             raise RuntimeError(f"Missing private evaluation asset: {req}")
 
-    if not output_dir.is_dir():
+    try:
+        has_output = output_dir.is_dir()
+    except (OSError, ValueError):
+        has_output = False
+    if not has_output:
         return EvaluationReport(
             0.0, False, False, False, False, False, False, {"error": "missing output_dir"}
         )
 
-    g1, d1 = evaluate_bug_traces(output_dir, buggy_tla, java_bin=java_bin, tla_jar=tla_jar)
-    g2, d2 = evaluate_fixed_tla(output_dir, java_bin=java_bin, tla_jar=tla_jar)
-    g3a, d3a = evaluate_z3_indinv(output_dir, trusted_smt, python_z3_bin=python_z3_bin)
+    g1, d1 = _run_gate(
+        evaluate_bug_traces, output_dir, buggy_tla, java_bin=java_bin, tla_jar=tla_jar
+    )
+    g2, d2 = _run_gate(evaluate_fixed_tla, output_dir, java_bin=java_bin, tla_jar=tla_jar)
+    g3a, d3a = _run_gate(evaluate_z3_indinv, output_dir, trusted_smt, python_z3_bin=python_z3_bin)
     g3b, d3b = (
-        evaluate_tla_indinv(output_dir, java_bin=java_bin, tla_jar=tla_jar)
+        _run_gate(evaluate_tla_indinv, output_dir, java_bin=java_bin, tla_jar=tla_jar)
         if g2
         else (False, {"skipped": "gate2_failed"})
     )
-    g4a, g4b, d4 = evaluate_impl(
-        output_dir, hidden_sim, python_bin=python_z3_bin, java_bin=java_bin, tla_jar=tla_jar
+    g4a, g4b, d4 = _run_gate(
+        evaluate_impl,
+        output_dir,
+        hidden_sim,
+        python_bin=python_z3_bin,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
     )
 
     # Last-Exam calibrated, hard-gated scoring formula in [0.0, 1.0]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shlex
 import uuid
@@ -25,6 +26,14 @@ VARIANTS = ["base"]
 TLA2TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
+_GATE_FIELDS = {
+    "g1_traces": "gate1_traces",
+    "g2_fixed_tla": "gate2_fixed_tla",
+    "g3a_z3_indinv": "gate3a_z3_indinv",
+    "g3b_tla_indinv": "gate3b_tla_indinv",
+    "g4a_impl_sim": "gate4a_impl_sim",
+    "g4b_refinement": "gate4b_refinement",
+}
 
 
 class _LeaseConsensusSetup(BaseTaskSetup):
@@ -200,6 +209,7 @@ async def evaluate(task_cfg, session: cb.DesktopSession):
         "import hashlib, json, os, shutil, sys\n"
         "from pathlib import Path\n"
         f"EXPECTED_TLA_SHA256 = {TLA2TOOLS_SHA256!r}\n"
+        f"GATE_FIELDS = {_GATE_FIELDS!r}\n"
         "eval_dir = Path(__file__).resolve().parent\n"
         "sys.path.insert(0, str(eval_dir))\n"
         "import score_outputs\n"
@@ -217,18 +227,17 @@ async def evaluate(task_cfg, session: cb.DesktopSession):
         "    Path(sys.argv[1]), assets,\n"
         "    java_bin=java_bin, tla_jar=str(tla_jar), python_z3_bin=sys.executable,\n"
         ")\n"
-        "print(json.dumps({\n"
+        "payload = {\n"
         "    'score': rep.score,\n"
-        "    'gates': {\n"
-        "        'g1_traces': rep.gate1_traces,\n"
-        "        'g2_fixed_tla': rep.gate2_fixed_tla,\n"
-        "        'g3a_z3_indinv': rep.gate3a_z3_indinv,\n"
-        "        'g3b_tla_indinv': rep.gate3b_tla_indinv,\n"
-        "        'g4a_impl_sim': rep.gate4a_impl_sim,\n"
-        "        'g4b_refinement': rep.gate4b_refinement,\n"
-        "    },\n"
+        "    'gates': {key: getattr(rep, attr) for key, attr in GATE_FIELDS.items()},\n"
         "    'details': rep.details,\n"
-        "}))\n"
+        "}\n"
+        "try:\n"
+        "    result = json.dumps(payload, allow_nan=False)\n"
+        "except (TypeError, ValueError, RecursionError):\n"
+        "    payload['details'] = {'error': 'invalid_diagnostics'}\n"
+        "    result = json.dumps(payload, allow_nan=False)\n"
+        "print(result)\n"
     )
 
     try:
@@ -249,20 +258,42 @@ async def evaluate(task_cfg, session: cb.DesktopSession):
             f"{shlex.quote(output_dir)} {shlex.quote(eval_assets_dir)}"
         )
         res = await session.run_command(cmd, check=False)
-        stdout = getattr(res, "stdout", "") if not isinstance(res, str) else res
-        stderr = getattr(res, "stderr", "") if not isinstance(res, str) else ""
-        rc = getattr(res, "returncode", 0) if not isinstance(res, str) else 0
-        if rc != 0:
-            raise RuntimeError(f"Evaluator subprocess failed (rc={rc}): {stderr[:500]}")
+        if isinstance(res, dict):
+            stdout = res.get("stdout")
+            stderr = res.get("stderr", "")
+            rc = res.get("return_code", res.get("returncode"))
+        elif isinstance(res, str):
+            stdout, stderr, rc = res, "", 0
+        else:
+            stdout = getattr(res, "stdout", None)
+            stderr = getattr(res, "stderr", "")
+            rc = getattr(res, "returncode", getattr(res, "return_code", None))
+        if type(rc) is not int or rc != 0:
+            raise RuntimeError(f"Evaluator subprocess failed (rc={rc}): {str(stderr)[:500]}")
 
-        lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
-        payload = json.loads(lines[-1])
-        score = float(payload["score"])
+        try:
+            payload = json.loads(stdout)
+            score = payload["score"]
+            gates = payload["gates"]
+            if (
+                type(score) not in (float, int)
+                or not math.isfinite(score)
+                or not 0 <= score <= 1
+                or not isinstance(gates, dict)
+                or gates.keys() != _GATE_FIELDS.keys()
+                or not all(isinstance(flag, bool) for flag in gates.values())
+            ):
+                raise ValueError("invalid score or gate results")
+        except (KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
+            raise RuntimeError("Malformed evaluator result") from exc
         logger.info(
             "tla_lease_consensus_verification score=%.4f gates=%s",
             score,
-            json.dumps(payload["gates"], sort_keys=True),
+            json.dumps(gates, sort_keys=True),
         )
-        return [max(0.0, min(1.0, score))]
+        return [float(score)]
     finally:
-        await session.run_command(f"rm -rf {shlex.quote(eval_tmp)}", check=False)
+        try:
+            await session.run_command(f"rm -rf {shlex.quote(eval_tmp)}", check=False)
+        except Exception:
+            logger.warning("Failed to clean evaluator directory %s", eval_tmp, exc_info=True)

@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import sys
+from importlib.machinery import SourceFileLoader
 from typing import Any
 
 
@@ -43,14 +44,23 @@ def _extract_trackers(inst: Any) -> dict[str, Any]:
     }
 
 
+class _CandidateLoader(SourceFileLoader):
+    """Load the submitted source without consulting the candidate's __pycache__."""
+
+    def get_code(self, fullname):
+        source = self.get_data(self.path)
+        return self.source_to_code(source, self.path)
+
+
 def _serve_loop(node_py: str, nonce: str, reply_pipe: Any) -> int:
 
     def send(obj: dict[str, Any]) -> None:
-        reply_pipe.write(nonce + " " + json.dumps(obj) + "\n")
+        reply_pipe.write(nonce + " " + json.dumps(obj, allow_nan=False) + "\n")
         reply_pipe.flush()
 
     try:
-        spec = importlib.util.spec_from_file_location("candidate_leaseraft_node", node_py)
+        loader = _CandidateLoader("candidate_leaseraft_node", node_py)
+        spec = importlib.util.spec_from_file_location(loader.name, node_py, loader=loader)
         if spec is None or spec.loader is None:
             send({"ok": False, "error": "cannot load spec"})
             return 1

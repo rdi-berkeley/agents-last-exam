@@ -11,6 +11,7 @@ import json
 import os
 import random
 import secrets
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -100,28 +101,39 @@ class WorkerClient:
         self.nonce = secrets.token_hex(16)
         r_fd, w_fd = os.pipe()
         self._r_pipe = os.fdopen(r_fd, "r", encoding="utf-8")
-        self.proc = subprocess.Popen(
-            [python_bin, "-I", str(worker_script), node_py, self.nonce, str(w_fd)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            pass_fds=(w_fd,),
-            text=True,
-        )
-        os.close(w_fd)
-        ready = self._recv()
-        if not ready.get("ok") or not ready.get("ready"):
-            raise RuntimeError(f"Worker failed startup: {ready}")
+        try:
+            self.proc = subprocess.Popen(
+                [python_bin, "-I", str(worker_script), node_py, self.nonce, str(w_fd)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(w_fd,),
+                text=True,
+            )
+        except Exception:
+            self._r_pipe.close()
+            raise
+        finally:
+            os.close(w_fd)
+        try:
+            ready = self._recv()
+            if not ready["ok"] or ready.get("ready") is not True:
+                raise RuntimeError(f"Worker failed startup: {ready}")
+        except Exception:
+            self.close()
+            raise
 
     def _recv(self) -> dict[str, Any]:
         line = self._r_pipe.readline()
         if not line:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise RuntimeError(f"Worker terminated unexpectedly: {err[:300]}")
+            raise RuntimeError("Worker terminated unexpectedly")
         prefix = self.nonce + " "
         if not line.startswith(prefix):
             raise RuntimeError("Worker protocol tampering: missing valid nonce prefix")
-        return json.loads(line[len(prefix) :])
+        reply = json.loads(line[len(prefix) :])
+        if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+            raise TypeError("Malformed worker response")
+        return reply
 
     def _req(self, payload: dict[str, Any]) -> dict[str, Any]:
         assert self.proc.stdin is not None
@@ -170,15 +182,18 @@ class WorkerClient:
         return resp["state"], resp.get("trackers", {})
 
     def close(self) -> None:
-        with contextlib.suppress(Exception):
-            self._req({"op": "quit"})
-        with contextlib.suppress(Exception):
-            self._r_pipe.close()
+        # Stop the reader first. Flushing a full stdin pipe can otherwise block shutdown.
         try:
             self.proc.terminate()
             self.proc.wait(timeout=2)
-        except Exception:  # noqa: BLE001
+        except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait(timeout=2)
+        finally:
+            self._r_pipe.close()
+            if self.proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    self.proc.stdin.close()
 
 
 class AdversarialCluster:
@@ -292,6 +307,9 @@ class AdversarialCluster:
             self.violations.append(
                 f"SnapshotSafety: {nid} commit {n.commit_idx} < snap {n.snap_idx}"
             )
+        if n.commit_idx > n.last_log_idx():
+            self.violations.append(f"InvalidCommitIndex: {nid} {n.commit_idx} > {n.last_log_idx()}")
+            return
         for idx in range(max(1, n.snap_idx), n.commit_idx + 1):
             val = n.log_val(idx)
             if val == "none":
@@ -450,6 +468,19 @@ class AdversarialCluster:
         ok, out = n.call("append_noop", self.local_clock(nid))
         self._update_commits(nid, pc, ps)
         self.enqueue(out)
+        last = n.last_log_idx()
+        if (
+            not ok
+            and not out
+            and n.role == "Leader"
+            and last > n.commit_idx
+            and n.log_term(last) == n.term
+            and n.log_val(last) == "noop"
+        ):
+            # A new leader may have appended the barrier atomically and reject duplicate no-ops.
+            for peer in self.node_ids:
+                if peer != nid:
+                    self.enqueue(n.call("send_replicate", peer, self.local_clock(nid)))
         self.check_invariants("append_noop")
         return bool(ok)
 
@@ -588,11 +619,15 @@ class AdversarialCluster:
             self.violations.append(
                 f"CrashVolatileViolation: {nid} missing dict match_idx tracker after crash_restart"
             )
+        # A node can reconstruct its own match from the durable log, never a peer's.
         elif any(
-            isinstance(v, bool) or not isinstance(v, int) or v != 0 for v in match_map.values()
+            isinstance(v, bool)
+            or not isinstance(v, int)
+            or (v != 0 and (peer != nid or v != n.last_log_idx()))
+            for peer, v in match_map.items()
         ):
             self.violations.append(
-                f"CrashVolatileViolation: {nid} match_idx={match_map!r} not reset to 0"
+                f"CrashVolatileViolation: {nid} match_idx={match_map!r} not reset"
             )
         if not isinstance(next_map, dict):
             self.violations.append(
@@ -1227,7 +1262,7 @@ def run_suite_3_snapshot_and_fuzz(worker: WorkerClient) -> list[dict[str, Any]]:
         c.drain()
         c.do_client_write("n1", f"s{k}_v5")
         c.drain()
-        for p in set(nodes) - {"n1", lag}:
+        for p in sorted(set(nodes) - {"n1", lag}):
             c.enqueue(c.nodes["n1"].call("send_replicate", p, c.local_clock("n1")))
         c.drain()
         compact_idx = pre_part_idx + 1
@@ -1708,10 +1743,12 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     am = ref_map.get("action_mapping")
     if ref_map.get("spec_module") != "LeaseRaftF_fixed":
         return {"ok": False, "error": "spec_module must be LeaseRaftF_fixed"}
-    if not isinstance(sm, dict) or not required_state_keys.issubset(sm.keys()):
+    if not isinstance(sm, dict):
+        return {"ok": False, "error": "state_mapping must be a JSON object"}
+    if not required_state_keys.issubset(sm):
         return {
             "ok": False,
-            "error": f"missing state_mapping keys: {sorted(required_state_keys - set(sm or {}))}",
+            "error": f"missing state_mapping keys: {sorted(required_state_keys - sm.keys())}",
         }
     if (
         not isinstance(am, dict)
@@ -2043,6 +2080,10 @@ def capture_refinement_trace(worker: WorkerClient, ref_map: dict[str, Any]) -> d
     return {"ok": True, "steps_verified": len(mapped_steps), "abstract_trace": mapped_steps}
 
 
+def _worker_timeout(signum: int, frame: Any) -> None:
+    raise TimeoutError("Worker exceeded its time budget")
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(
@@ -2052,12 +2093,21 @@ def main() -> int:
         )
         return 2
     node_py = sys.argv[1]
-    ref_map_path = sys.argv[2]
+    ref_map_path = Path(sys.argv[2])
+    mode = sys.argv[3] if len(sys.argv) > 3 else "both"
     worker_script = Path(__file__).resolve().parent / "worker_rpc.py"
 
     worker: WorkerClient | None = None
+    signal.signal(signal.SIGALRM, _worker_timeout)
+    # Leave time to terminate and reap a blocked worker before the scorer's hard timeout.
+    signal.alarm(60 if mode == "--refinement-only" else 90)
     try:
         worker = WorkerClient(sys.executable, worker_script, node_py)
+        if mode == "--refinement-only":
+            ref_map = json.loads(ref_map_path.read_text(encoding="utf-8"))
+            ref_res = capture_refinement_trace(worker, ref_map)
+            print(json.dumps({"refinement": ref_res}, allow_nan=False))
+            return 0
         suites = {
             "suite1_figure8_raft53": run_suite_1_figure8_and_raft53(worker),
             "suite2_clock_skew_round": run_suite_2_clock_skew_and_round_reuse(worker),
@@ -2070,10 +2120,12 @@ def main() -> int:
         total_violations = sum(len(r["violations"]) for v in suites.values() for r in v)
 
         ref_res: dict[str, Any] = {"ok": False, "error": "missing refinement_map.json"}
-        if Path(ref_map_path).is_file():
+        if mode == "both":
+            signal.alarm(60)
             try:
-                ref_map = json.loads(Path(ref_map_path).read_text(encoding="utf-8"))
-                ref_res = capture_refinement_trace(worker, ref_map)
+                if ref_map_path.is_file():
+                    ref_map = json.loads(ref_map_path.read_text(encoding="utf-8"))
+                    ref_res = capture_refinement_trace(worker, ref_map)
             except Exception as exc:  # noqa: BLE001
                 ref_res = {"ok": False, "error": str(exc)}
 
@@ -2085,7 +2137,7 @@ def main() -> int:
             "sample_failures": [r for v in suites.values() for r in v if not r["ok"]][:5],
             "refinement": ref_res,
         }
-        print(json.dumps(summary))
+        print(json.dumps(summary, allow_nan=False))
         return 0
     except Exception as exc:  # noqa: BLE001
         print(
@@ -2101,6 +2153,7 @@ def main() -> int:
         )
         return 0
     finally:
+        signal.alarm(0)
         if worker is not None:
             worker.close()
 
