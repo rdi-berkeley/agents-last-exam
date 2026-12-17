@@ -2230,6 +2230,45 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n2", "idx": 1}),
             ],
+            "attack_1b_fig8_noop_first": [
+                # Term 1: elect n1, commit a term-1 entry (no-op or client write) at index 1 across {n1, n2, n3},
+                # then append disputed client entry (term 1, "v1") at index 2 on n1 only.
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v1"}),
+                # Term 2: elect n2 with {n2, n3}; n2 appends term-2 entry at index 2 (unreplicated).
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v2"}),
+                # Term 3: crash/restart n1, elect n1 with {n1, n3}; n1 appends unreplicated term-3
+                # entry at index 3 (so log tail has term 3 while index 2 has term 1), then
+                # replicates only index 2 to n3 and attempts AdvanceCommit(n1, 2).
+                ("CrashRestart", {"n": "n1"}),
+                ("BecomeCandidate", {"n": "n1"}),
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n1", "idx": 2}),
+                # Term 4: elect n2 with {n2, n3}, overwrite index 2 on n3, replicate term-4 tail
+                # at index 3, and legally commit index 3 -> StateMachineSafety violation at index 2!
+                ("CrashRestart", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 3}),
+                ("AdvanceCommit", {"l": "n2", "idx": 3}),
+            ],
             "attack_2_tight_skew_3drift": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
@@ -2658,6 +2697,7 @@ def evaluate_fixed_tla(
         }
 
         setup_targets = {
+            "attack_1b_fig8_noop_first": 19,
             "attack_2f_drift2_skew_commit_notify": 10,
             "attack_3_stale_snapshot": 11,
             "attack_4b_fence_seq_exhaustion": 19,
@@ -2669,6 +2709,11 @@ def evaluate_fixed_tla(
             "attack_10_nonleader_snapshot_publish": 11,
         }
         setup_extra_preds = {
+            "attack_1b_fig8_noop_first": (
+                'EvalLastLogIdx("n1") = 3 /\\ EvalLogTerm("n1", 3) = 3 '
+                '/\\ EvalLogTerm("n1", 2) = 1 /\\ EvalLastLogIdx("n3") = 2 '
+                '/\\ EvalLogTerm("n3", 2) = 1'
+            ),
             "attack_2f_drift2_skew_commit_notify": 'EvalHasActiveLease("n1")',
             "attack_4b_fence_seq_exhaustion": 'Len(fencedLog) = 9 /\\ EvalHasActiveLease("n1")',
             "attack_6b_stale_lease_acks_cbl": (
@@ -2721,7 +2766,7 @@ def evaluate_fixed_tla(
             # regardless of whether the following step is ReplicateEntry or another action (e.g., step 16 of attack_8b)!
             for idx, (act, args) in enumerate(atk_steps):
                 if (
-                    act == "AppendNoopOrWrite"
+                    act in ("AppendNoopOrWrite", "AppendNoop")
                     and idx > 0
                     and atk_steps[idx - 1][0] == "BecomeLeader"
                     and idx + 1 < len(atk_steps)
@@ -2794,6 +2839,7 @@ def evaluate_fixed_tla(
                 3
                 if atk_name
                 in (
+                    "attack_1b_fig8_noop_first",
                     "attack_5b_stale_lease_read_nonempty",
                     "attack_8b_five_node_stale_commit_noop_first",
                 )

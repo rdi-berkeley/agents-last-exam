@@ -3332,6 +3332,216 @@ def test_live_z3_timeout_preserves_partial_credit(monkeypatch):
     assert report.score == 0.08
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_fig8_noop_first_catches_log_tail_bug(tmp_path):
+    # 91. DeepReview #27 Item 1: 4-term, 3-entry no-op-first Figure-8 attack_1b_fig8_noop_first
+    # passes (with setup reached) on both the reference spec and a strict mandatory-no-op spec,
+    # and catches a buggy AdvanceCommit checking LogTerm(l, LastLogIdx(l)) = term[l] instead of
+    # LogTerm(l, idx) = term[l] on BOTH specs!
+    task_data, java_bin, tla_jar, _py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+
+    g2_ref, d2_ref = score_outputs.evaluate_fixed_tla(ref_out, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ref, json.dumps(d2_ref, indent=2)
+    assert d2_ref["attack_1b_fig8_noop_first"]["ok"], json.dumps(d2_ref, indent=2)
+
+    mn_tla = (
+        ref_tla.replace(
+            (
+                "BecomeLeader(n) ==\n"
+                '    /\\ role[n] = "Candidate"\n'
+                "    /\\ votes[n] \\in Quorums\n"
+                '    /\\ role\' = [role EXCEPT ![n] = "Leader"]\n'
+                "    /\\ leaseReqStart' = [leaseReqStart EXCEPT ![n] = -1]\n"
+                "    /\\ leaseAcks' = [leaseAcks EXCEPT ![n] = {}]\n"
+                "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+                "    /\\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapVal,\n"
+            ),
+            (
+                "BecomeLeader(n) ==\n"
+                '    /\\ role[n] = "Candidate"\n'
+                "    /\\ votes[n] \\in Quorums\n"
+                "    /\\ LastLogIdx(n) < MaxLogLen\n"
+                '    /\\ role\' = [role EXCEPT ![n] = "Leader"]\n'
+                '    /\\ log\' = [log EXCEPT ![n] = Append(log[n], [term |-> term[n], val |-> "noop"])]\n'
+                "    /\\ leaseReqStart' = [leaseReqStart EXCEPT ![n] = -1]\n"
+                "    /\\ leaseAcks' = [leaseAcks EXCEPT ![n] = {}]\n"
+                "    /\\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = -1]\n"
+                "    /\\ UNCHANGED <<term, votedFor, votes, snapIdx, snapTerm, snapVal,\n"
+            ),
+            1,
+        )
+        .replace(
+            'AppendNoop(l) ==\n    /\\ role[l] = "Leader"\n    /\\ LastLogIdx(l) < MaxLogLen\n',
+            (
+                "AppendNoop(l) ==\n"
+                '    /\\ role[l] = "Leader"\n'
+                "    /\\ ~(LastLogIdx(l) > 0 /\\ LogTerm(l, LastLogIdx(l)) = term[l])\n"
+                "    /\\ LastLogIdx(l) < MaxLogLen\n"
+            ),
+            1,
+        )
+        .replace(
+            'ClientWrite(l, val) ==\n    /\\ role[l] = "Leader"\n    /\\ val \\in Values\n',
+            (
+                "ClientWrite(l, val) ==\n"
+                '    /\\ role[l] = "Leader"\n'
+                "    /\\ commitIdx[l] > 0 /\\ LogTerm(l, commitIdx[l]) = term[l]\n"
+                "    /\\ val \\in Values\n"
+            ),
+            1,
+        )
+    )
+    assert mn_tla != ref_tla
+
+    mn_dir = tmp_path / "fig8_1b_mand_noop_ok"
+    shutil.copytree(ref_out, mn_dir)
+    (mn_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(mn_tla, encoding="utf-8")
+    g2_mn, d2_mn = score_outputs.evaluate_fixed_tla(mn_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_mn, json.dumps(d2_mn, indent=2)
+    assert d2_mn["attack_1b_fig8_noop_first"]["ok"], json.dumps(d2_mn, indent=2)
+
+    adv_good = (
+        "    /\\ LogTerm(l, idx) = term[l]\n"
+        "    /\\ \\E Q \\in Quorums :\n"
+        "        /\\ l \\in Q\n"
+        "        /\\ \\A q \\in Q :\n"
+        "            /\\ term[q] = term[l]\n"
+        "            /\\ LastLogIdx(q) >= idx\n"
+        "            /\\ LogTerm(q, idx) = term[l]\n"
+    )
+    adv_tail_bug = (
+        "    /\\ LogTerm(l, LastLogIdx(l)) = term[l]\n"
+        "    /\\ \\E Q \\in Quorums :\n"
+        "        /\\ l \\in Q\n"
+        "        /\\ \\A q \\in Q :\n"
+        "            /\\ term[q] = term[l]\n"
+        "            /\\ LastLogIdx(q) >= idx\n"
+        "            /\\ LogTerm(q, idx) = LogTerm(l, idx)\n"
+    )
+    for label, base_src in (("ref", ref_tla), ("mand_noop", mn_tla)):
+        bug_src = base_src.replace(adv_good, adv_tail_bug, 1)
+        assert bug_src != base_src, f"Failed to inject AdvanceCommit tail bug into {label}"
+        bug_dir = tmp_path / f"fig8_1b_tail_bug_{label}"
+        shutil.copytree(ref_out, bug_dir)
+        (bug_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(bug_src, encoding="utf-8")
+        g2_bug, d2_bug = score_outputs.evaluate_fixed_tla(
+            bug_dir, java_bin=java_bin, tla_jar=tla_jar
+        )
+        assert not g2_bug, f"Expected {label} tail bug to fail Gate 2: {json.dumps(d2_bug)}"
+        assert not d2_bug["attack_1b_fig8_noop_first"]["ok"], json.dumps(d2_bug, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_conservative_commit_aware_lease_grant_passes(tmp_path):
+    # 92. DeepReview #27 Item 2:
+    # (a) A safe conservative follower that refuses to grant a lease until it has learned
+    #     the leader's latest commit_idx passes Gate 4a (50/50), Gate 4b, and full score 1.0.
+    # (b) Under the split suite5, a buggy leader that only rejects commit_idx == 0 in lease_read
+    #     (omitting log_term(commit_idx) == term) STILL fails Gate 4a on suite5_linearizable_reads!
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    cons_py = (
+        ref_py.replace(
+            (
+                '                    "term": self.term,\n'
+                '                    "round_id": self.lease_round_id,\n'
+                "                }\n"
+            ),
+            (
+                '                    "term": self.term,\n'
+                '                    "round_id": self.lease_round_id,\n'
+                '                    "leader_commit": self.commit_idx,\n'
+                "                }\n"
+            ),
+            1,
+        )
+        .replace(
+            (
+                '        req_term = int(msg["term"])\n'
+                '        leader = str(msg["src"])\n'
+                '        round_id = int(msg["round_id"])\n'
+            ),
+            (
+                '        req_term = int(msg["term"])\n'
+                '        leader = str(msg["src"])\n'
+                '        round_id = int(msg["round_id"])\n'
+                '        leader_commit = int(msg.get("leader_commit", 0))\n'
+            ),
+            1,
+        )
+        .replace(
+            (
+                "        if req_term > self.term:\n"
+                "            self._step_down(req_term)\n"
+                "        else:\n"
+                '            self.role = "Follower"\n'
+                "        self.lease_promise_term = req_term\n"
+            ),
+            (
+                "        if self.commit_idx < leader_commit:\n"
+                "            return [\n"
+                "                {\n"
+                '                    "type": "LeaseResp",\n'
+                '                    "src": self.node_id,\n'
+                '                    "dst": leader,\n'
+                '                    "term": self.term,\n'
+                '                    "round_id": round_id,\n'
+                '                    "granted": False,\n'
+                "                }\n"
+                "            ]\n"
+                "        if req_term > self.term:\n"
+                "            self._step_down(req_term)\n"
+                "        else:\n"
+                '            self.role = "Follower"\n'
+                "        self.lease_promise_term = req_term\n"
+            ),
+            1,
+        )
+    )
+    assert cons_py != ref_py
+
+    cons_dir = tmp_path / "conservative_commit_aware_lease"
+    shutil.copytree(ref_out, cons_dir)
+    (cons_dir / "impl" / "leaseraft_node.py").write_text(cons_py, encoding="utf-8")
+    rep_cons = score_outputs.evaluate_submission_dir(
+        cons_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_z3_bin=py_z3,
+    )
+    assert rep_cons.score == 1.0, json.dumps(rep_cons.details, indent=2)
+    assert rep_cons.gate4a_impl_sim is True
+    assert rep_cons.gate4b_refinement is True
+    assert rep_cons.details["gate4_impl"]["passed_scenarios"] == 50
+
+    stale_py = ref_py.replace(
+        "        if self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n",
+        "        if self.commit_idx <= 0:\n",
+        1,
+    )
+    assert stale_py != ref_py
+    stale_dir = tmp_path / "stale_lease_read_nonempty_bug"
+    shutil.copytree(ref_out, stale_dir)
+    (stale_dir / "impl" / "leaseraft_node.py").write_text(stale_py, encoding="utf-8")
+    g4a_stale, _g4b_stale, d4_stale = score_outputs.evaluate_impl(
+        stale_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_stale, json.dumps(d4_stale, indent=2)
+    assert d4_stale["suite_pass_counts"]["suite5_linearizable_reads"] < 10, json.dumps(
+        d4_stale, indent=2
+    )
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")

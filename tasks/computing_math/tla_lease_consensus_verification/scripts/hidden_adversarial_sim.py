@@ -1016,6 +1016,17 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
     return results
 
 
+def _propagate_commit_notifications(
+    c: AdversarialCluster, leader: str, *, reorder: bool = False
+) -> None:
+    """Propagate leader commit_idx to reachable followers via AppendEntries without appending entries."""
+    if c.nodes[leader].role == "Leader":
+        for peer in c.node_ids:
+            if peer != leader:
+                c.enqueue(c.nodes[leader].call("send_replicate", peer, c.local_clock(leader)))
+        c.drain(reorder=reorder)
+
+
 def _commit_current_term_barrier(
     c: AdversarialCluster, leader: str, fallback_val: str, *, reorder: bool = False
 ) -> None:
@@ -1026,11 +1037,7 @@ def _commit_current_term_barrier(
     if not ok or c.nodes[leader].last_log_idx() == prev_len:
         c.do_client_write(leader, fallback_val)
     c.drain(reorder=reorder)
-    if c.nodes[leader].role == "Leader":
-        for peer in c.node_ids:
-            if peer != leader:
-                c.enqueue(c.nodes[leader].call("send_replicate", peer, c.local_clock(leader)))
-        c.drain(reorder=reorder)
+    _propagate_commit_notifications(c, leader, reorder=reorder)
 
 
 def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[str, Any]]:
@@ -1514,6 +1521,9 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         c.partition({lag}, set(nodes) - {lag})
         ok_lag_w = c.do_client_write("n1", f"cf_lag_{k}")
         c.drain(reorder=(k % 2 == 1))
+        # Propagate the newly advanced commit_idx to reachable quorum peers (lag remains partitioned)
+        # so conservative followers that wait to learn the leader's latest commit before granting a lease pass.
+        _propagate_commit_notifications(c, "n1", reorder=(k % 2 == 1))
         # Verify fenced write is rejected BEFORE acquiring an active lease
         pre_lease_fw_ok, _ = c.do_fenced_write("n1", f"fw_pre_{k}")
         c.do_start_lease("n1")
@@ -1614,9 +1624,29 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
     results = []
     for k in range(10):
         nodes = ["n1", "n2", "n3"] if k < 7 else ["n1", "n2", "n3", "n4", "n5"]
-        c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=500 + k)
         q1 = set(nodes[: len(nodes) // 2 + 1])
         rest = set(nodes) - q1
+
+        # Sub-run A: First-leader linearizable read progress AFTER quorum peers learn both commits.
+        # Kept separate from Sub-run B so safe conservative followers that wait to learn the leader's
+        # latest commit before granting a lease are not penalized when commit notifications are withheld.
+        c_prog = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=550 + k)
+        c_prog.partition(rest, q1)
+        c_prog.do_start_election("n1")
+        c_prog.drain()
+        _client_write_noop_fair(c_prog, "n1", f"lr_p1_{k}")
+        c_prog.drain()
+        c_prog.do_client_write("n1", f"lr_p2_{k}")
+        c_prog.drain()
+        _propagate_commit_notifications(c_prog, "n1")
+        # Verify lease_read is rejected BEFORE acquiring an active lease
+        pre_lease_r_ok, _, _ = c_prog.do_lease_read("n1")
+        c_prog.do_start_lease("n1")
+        c_prog.drain()
+        r1_ok, r1_idx, _ = c_prog.do_lease_read("n1")
+
+        # Sub-run B: Lagging-successor stale-read adversarial test WITH second commit notification withheld.
+        c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=500 + k)
         c.partition(rest, q1)
         c.do_start_election("n1")
         c.drain()
@@ -1640,11 +1670,6 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             and c.nodes["n2"].commit_idx < c.global_commit_idx
             and c.nodes["n2"].last_log_idx() >= c.global_commit_idx
         )
-        # Verify lease_read is rejected BEFORE acquiring an active lease
-        pre_lease_r_ok, _, _ = c.do_lease_read("n1")
-        c.do_start_lease("n1")
-        c.drain()
-        r1_ok, r1_idx, _ = c.do_lease_read("n1")
 
         c.tick(8)
         c.heal()
@@ -1686,6 +1711,7 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             c.drain()
             c.do_lease_read("n2")
 
+        all_violations = c_prog.violations + c.violations
         prog = (
             nonempty_lag_setup_ok
             and (not pre_lease_r_ok)
@@ -1695,7 +1721,11 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             and (post_idx is not None and post_idx >= 2)
         )
         results.append(
-            {"name": f"lin_read_{k}", "ok": not c.violations and prog, "violations": c.violations}
+            {
+                "name": f"lin_read_{k}",
+                "ok": not all_violations and prog,
+                "violations": all_violations,
+            }
         )
     return results
 
