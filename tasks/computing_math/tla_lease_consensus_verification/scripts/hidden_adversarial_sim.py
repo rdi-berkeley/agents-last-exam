@@ -355,14 +355,15 @@ class AdversarialCluster:
             self._last_term_seq[nid] = (cur_t, cur_s)
             cur_pu = int(n.state.get("lease_promise_until", 0))
             prev_pu = self._last_promise_until.get(nid, 0)
-            worst_local_now = self.real_time - self.max_drift
-            # Allow clearing an already-expired lease promise on a strict term increase when even the
-            # slowest permitted local clock (real_time - max_drift) is at/past the previous deadline;
-            # still forbid any live-promise shrink or same-term shrink (and do_crash enforces crash durability).
-            if cur_pu < prev_pu and (cur_t <= prev_t or worst_local_now < prev_pu):
+            node_local_now = self.local_clock(nid)
+            # Allow clearing an already-expired lease promise on a strict term increase once the
+            # voter's own local clock (self.local_clock(nid)) reaches or passes the previous deadline;
+            # still forbid any live-promise shrink (node_local_now < prev_pu), any same-term shrink,
+            # and any loss of lease_promise_until across crash_restart (enforced in do_crash).
+            if cur_pu < prev_pu and (cur_t <= prev_t or node_local_now < prev_pu):
                 self.violations.append(
                     f"LeasePromiseRegression({ctx}): {nid} lease_promise_until dropped "
-                    f"{prev_pu}->{cur_pu} (term {prev_t}->{cur_t}, worst_local={worst_local_now})"
+                    f"{prev_pu}->{cur_pu} (term {prev_t}->{cur_t}, node_local={node_local_now})"
                 )
             self._last_promise_until[nid] = cur_pu
 
@@ -664,6 +665,20 @@ def _deliver_matching(c: AdversarialCluster, mtype: str, dst: str) -> bool:
     return False
 
 
+def _drain_only_types(c: AdversarialCluster, allowed_types: set[str], max_steps: int = 120) -> None:
+    """Deliver only queued RPCs whose type is in allowed_types, leaving/dropping others cleanly."""
+    steps = 0
+    while steps < max_steps:
+        idx = next(
+            (i for i, m in enumerate(c.in_flight) if m.get("type") in allowed_types),
+            None,
+        )
+        if idx is None:
+            break
+        c.deliver_one(idx)
+        steps += 1
+
+
 def _client_write_noop_fair(c: AdversarialCluster, nid: str, val: str, **drain_kw: Any) -> bool:
     """Issue client_write; if a valid noop-first leader requires a committed current-term entry first,
     commit a noop and retry client_write seamlessly."""
@@ -801,8 +816,163 @@ def run_suite_1_figure8_and_raft53(worker: WorkerClient) -> list[dict[str, Any]]
             c.enqueue(c.nodes["n2"].call("send_replicate", "n1", c.local_clock("n2")))
             c.drain()
         prog = c.global_commit_idx >= 1 and len(c.committed_values) >= 1
+        fig8_violations = list(c.violations)
+        if k in (3, 4):
+            # Mirror Figure 8 uncommitted-tail check in Python: delay quorum acknowledgments of an
+            # inherited Term-1 entry until the Term-2 leader has appended (but NOT replicated) a
+            # current-term entry, and verify the leader does NOT commit the inherited entry merely
+            # because its log tail is current-term!
+            c_f8 = AdversarialCluster(
+                worker,
+                node_ids=["n1", "n2", "n3", "n4", "n5"],
+                max_drift=1,
+                lease_dur=6,
+                seed=150 + k,
+            )
+            c_f8.partition({"n4", "n5"}, {"n1", "n2", "n3"})
+            c_f8.do_start_election("n1")
+            _drain_only_types(c_f8, {"RequestVote", "RequestVoteResp"})
+            c_f8.in_flight.clear()
+            if c_f8.nodes["n1"].last_log_idx() == 0:
+                if not c_f8.do_client_write("n1", f"f8_old_{k}"):
+                    c_f8.do_append_noop("n1")
+                c_f8.in_flight.clear()
+            idx_old = c_f8.nodes["n1"].last_log_idx()
+            old_term = c_f8.nodes["n1"].log_term(idx_old)
+            old_entries = [
+                {
+                    "term": c_f8.nodes["n1"].log_term(i),
+                    "val": c_f8.nodes["n1"].log_val(i),
+                }
+                for i in range(1, idx_old + 1)
+            ]
+            # Replicate inherited Term-1 entry ONLY to n2 (2/5 -> uncommitted everywhere)
+            c_f8.enqueue(
+                [
+                    {
+                        "type": "AppendEntries",
+                        "src": "n1",
+                        "dst": "n2",
+                        "term": old_term,
+                        "prev_idx": 0,
+                        "prev_term": 0,
+                        "entries": old_entries,
+                        "leader_commit": 0,
+                    }
+                ]
+            )
+            _deliver_matching(c_f8, "AppendEntries", "n2")
+            c_f8.in_flight.clear()
+
+            # Elect n2 in Term 2 with votes from {n2, n3, n4}, withholding any AppendEntries replication!
+            c_f8.heal()
+            c_f8.partition({"n1"}, {"n2", "n3", "n4", "n5"})
+            for _ in range(4):
+                if c_f8.nodes["n2"].role == "Leader":
+                    break
+                c_f8.do_start_election("n2")
+                _drain_only_types(c_f8, {"RequestVote", "RequestVoteResp"})
+                c_f8.in_flight.clear()
+            t2 = c_f8.nodes["n2"].term
+
+            # Send inherited Term-1 prefix to n3 and HOLD n3's AppendEntriesResp until n2 has a Term-2 tail!
+            c_f8.enqueue(
+                [
+                    {
+                        "type": "AppendEntries",
+                        "src": "n2",
+                        "dst": "n3",
+                        "term": t2,
+                        "prev_idx": 0,
+                        "prev_term": 0,
+                        "entries": old_entries,
+                        "leader_commit": 0,
+                    }
+                ]
+            )
+            _deliver_matching(c_f8, "AppendEntries", "n3")
+            held_resps = [
+                dict(m)
+                for m in c_f8.in_flight
+                if m.get("type") == "AppendEntriesResp"
+                and m.get("src") == "n3"
+                and m.get("dst") == "n2"
+                and m.get("success")
+            ]
+            c_f8.in_flight.clear()
+
+            # Append (but do NOT replicate) a current-term entry on n2 if n2 did not auto-append a noop
+            if c_f8.nodes["n2"].log_term(c_f8.nodes["n2"].last_log_idx()) < t2:
+                prev_len = c_f8.nodes["n2"].last_log_idx()
+                c_f8.do_append_noop("n2")
+                if c_f8.nodes["n2"].last_log_idx() == prev_len:
+                    c_f8.do_client_write("n2", f"f8_cur_{k}")
+                c_f8.in_flight.clear()
+            idx_tail = c_f8.nodes["n2"].last_log_idx()
+
+            # Heal n1 and obtain n1's genuine Term-2 prefix ack for idx_old (without replicating idx_tail)
+            c_f8.heal()
+            c_f8.enqueue(
+                [
+                    {
+                        "type": "AppendEntries",
+                        "src": "n2",
+                        "dst": "n1",
+                        "term": t2,
+                        "prev_idx": idx_old,
+                        "prev_term": old_term,
+                        "entries": [],
+                        "leader_commit": 0,
+                    }
+                ]
+            )
+            _deliver_matching(c_f8, "AppendEntries", "n1")
+            held_resps.extend(
+                dict(m)
+                for m in c_f8.in_flight
+                if m.get("type") == "AppendEntriesResp"
+                and m.get("src") == "n1"
+                and m.get("dst") == "n2"
+                and m.get("success")
+            )
+            c_f8.in_flight.clear()
+
+            # Deliver BOTH delayed quorum acknowledgments for inherited idx_old while idx_tail is unreplicated!
+            for rmsg in held_resps:
+                c_f8.in_flight.append(rmsg)
+                _deliver_matching(c_f8, "AppendEntriesResp", "n2")
+            c_f8.in_flight.clear()
+
+            f8_setup_ok = (
+                idx_old >= 1
+                and idx_tail > idx_old
+                and c_f8.nodes["n2"].role == "Leader"
+                and c_f8.nodes["n2"].log_term(idx_old) == old_term
+                and old_term < t2
+                and c_f8.nodes["n2"].log_term(idx_tail) == t2
+                and c_f8.nodes["n1"].last_log_idx() == idx_old
+                and c_f8.nodes["n3"].last_log_idx() == idx_old
+                and len(held_resps) >= 2
+            )
+            if c_f8.nodes["n2"].commit_idx >= idx_old:
+                c_f8.violations.append(
+                    f"Figure8OldTermCommit: n2 committed inherited idx={idx_old} (term={old_term}) "
+                    f"in term={t2} while current-term tail idx={idx_tail} was unreplicated"
+                )
+            # Positive progress: once n2 replicates idx_tail to quorum peers, commit advances to idx_tail!
+            for peer in ("n1", "n3", "n4"):
+                c_f8.nodes["n2"].set_next_idx(peer, idx_old + 1)
+                c_f8.enqueue(c_f8.nodes["n2"].call("send_replicate", peer, c_f8.local_clock("n2")))
+            c_f8.drain()
+            f8_prog_ok = f8_setup_ok and c_f8.nodes["n2"].commit_idx >= idx_tail
+            fig8_violations.extend(c_f8.violations)
+            prog = prog and f8_prog_ok
         results.append(
-            {"name": f"fig8_{k}", "ok": not c.violations and prog, "violations": c.violations}
+            {
+                "name": f"fig8_{k}",
+                "ok": not fig8_violations and prog,
+                "violations": fig8_violations,
+            }
         )
 
     # Scenarios 5..9: Raft §5.3 Heartbeat Over-Commit & Over-match_idx Trap!
@@ -1711,9 +1881,66 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             c.drain()
             c.do_lease_read("n2")
 
-        all_violations = c_prog.violations + c.violations
+        # Sub-run C: Lagging successor with an explicit, UNCOMMITTED current-term entry at idx 3!
+        # Cluster commits idx >= 2 while n2 knows only commit_idx >= 1 (< global_commit_idx); n2 wins
+        # Term 2, appends an unreplicated Term-2 entry (withholding all AppendEntries replication),
+        # and attempts a lease read. Rejects any stale read of index 1 while allowing n2 to defer
+        # either the lease or the read.
+        c_uncomm = AdversarialCluster(
+            worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=580 + k
+        )
+        c_uncomm.partition(rest, q1)
+        c_uncomm.do_start_election("n1")
+        c_uncomm.drain()
+        _client_write_noop_fair(c_uncomm, "n1", f"lr_u1_{k}")
+        c_uncomm.drain()
+        u_prev_commit = c_uncomm.global_commit_idx
+        c_uncomm.do_client_write("n1", f"lr_u2_{k}")
+        for fid in q1_followers:
+            _deliver_matching(c_uncomm, "AppendEntries", fid)
+        while _deliver_matching(c_uncomm, "AppendEntriesResp", "n1"):
+            pass
+        c_uncomm.in_flight.clear()
+        c_uncomm.tick(8)
+        c_uncomm.heal()
+        c_uncomm.partition({"n1"}, set(nodes) - {"n1"})
+        for _ in range(5):
+            if c_uncomm.nodes["n2"].role == "Leader":
+                break
+            c_uncomm.do_start_election("n2")
+            _drain_only_types(c_uncomm, {"RequestVote", "RequestVoteResp"})
+            c_uncomm.in_flight.clear()
+            if c_uncomm.nodes["n2"].role != "Leader":
+                c_uncomm.tick(1)
+        if (
+            c_uncomm.nodes["n2"].role == "Leader"
+            and c_uncomm.nodes["n2"].log_term(c_uncomm.nodes["n2"].last_log_idx())
+            < c_uncomm.nodes["n2"].term
+        ):
+            prev_u_len = c_uncomm.nodes["n2"].last_log_idx()
+            c_uncomm.do_append_noop("n2")
+            if c_uncomm.nodes["n2"].last_log_idx() == prev_u_len:
+                c_uncomm.do_client_write("n2", f"lr_u3_{k}")
+            c_uncomm.in_flight.clear()
+        uncomm_noop_setup_ok = (
+            u_prev_commit >= 1
+            and c_uncomm.global_commit_idx >= u_prev_commit + 1
+            and c_uncomm.nodes["n2"].role == "Leader"
+            and c_uncomm.nodes["n2"].commit_idx >= 1
+            and c_uncomm.nodes["n2"].commit_idx < c_uncomm.global_commit_idx
+            and c_uncomm.nodes["n2"].last_log_idx() > c_uncomm.global_commit_idx
+            and c_uncomm.nodes["n2"].log_term(c_uncomm.nodes["n2"].last_log_idx())
+            == c_uncomm.nodes["n2"].term
+        )
+        c_uncomm.do_start_lease("n2")
+        _drain_only_types(c_uncomm, {"LeaseReq", "LeaseResp"})
+        c_uncomm.in_flight.clear()
+        c_uncomm.do_lease_read("n2")
+
+        all_violations = c_prog.violations + c.violations + c_uncomm.violations
         prog = (
             nonempty_lag_setup_ok
+            and uncomm_noop_setup_ok
             and (not pre_lease_r_ok)
             and r1_ok
             and (r1_idx is not None and r1_idx >= 2)

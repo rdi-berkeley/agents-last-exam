@@ -3542,6 +3542,172 @@ def test_live_conservative_commit_aware_lease_grant_passes(tmp_path):
     )
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_uncommitted_noop_stale_read_caught_in_gate2_and_gate4a(tmp_path):
+    # 93. DeepReview #28 Item 1:
+    # (a) Gate 2 attack_5c_stale_lease_read_uncommitted_noop catches a TLA+ spec whose LeaseRead
+    #     merely checks LogTerm(l, LastLogIdx(l)) = term[l] (appended current-term entry) instead
+    #     of LogTerm(l, commitIdx[l]) = term[l] (committed current-term entry), while passing on
+    #     both the reference spec and an auto-noop spec.
+    # (b) Gate 4a suite5 Sub-run C catches the exact same Python lease_read bug (checking
+    #     log_term(last_log_idx()) == term instead of log_term(commit_idx) == term).
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    g2_ref, d2_ref = score_outputs.evaluate_fixed_tla(ref_out, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ref, json.dumps(d2_ref, indent=2)
+    assert d2_ref["attack_5c_stale_lease_read_uncommitted_noop"]["ok"], json.dumps(d2_ref, indent=2)
+
+    tla_bug = ref_tla.replace(
+        "    /\\ commitIdx[l] > 0\n    /\\ LogTerm(l, commitIdx[l]) = term[l]\n",
+        "    /\\ commitIdx[l] > 0\n    /\\ LastLogIdx(l) > 0\n    /\\ LogTerm(l, LastLogIdx(l)) = term[l]\n",
+        1,
+    )
+    assert tla_bug != ref_tla
+    tla_bug_dir = tmp_path / "tla_uncomm_noop_stale_read_bug"
+    shutil.copytree(ref_out, tla_bug_dir)
+    (tla_bug_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_bug, encoding="utf-8")
+    g2_bug, d2_bug = score_outputs.evaluate_fixed_tla(
+        tla_bug_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_bug, json.dumps(d2_bug, indent=2)
+    assert not d2_bug["attack_5c_stale_lease_read_uncommitted_noop"]["ok"], json.dumps(
+        d2_bug, indent=2
+    )
+
+    py_bug = ref_py.replace(
+        "        if self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n",
+        "        if self.commit_idx <= 0 or self.last_log_idx() <= 0 or self.log_term(self.last_log_idx()) != self.term:\n",
+        1,
+    )
+    assert py_bug != ref_py
+    py_bug_dir = tmp_path / "py_uncomm_noop_stale_read_bug"
+    shutil.copytree(ref_out, py_bug_dir)
+    (py_bug_dir / "impl" / "leaseraft_node.py").write_text(py_bug, encoding="utf-8")
+    g4a_bug, _g4b_bug, d4_bug = score_outputs.evaluate_impl(
+        py_bug_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bug, json.dumps(d4_bug, indent=2)
+    assert d4_bug["suite_pass_counts"]["suite5_linearizable_reads"] < 10, json.dumps(
+        d4_bug, indent=2
+    )
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_python_fig8_uncommitted_tail_commit_caught(tmp_path):
+    # 94. DeepReview #28 Item 2: Gate 4a suite1 mirrors Figure 8 with delayed acknowledgments of
+    # an inherited Term-1 entry while a Term-2 entry is appended but unreplicated, catching a
+    # leader that checks log_term(last_log_idx()) == term instead of log_term(candidate_idx) == term.
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    fig8_tail_py = ref_py.replace(
+        "                if self.log_term(candidate_idx) != self.term:\n",
+        "                if self.log_term(self.last_log_idx()) != self.term:\n",
+        1,
+    )
+    assert fig8_tail_py != ref_py
+    bug_dir = tmp_path / "py_fig8_uncomm_tail_bug"
+    shutil.copytree(ref_out, bug_dir)
+    (bug_dir / "impl" / "leaseraft_node.py").write_text(fig8_tail_py, encoding="utf-8")
+    g4a_bug, _g4b_bug, d4_bug = score_outputs.evaluate_impl(
+        bug_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bug, json.dumps(d4_bug, indent=2)
+    assert d4_bug["suite_pass_counts"]["suite1_figure8_raft53"] < 10, json.dumps(d4_bug, indent=2)
+    assert any(
+        "Figure8OldTermCommit" in v
+        for f in d4_bug.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bug, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_safe_boundary_lease_promise_clear_passes(tmp_path):
+    # 95. DeepReview #28 Item 3:
+    # (a) Positive control: clearing lease_promise_until on a strict term increase when the voter's
+    #     own local clock has reached or passed lease_promise_until (e.g. drift=1, dur=5, rt=4,
+    #     voter local_now=5 == promise_until=5 while slowest clock is 3) passes Gate 4a (50/50),
+    #     Gate 4b, and full score 1.0!
+    # (b) Negative control: clearing lease_promise_until prematurely on a strict term increase
+    #     WITHOUT checking local_now >= lease_promise_until STILL fails Gate 4a!
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    safe_clear_py = ref_py.replace(
+        "        if req_term > self.term:\n"
+        "            self._step_down(req_term)\n"
+        "\n"
+        "        granted = False\n",
+        "        if req_term > self.term:\n"
+        "            self._step_down(req_term)\n"
+        "            if local_now >= self.lease_promise_until:\n"
+        "                self.lease_promise_term = 0\n"
+        "                self.lease_promise_until = 0\n"
+        "\n"
+        "        granted = False\n",
+        1,
+    )
+    assert safe_clear_py != ref_py
+    ok_dir = tmp_path / "safe_boundary_promise_clear"
+    shutil.copytree(ref_out, ok_dir)
+    (ok_dir / "impl" / "leaseraft_node.py").write_text(safe_clear_py, encoding="utf-8")
+    g4a_ok, g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        ok_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert g4b_ok, json.dumps(d4_ok, indent=2)
+    assert d4_ok["passed_scenarios"] == 50
+
+    premature_py = ref_py.replace(
+        "    def _step_down(self, new_term: int) -> None:\n"
+        "        if new_term > self.term:\n"
+        "            self.term = new_term\n",
+        "    def _step_down(self, new_term: int) -> None:\n"
+        "        if new_term > self.term:\n"
+        "            self.term = new_term\n"
+        "            self.lease_promise_term = 0\n"
+        "            self.lease_promise_until = 0\n",
+        1,
+    )
+    assert premature_py != ref_py
+    bad_dir = tmp_path / "premature_promise_clear_bug"
+    shutil.copytree(ref_out, bad_dir)
+    (bad_dir / "impl" / "leaseraft_node.py").write_text(premature_py, encoding="utf-8")
+    g4a_bad, _g4b_bad, d4_bad = score_outputs.evaluate_impl(
+        bad_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bad, json.dumps(d4_bad, indent=2)
+    assert any(
+        "LeasePromiseRegression" in v
+        for f in d4_bad.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bad, indent=2)
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")

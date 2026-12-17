@@ -2398,6 +2398,28 @@ def evaluate_fixed_tla(
                 ("ConfirmLease", {"l": "n2"}),
                 ("LeaseRead", {"l": "n2"}),
             ],
+            # Deterministic uncommitted-noop stale-read probe: cluster commits idx 2 while successor n2
+            # knows only commitIdx=1, appends an UNCOMMITTED Term-2 entry at idx 3 (without replicating it),
+            # then attempts a lease read; catches specs that check LastLogTerm=term instead of commitIdx term!
+            "attack_5c_stale_lease_read_uncommitted_noop": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ClientWrite", {"l": "n1", "val": "v2"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n1", "idx": 2}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("StartLeaseRound", {"l": "n2", "now": 1}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": 1}),
+                ("ConfirmLease", {"l": "n2"}),
+                ("LeaseRead", {"l": "n2"}),
+            ],
             # Bug 6: Stale leaseAcks reused across StartLeaseRound without clearing!
             "attack_6_stale_lease_acks": [
                 ("BecomeCandidate", {"n": "n1"}),
@@ -2702,6 +2724,7 @@ def evaluate_fixed_tla(
             "attack_3_stale_snapshot": 11,
             "attack_4b_fence_seq_exhaustion": 19,
             "attack_5b_stale_lease_read_nonempty": 12,
+            "attack_5c_stale_lease_read_uncommitted_noop": 13,
             "attack_6b_stale_lease_acks_cbl": 28,
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
@@ -2716,6 +2739,10 @@ def evaluate_fixed_tla(
             ),
             "attack_2f_drift2_skew_commit_notify": 'EvalHasActiveLease("n1")',
             "attack_4b_fence_seq_exhaustion": 'Len(fencedLog) = 9 /\\ EvalHasActiveLease("n1")',
+            "attack_5c_stale_lease_read_uncommitted_noop": (
+                'commitIdx["n1"] = 2 /\\ commitIdx["n2"] = 1 '
+                '/\\ EvalLastLogIdx("n2") = 3 /\\ EvalLogTerm("n2", 3) = 2'
+            ),
             "attack_6b_stale_lease_acks_cbl": (
                 'atkFirstLeaseActive /\\ ~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2")'
             ),
@@ -2801,9 +2828,14 @@ def evaluate_fixed_tla(
             mod_name = f"Atk_{atk_name}"
             setup_pc = setup_targets.get(atk_name, len(atk_steps) - 1)
             extra_pred = setup_extra_preds.get(atk_name)
-            setup_cond = (
-                f"~(atkPc = {setup_pc} /\\ {extra_pred})" if extra_pred else f"atkPc /= {setup_pc}"
-            )
+            if atk_name == "attack_5c_stale_lease_read_uncommitted_noop" and extra_pred:
+                setup_cond = f"~((atkPc \\in {{12, 13}}) /\\ {extra_pred})"
+            else:
+                setup_cond = (
+                    f"~(atkPc = {setup_pc} /\\ {extra_pred})"
+                    if extra_pred
+                    else f"atkPc /= {setup_pc}"
+                )
             mod_src = (
                 f"---- MODULE {mod_name} ----\n"
                 "EXTENDS EvalFixed\n"
@@ -2841,6 +2873,7 @@ def evaluate_fixed_tla(
                 in (
                     "attack_1b_fig8_noop_first",
                     "attack_5b_stale_lease_read_nonempty",
+                    "attack_5c_stale_lease_read_uncommitted_noop",
                     "attack_8b_five_node_stale_commit_noop_first",
                 )
                 else 2
