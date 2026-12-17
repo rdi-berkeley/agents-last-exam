@@ -1400,18 +1400,86 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             delivered_fresh_req = _deliver_matching(c, "LeaseReq", "n4")
             delivered_fresh_resp = _deliver_matching(c, "LeaseResp", "n1")
             c.drain()
-            prog = (
+            prog_full = (
                 got_r1_lease
                 and delivered_fresh_req
                 and delivered_fresh_resp
                 and c.nodes["n2"].role == "Leader"
                 and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
             )
+            # Sub-run B (5-node INCOMPLETE-round ack-reuse across retry):
+            # n1 receives ONLY ONE follower ack (n2) in Round 1 (2/5 < 3, NO quorum/confirm),
+            # promise expires, successor n2 acquires a Term-2 lease on {n2, n3, n5}, then
+            # isolated n1 starts Round 2 and receives ONLY ONE different follower ack (n4).
+            # Catches nodes that clear lease_acks only upon quorum confirmation rather than in start_lease_round!
+            c_part = AdversarialCluster(
+                worker,
+                node_ids=["n1", "n2", "n3", "n4", "n5"],
+                max_drift=1,
+                lease_dur=6,
+                seed=270 + k,
+            )
+            c_part.partition({"n4", "n5"}, {"n1", "n2", "n3"})
+            c_part.do_start_election("n1")
+            c_part.drain()
+            _commit_current_term_barrier(c_part, "n1", f"slr5_part_b1_{k}")
+            _propagate_commit_notifications(c_part, "n1")
+            c_part.do_start_lease("n1")
+            part_req_n2 = _deliver_matching(c_part, "LeaseReq", "n2")
+            part_resp_n2 = _deliver_matching(c_part, "LeaseResp", "n1")
+            c_part.in_flight.clear()
+            part_r1_inactive = not c_part.nodes["n1"].call(
+                "has_active_lease", c_part.local_clock("n1")
+            )
+            c_part.tick(8)
+            c_part.heal()
+            c_part.partition({"n1", "n4"}, {"n2", "n3", "n5"})
+            for _ in range(5):
+                c_part.do_start_election("n2")
+                c_part.drain()
+                if c_part.nodes["n2"].role == "Leader":
+                    break
+                c_part.tick(1)
+            _commit_current_term_barrier(c_part, "n2", f"slr5_part_b2_{k}")
+            _propagate_commit_notifications(c_part, "n2")
+            c_part.do_start_lease("n2")
+            c_part.drain()
+            part_n2_active = c_part.nodes["n2"].role == "Leader" and c_part.nodes["n2"].call(
+                "has_active_lease", c_part.local_clock("n2")
+            )
+            # Replicate & commit-notify n4 on isolated minority {n1, n4}, then retry Round 2 with n4 only
+            for _ in range(3):
+                c_part.enqueue(
+                    c_part.nodes["n1"].call("send_replicate", "n4", c_part.local_clock("n1"))
+                )
+                c_part.drain()
+            _propagate_commit_notifications(c_part, "n1")
+            c_part.do_start_lease("n1")
+            part_req_n4 = _deliver_matching(c_part, "LeaseReq", "n4")
+            part_resp_n4 = _deliver_matching(c_part, "LeaseResp", "n1")
+            c_part.drain()
+            part_n1_inactive = not c_part.nodes["n1"].call(
+                "has_active_lease", c_part.local_clock("n1")
+            )
+            part_r_ok, _, _ = c_part.do_lease_read("n1")
+            part_fw_ok, _ = c_part.do_fenced_write("n1", f"slr5_part_fw_{k}")
+            prog_part = (
+                part_req_n2
+                and part_resp_n2
+                and part_r1_inactive
+                and part_n2_active
+                and part_req_n4
+                and part_resp_n4
+                and part_n1_inactive
+                and (not part_r_ok)
+                and (not part_fw_ok)
+            )
+            all_viols = list(c.violations) + list(c_part.violations)
             results.append(
                 {
                     "name": f"stale_lease_round_{k}",
-                    "ok": not c.violations and prog,
-                    "violations": c.violations,
+                    "ok": not all_viols and prog_full and prog_part,
+                    "violations": all_viols,
                 }
             )
         else:

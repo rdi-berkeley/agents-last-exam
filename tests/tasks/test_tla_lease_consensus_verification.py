@@ -3868,6 +3868,133 @@ def test_live_same_round_delayed_ack_caught_in_gate2_and_gate4a(tmp_path):
     ), json.dumps(d4_bug, indent=2)
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_clear_expired_acks_on_tick_passes(tmp_path):
+    # 98. DeepReview #30 Item 1 positive control:
+    # A valid safe TLA+ candidate that proactively clears expired `leaseAcks` inside `TickClock`
+    # MUST PASS Gate 2 (specifically `attack_6c_same_round_delayed_ack` and
+    # `attack_6d_five_node_partial_round_retry`) and Gate 3b.
+    task_data, java_bin, tla_jar, _py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+
+    tla_clear_tick = ref_tla.replace(
+        (
+            "TickClock ==\n"
+            "    /\\ realTime < MaxClock\n"
+            "    /\\ realTime' = realTime + 1\n"
+            "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+            "                   commitIdx, snapMsgs, leasePromiseTerm, leasePromiseUntil,\n"
+            "                   leaseReqStart, leaseAcks, leaseExpiry, localFenceSeq,\n"
+            "                   committedHistory, fencedLog, readLog>>\n"
+        ),
+        (
+            "TickClock ==\n"
+            "    /\\ realTime < MaxClock\n"
+            "    /\\ realTime' = realTime + 1\n"
+            "    /\\ leaseAcks' = [n \\in Nodes |->\n"
+            "                        IF leaseReqStart[n] >= 0 /\\ (realTime + 1) >= leaseReqStart[n] + LeaseDur - 4 * MaxDrift\n"
+            "                        THEN {}\n"
+            "                        ELSE leaseAcks[n]]\n"
+            "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+            "                   commitIdx, snapMsgs, leasePromiseTerm, leasePromiseUntil,\n"
+            "                   leaseReqStart, leaseExpiry, localFenceSeq,\n"
+            "                   committedHistory, fencedLog, readLog>>\n"
+        ),
+        1,
+    )
+    assert tla_clear_tick != ref_tla
+    ok_dir = tmp_path / "tla_clear_expired_acks_on_tick"
+    shutil.copytree(ref_out, ok_dir)
+    (ok_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_clear_tick, encoding="utf-8")
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(ok_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_6c_same_round_delayed_ack"]["ok"], json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_6d_five_node_partial_round_retry"]["ok"], json.dumps(d2_ok, indent=2)
+    g3b_ok, d3b_ok = score_outputs.evaluate_tla_indinv(ok_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g3b_ok, json.dumps(d3b_ok, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_five_node_partial_round_retry_caught_in_gate2_and_gate4a(tmp_path):
+    # 99. DeepReview #30 Item 2 negative controls:
+    # A candidate that clears `leaseAcks`/`lease_acks` ONLY upon quorum confirmation (NOT in
+    # `StartLeaseRound`/`start_lease_round`) evades completed-round renewal tests, yet MUST be caught
+    # when an incomplete Round-1 ack (n2 only on 5 nodes) is later combined with a different Round-2
+    # follower ack (n4) after a successor acquires a Term-2 lease:
+    # (a) Gate 2 `attack_6d_five_node_partial_round_retry` catches the TLA+ bug (`rc == 12`);
+    # (b) Gate 4a `stale_lease_round_2` (Sub-run B) catches the Python bug (`LeaseMutualExclusion`).
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    tla_bug = ref_tla.replace(
+        "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]\n",
+        "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = leaseAcks[l] \\cup {l}]\n",
+        1,
+    ).replace(
+        (
+            "          /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = Max(leaseExpiry[l], safeExpiry)]\n"
+            "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+            "                   commitIdx, snapMsgs, realTime, leasePromiseTerm,\n"
+            "                   leasePromiseUntil, leaseReqStart, leaseAcks, localFenceSeq,\n"
+            "                   committedHistory, fencedLog, readLog>>\n"
+        ),
+        (
+            "          /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = Max(leaseExpiry[l], safeExpiry)]\n"
+            "          /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {}]\n"
+            "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+            "                   commitIdx, snapMsgs, realTime, leasePromiseTerm,\n"
+            "                   leasePromiseUntil, leaseReqStart, localFenceSeq,\n"
+            "                   committedHistory, fencedLog, readLog>>\n"
+        ),
+        1,
+    )
+    assert tla_bug != ref_tla
+    tla_bug_dir = tmp_path / "tla_clear_only_on_confirm_bug"
+    shutil.copytree(ref_out, tla_bug_dir)
+    (tla_bug_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_bug, encoding="utf-8")
+    g2_bug, d2_bug = score_outputs.evaluate_fixed_tla(
+        tla_bug_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_bug, json.dumps(d2_bug, indent=2)
+    assert not d2_bug["attack_6d_five_node_partial_round_retry"]["ok"], json.dumps(d2_bug, indent=2)
+    assert d2_bug["attack_6d_five_node_partial_round_retry"]["rc"] == 12, json.dumps(
+        d2_bug["attack_6d_five_node_partial_round_retry"], indent=2
+    )
+
+    py_bug = ref_py.replace(
+        "        self.lease_acks = {self.node_id}\n",
+        "        self.lease_acks.add(self.node_id)\n",
+        1,
+    ).replace(
+        "                    self.lease_expiry = max(self.lease_expiry, safe_expiry)\n",
+        "                    self.lease_expiry = max(self.lease_expiry, safe_expiry)\n"
+        "                self.lease_acks = {self.node_id}\n",
+        1,
+    )
+    assert py_bug != ref_py
+    py_bug_dir = tmp_path / "py_clear_only_on_confirm_bug"
+    shutil.copytree(ref_out, py_bug_dir)
+    (py_bug_dir / "impl" / "leaseraft_node.py").write_text(py_bug, encoding="utf-8")
+    g4a_bug, _g4b_bug, d4_bug = score_outputs.evaluate_impl(
+        py_bug_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bug, json.dumps(d4_bug, indent=2)
+    assert d4_bug["suite_pass_counts"]["suite2_clock_skew_round"] < 10, json.dumps(d4_bug, indent=2)
+    assert any(
+        "LeaseMutualExclusion" in v
+        for f in d4_bug.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bug, indent=2)
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")

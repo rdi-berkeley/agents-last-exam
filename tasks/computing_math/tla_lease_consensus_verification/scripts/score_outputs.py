@@ -2570,6 +2570,51 @@ def evaluate_fixed_tla(
                 ("ConfirmLease", {"l": "n2"}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
+            # Deterministic 5-node INCOMPLETE-round retry probe: n1 receives ONLY ONE follower ack (n2) in Round 1
+            # (2/5, never reaching a quorum or calling ConfirmLease), promise expires, successor n2 acquires a Term-2
+            # lease on {n2, n3, n5}, then n1 retries StartLeaseRound and receives ONLY ONE different follower ack (n4).
+            # Catches specs that clear leaseAcks only on ConfirmLease (never on StartLeaseRound), which would combine
+            # stale n2 with fresh n4 to form 3/5 and violate LeaseMutualExclusion!
+            "attack_6d_five_node_partial_round_retry": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n4", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n4", "nextIdx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("HandleRequestVote", {"v": "n5", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n5", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n5", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n5", "nextIdx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n5", "l": "n2", "now": "realTime"}),
+                ("ConfirmLease", {"l": "n2"}),
+                ("StartLeaseRound", {"l": "n1", "now": "realTime"}),
+                ("GrantLease", {"f": "n4", "l": "n1", "now": "realTime"}),
+                ("ConfirmLease", {"l": "n1"}),
+            ],
             # MaxDrift = 2 lease-skew probes (distinguish 4*MaxDrift scaling from a hardcoded 4-tick margin!)
             "attack_2d_drift2_skew": [
                 ("BecomeCandidate", {"n": "n1"}),
@@ -2771,6 +2816,7 @@ def evaluate_fixed_tla(
             "attack_5c_stale_lease_read_uncommitted_noop": 16,
             "attack_6b_stale_lease_acks_cbl": 28,
             "attack_6c_same_round_delayed_ack": 27,
+            "attack_6d_five_node_partial_round_retry": 37,
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
             "attack_9_follower_crash_lease_promise": 11,
@@ -2795,7 +2841,11 @@ def evaluate_fixed_tla(
                 'atkFirstLeaseActive /\\ ~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2")'
             ),
             "attack_6c_same_round_delayed_ack": (
-                '~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2") /\\ "n2" \\in leaseAcks["n1"]'
+                '~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2") /\\ atkN2GrantedN1'
+            ),
+            "attack_6d_five_node_partial_round_retry": (
+                '~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2") '
+                "/\\ atkN2GrantedN1 /\\ atkN4GrantedN1"
             ),
             "attack_9_follower_crash_lease_promise": 'EvalHasActiveLease("n1")',
             "attack_10_nonleader_snapshot_publish": (
@@ -2836,6 +2886,13 @@ def evaluate_fixed_tla(
                 (16, 16, "TickClock", {}, "realTime < 12"),
                 (23, 25, "StartLeaseRound", {"l": "n2", "now": "realTime"}, None),
             ],
+            "attack_6d_five_node_partial_round_retry": [
+                (9, 12, "StartLeaseRound", {"l": "n1", "now": 1}, None),
+                (10, 12, "StartLeaseRound", {"l": "n1", "now": 1}, None),
+                (20, 20, "TickClock", {}, "realTime < 12"),
+                (29, 32, "StartLeaseRound", {"l": "n2", "now": "realTime"}, None),
+                (30, 32, "StartLeaseRound", {"l": "n2", "now": "realTime"}, None),
+            ],
             "attack_8b_five_node_stale_commit_noop_first": [
                 (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}, None),
                 (100, 23, "ReplicateEntry", {"l": "n2", "f": "n4", "nextIdx": 2}, None),
@@ -2848,7 +2905,11 @@ def evaluate_fixed_tla(
         }
 
         for atk_name, atk_steps in attack_defs.items():
-            ghost_upd = 'atkFirstLeaseActive\' = (atkFirstLeaseActive \\/ EvalHasActiveLease("n1"))'
+            ghost_upd = (
+                'atkFirstLeaseActive\' = (atkFirstLeaseActive \\/ EvalHasActiveLease("n1")) '
+                '/\\ atkN2GrantedN1\' = (atkN2GrantedN1 \\/ ("n2" \\in leaseAcks\'["n1"])) '
+                '/\\ atkN4GrantedN1\' = (atkN4GrantedN1 \\/ ("n4" \\in leaseAcks\'["n1"]))'
+            )
             disj_lines = [
                 f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
                 for idx, (act, args) in enumerate(atk_steps)
@@ -2904,9 +2965,10 @@ def evaluate_fixed_tla(
             mod_src = (
                 f"---- MODULE {mod_name} ----\n"
                 "EXTENDS EvalFixed\n"
-                "VARIABLES atkPc, atkFirstLeaseActive\n"
-                "atkVars == <<evalVars, atkPc, atkFirstLeaseActive>>\n"
-                "AtkInit == EvalInit /\\ atkPc = 0 /\\ atkFirstLeaseActive = FALSE\n"
+                "VARIABLES atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1\n"
+                "atkVars == <<evalVars, atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1>>\n"
+                "AtkInit == EvalInit /\\ atkPc = 0 /\\ atkFirstLeaseActive = FALSE "
+                "/\\ atkN2GrantedN1 = FALSE /\\ atkN4GrantedN1 = FALSE\n"
                 "AtkNext ==\n" + disj + "\n"
                 "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
                 f"NotAtkSetupReached == {setup_cond}\n"
@@ -2917,6 +2979,7 @@ def evaluate_fixed_tla(
                 '{"n1", "n2", "n3", "n4", "n5"}'
                 if atk_name
                 in (
+                    "attack_6d_five_node_partial_round_retry",
                     "attack_8_five_node_stale_commit",
                     "attack_8b_five_node_stale_commit_noop_first",
                 )
@@ -2931,6 +2994,7 @@ def evaluate_fixed_tla(
             elif atk_name in (
                 "attack_6b_stale_lease_acks_cbl",
                 "attack_6c_same_round_delayed_ack",
+                "attack_6d_five_node_partial_round_retry",
             ):
                 atk_time_cfg = "  MaxClock = 14\n  MaxDrift = 1\n  LeaseDur = 6\n"
             else:
