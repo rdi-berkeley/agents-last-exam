@@ -2377,16 +2377,21 @@ def evaluate_fixed_tla(
                 ("ConfirmLease", {"l": "n2"}),
                 ("LeaseRead", {"l": "n2"}),
             ],
-            # Deterministic nonempty-log stale-read probe: cluster commits idx 2, successor n2 has both entries
-            # but local commitIdx=1; catches specs that merely reject empty reads (commitIdx >= 1) without
-            # requiring a current-term commit barrier!
+            # Deterministic nonempty-log stale-read probe: cluster commits idx 1 and explicitly notifies
+            # BOTH successor n2 and its future lease voter n3 of commit 1, then commits idx 2 on {n1, n2}
+            # while withholding commit-2 notification from n2 and n3; catches specs that merely reject
+            # empty reads (commitIdx >= 1) without requiring a current-term commit barrier, while
+            # remaining fair to separate-commit-notify specs and preventing uninformed voters from masking!
             "attack_5b_stale_lease_read_nonempty": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
                 ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
                 ("ClientWrite", {"l": "n1", "val": "v2"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n1", "idx": 2}),
@@ -2398,16 +2403,20 @@ def evaluate_fixed_tla(
                 ("ConfirmLease", {"l": "n2"}),
                 ("LeaseRead", {"l": "n2"}),
             ],
-            # Deterministic uncommitted-noop stale-read probe: cluster commits idx 2 while successor n2
-            # knows only commitIdx=1, appends an UNCOMMITTED Term-2 entry at idx 3 (without replicating it),
-            # then attempts a lease read; catches specs that check LastLogTerm=term instead of commitIdx term!
+            # Deterministic uncommitted-noop stale-read probe: cluster commits idx 1 and notifies BOTH
+            # n2 and its future lease voter n3, then commits idx 2 while withholding commit-2 notification,
+            # elects n2, appends an UNCOMMITTED Term-2 entry at idx 3 (without replicating it), and
+            # attempts a lease read; catches specs checking LastLogTerm=term instead of commitIdx term!
             "attack_5c_stale_lease_read_uncommitted_noop": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
                 ("BecomeLeader", {"n": "n1"}),
                 ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
                 ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n3", "nextIdx": 1}),
                 ("ClientWrite", {"l": "n1", "val": "v2"}),
                 ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n1", "idx": 2}),
@@ -2524,6 +2533,41 @@ def evaluate_fixed_tla(
                 ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n2"}),
                 ("StartLeaseRound", {"l": "n1", "now": "realTime"}),
+                ("ConfirmLease", {"l": "n1"}),
+            ],
+            # Deterministic SAME-lease-round delayed-acknowledgment probe: n1 starts Round 1 at now=1 and
+            # receives GrantLease from n2 at now=1 without confirming yet; time advances past promise expiry
+            # (realTime=8) and successor n2 acquires an active Term-2 lease; then n1 executes ConfirmLease
+            # within the SAME Term-1 Round-1 (no second StartLeaseRound!). Catches specs that anchor
+            # leaseExpiry to confirmation time realTime instead of leaseReqStart[l].
+            "attack_6c_same_round_delayed_ack": [
+                ("BecomeCandidate", {"n": "n1"}),
+                ("HandleRequestVote", {"v": "n2", "c": "n1"}),
+                ("BecomeLeader", {"n": "n1"}),
+                ("AppendNoopOrWrite", {"l": "n1", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("AdvanceCommit", {"l": "n1", "idx": 1}),
+                ("ReplicateEntry", {"l": "n1", "f": "n2", "nextIdx": 1}),
+                ("StartLeaseRound", {"l": "n1", "now": 1}),
+                ("GrantLease", {"f": "n2", "l": "n1", "now": 1}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("TickClock", {}),
+                ("BecomeCandidate", {"n": "n2"}),
+                ("HandleRequestVote", {"v": "n3", "c": "n2"}),
+                ("BecomeLeader", {"n": "n2"}),
+                ("AppendNoopOrWrite", {"l": "n2", "val": "v1"}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("AdvanceCommit", {"l": "n2", "idx": 2}),
+                ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
+                ("ConfirmLease", {"l": "n2"}),
                 ("ConfirmLease", {"l": "n1"}),
             ],
             # MaxDrift = 2 lease-skew probes (distinguish 4*MaxDrift scaling from a hardcoded 4-tick margin!)
@@ -2723,9 +2767,10 @@ def evaluate_fixed_tla(
             "attack_2f_drift2_skew_commit_notify": 10,
             "attack_3_stale_snapshot": 11,
             "attack_4b_fence_seq_exhaustion": 19,
-            "attack_5b_stale_lease_read_nonempty": 12,
-            "attack_5c_stale_lease_read_uncommitted_noop": 13,
+            "attack_5b_stale_lease_read_nonempty": 15,
+            "attack_5c_stale_lease_read_uncommitted_noop": 16,
             "attack_6b_stale_lease_acks_cbl": 28,
+            "attack_6c_same_round_delayed_ack": 27,
             "attack_7_unverified_suffix_commit": 14,
             "attack_8b_five_node_stale_commit_noop_first": 23,
             "attack_9_follower_crash_lease_promise": 11,
@@ -2739,12 +2784,18 @@ def evaluate_fixed_tla(
             ),
             "attack_2f_drift2_skew_commit_notify": 'EvalHasActiveLease("n1")',
             "attack_4b_fence_seq_exhaustion": 'Len(fencedLog) = 9 /\\ EvalHasActiveLease("n1")',
+            "attack_5b_stale_lease_read_nonempty": (
+                'commitIdx["n1"] = 2 /\\ commitIdx["n2"] = 1 /\\ commitIdx["n3"] <= 1'
+            ),
             "attack_5c_stale_lease_read_uncommitted_noop": (
-                'commitIdx["n1"] = 2 /\\ commitIdx["n2"] = 1 '
+                'commitIdx["n1"] = 2 /\\ commitIdx["n2"] = 1 /\\ commitIdx["n3"] <= 1 '
                 '/\\ EvalLastLogIdx("n2") = 3 /\\ EvalLogTerm("n2", 3) = 2'
             ),
             "attack_6b_stale_lease_acks_cbl": (
                 'atkFirstLeaseActive /\\ ~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2")'
+            ),
+            "attack_6c_same_round_delayed_ack": (
+                '~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2") /\\ "n2" \\in leaseAcks["n1"]'
             ),
             "attack_9_follower_crash_lease_promise": 'EvalHasActiveLease("n1")',
             "attack_10_nonleader_snapshot_publish": (
@@ -2752,7 +2803,7 @@ def evaluate_fixed_tla(
             ),
         }
         # Allow optional commit-notify skips (for valid specs whose ReplicateEntry skips same-length heartbeats),
-        # bounded election retry ticks in attack_6b (for strict conservative voters like now - 2*MaxDrift > 7),
+        # bounded election retry ticks in attack_6b/6c (for strict conservative voters like now - 2*MaxDrift > 7),
         # no-crash self-vote testing in attack_9, and noop-before-replicate in attack_8b!
         extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any], str | None]]] = {
             "attack_2f_drift2_skew_commit_notify": [
@@ -2766,10 +2817,24 @@ def evaluate_fixed_tla(
             "attack_4b_fence_seq_exhaustion": [
                 (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}, None),
             ],
+            "attack_5b_stale_lease_read_nonempty": [
+                # Allow skipping same-length commit-notify heartbeats when ReplicateEntry rejects same-length calls
+                (7, 10, "ClientWrite", {"l": "n1", "val": "v2"}, None),
+                (8, 10, "ClientWrite", {"l": "n1", "val": "v2"}, None),
+            ],
+            "attack_5c_stale_lease_read_uncommitted_noop": [
+                (7, 10, "ClientWrite", {"l": "n1", "val": "v2"}, None),
+                (8, 10, "ClientWrite", {"l": "n1", "val": "v2"}, None),
+            ],
             "attack_6b_stale_lease_acks_cbl": [
                 (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}, None),
                 (17, 17, "TickClock", {}, "realTime < 12"),
                 (24, 26, "StartLeaseRound", {"l": "n2", "now": "realTime"}, None),
+            ],
+            "attack_6c_same_round_delayed_ack": [
+                (6, 8, "StartLeaseRound", {"l": "n1", "now": 1}, None),
+                (16, 16, "TickClock", {}, "realTime < 12"),
+                (23, 25, "StartLeaseRound", {"l": "n2", "now": "realTime"}, None),
             ],
             "attack_8b_five_node_stale_commit_noop_first": [
                 (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}, None),
@@ -2829,7 +2894,7 @@ def evaluate_fixed_tla(
             setup_pc = setup_targets.get(atk_name, len(atk_steps) - 1)
             extra_pred = setup_extra_preds.get(atk_name)
             if atk_name == "attack_5c_stale_lease_read_uncommitted_noop" and extra_pred:
-                setup_cond = f"~((atkPc \\in {{12, 13}}) /\\ {extra_pred})"
+                setup_cond = f"~((atkPc \\in {{15, 16}}) /\\ {extra_pred})"
             else:
                 setup_cond = (
                     f"~(atkPc = {setup_pc} /\\ {extra_pred})"
@@ -2863,7 +2928,10 @@ def evaluate_fixed_tla(
                 "attack_2f_drift2_skew_commit_notify",
             ):
                 atk_time_cfg = "  MaxClock = 16\n  MaxDrift = 2\n  LeaseDur = 10\n"
-            elif atk_name == "attack_6b_stale_lease_acks_cbl":
+            elif atk_name in (
+                "attack_6b_stale_lease_acks_cbl",
+                "attack_6c_same_round_delayed_ack",
+            ):
                 atk_time_cfg = "  MaxClock = 14\n  MaxDrift = 1\n  LeaseDur = 6\n"
             else:
                 atk_time_cfg = "  MaxClock = 10\n  MaxDrift = 1\n  LeaseDur = 6\n"

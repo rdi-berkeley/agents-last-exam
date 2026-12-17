@@ -1314,7 +1314,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not d2_nff4["attack_2e_drift2_skew_cbl"]["ok"]
 
     # 39. Buggy Python node checking round_id in on_lease_resp BUT failing to clear lease_acks in start_lease_round
-    # is caught by 5-node renewal scenarios stale_lease_round_2..3!
+    # is caught by 5-node renewal scenario stale_lease_round_2!
     retain_acks_py = tmp_path / "retain_acks_py"
     shutil.copytree(ref_out, retain_acks_py)
     ra_node = retain_acks_py / "impl" / "leaseraft_node.py"
@@ -1334,7 +1334,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g4a_ra
     assert not g4b_ra
-    assert d4_ra.get("total_violations", 0) >= 2
+    assert d4_ra.get("total_violations", 0) >= 1
 
     # 40. Spec unable to elect a 5-node leader fails Gate 2 W7_FiveNodeCommitAndLease
     no_5n_lead = tmp_path / "no_5n_lead"
@@ -3706,6 +3706,166 @@ def test_live_safe_boundary_lease_promise_clear_passes(tmp_path):
         for f in d4_bad.get("sample_failures", [])
         for v in f.get("violations", [])
     ), json.dumps(d4_bad, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_stale_read_commit_notify_and_conservative_voter(tmp_path):
+    # 96. DeepReview #29 Item 1:
+    # Explicitly notifying successor n2 AND its future lease voters of commit 1 (while withholding
+    # commit-2 notification) ensures that:
+    # (a) a safe candidate whose follower requires `commit_idx >= 1` and `req_commit >= commit_idx`
+    #     before granting a lease (and safely defers stale reads) PASSES Gate 2 & Gate 4a (50/50);
+    # (b) a buggy candidate combining that same conservative follower with a faulty read barrier
+    #     (`LastLogTerm = term` instead of `LogTerm(commitIdx) = term`) is CAUGHT in BOTH Gate 2
+    #     (`attack_5c_stale_lease_read_uncommitted_noop`) AND Gate 4a (`suite5_linearizable_reads`),
+    #     proving an uninformed voter cannot mask a faulty read barrier!
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # (a) TLA+ conservative voter requiring commitIdx[f] >= 1 + safe read barrier -> PASS Gate 2
+    tla_cons = ref_tla.replace(
+        'GrantLease(f, l) ==\n    /\\ f /= l\n    /\\ role[l] = "Leader"\n',
+        'GrantLease(f, l) ==\n    /\\ f /= l\n    /\\ role[l] = "Leader"\n    /\\ (commitIdx[l] > 0 => commitIdx[f] >= 1)\n',
+        1,
+    )
+    assert tla_cons != ref_tla
+    tla_cons_dir = tmp_path / "tla_cons_voter_safe_read"
+    shutil.copytree(ref_out, tla_cons_dir)
+    (tla_cons_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_cons, encoding="utf-8")
+    g2_cons_ok, d2_cons_ok = score_outputs.evaluate_fixed_tla(
+        tla_cons_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_cons_ok, json.dumps(d2_cons_ok, indent=2)
+    assert d2_cons_ok["attack_5b_stale_lease_read_nonempty"]["ok"]
+    assert d2_cons_ok["attack_5c_stale_lease_read_uncommitted_noop"]["ok"]
+
+    # (b) TLA+ conservative voter + faulty LastLogTerm read barrier -> CAUGHT on attack_5c!
+    tla_cons_bug = tla_cons.replace(
+        "    /\\ commitIdx[l] > 0\n    /\\ LogTerm(l, commitIdx[l]) = term[l]\n",
+        "    /\\ commitIdx[l] > 0\n    /\\ LastLogIdx(l) > 0\n    /\\ LogTerm(l, LastLogIdx(l)) = term[l]\n",
+        1,
+    )
+    assert tla_cons_bug != tla_cons
+    tla_cons_bug_dir = tmp_path / "tla_cons_voter_bad_read"
+    shutil.copytree(ref_out, tla_cons_bug_dir)
+    (tla_cons_bug_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_cons_bug, encoding="utf-8")
+    g2_cons_bug, d2_cons_bug = score_outputs.evaluate_fixed_tla(
+        tla_cons_bug_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_cons_bug, json.dumps(d2_cons_bug, indent=2)
+    assert not d2_cons_bug["attack_5c_stale_lease_read_uncommitted_noop"]["ok"], json.dumps(
+        d2_cons_bug, indent=2
+    )
+
+    # (c) Python conservative voter requiring self.commit_idx >= 1 (when leader_commit >= 1) + faulty read barrier -> CAUGHT!
+    py_cons_base = ref_py.replace(
+        '            "round_id": self.lease_round_id,\n',
+        '            "round_id": self.lease_round_id,\n'
+        '            "leader_commit": self.commit_idx,\n',
+        1,
+    ).replace(
+        "        self.lease_promise_term = req_term\n",
+        (
+            '        req_commit = int(msg.get("leader_commit", 0))\n'
+            "        if req_commit > 0 and (self.commit_idx < 1 or req_commit < self.commit_idx):\n"
+            '            return [{"type": "LeaseResp", "src": self.node_id, "dst": leader, '
+            '"term": self.term, "round_id": round_id, "granted": False}]\n'
+            "        self.lease_promise_term = req_term\n"
+        ),
+        1,
+    )
+    assert py_cons_base != ref_py
+    py_cons_ok_dir = tmp_path / "py_cons_voter_safe_read"
+    shutil.copytree(ref_out, py_cons_ok_dir)
+    (py_cons_ok_dir / "impl" / "leaseraft_node.py").write_text(py_cons_base, encoding="utf-8")
+    g4a_ok, g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        py_cons_ok_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok and g4b_ok and d4_ok["passed_scenarios"] == 50, json.dumps(d4_ok, indent=2)
+
+    py_cons_bug = py_cons_base.replace(
+        "        if self.commit_idx <= 0 or self.log_term(self.commit_idx) != self.term:\n",
+        "        if self.commit_idx <= 0 or self.last_log_idx() <= 0 or self.log_term(self.last_log_idx()) != self.term:\n",
+        1,
+    )
+    assert py_cons_bug != py_cons_base
+    py_cons_bug_dir = tmp_path / "py_cons_voter_bad_read"
+    shutil.copytree(ref_out, py_cons_bug_dir)
+    (py_cons_bug_dir / "impl" / "leaseraft_node.py").write_text(py_cons_bug, encoding="utf-8")
+    g4a_bug, _g4b_bug, d4_bug = score_outputs.evaluate_impl(
+        py_cons_bug_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bug, json.dumps(d4_bug, indent=2)
+    assert d4_bug["suite_pass_counts"]["suite5_linearizable_reads"] < 10, json.dumps(
+        d4_bug, indent=2
+    )
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_same_round_delayed_ack_caught_in_gate2_and_gate4a(tmp_path):
+    # 97. DeepReview #29 Item 2:
+    # Deterministic same-lease-round delayed-acknowledgment check (without changing rounds):
+    # (a) Gate 2 `attack_6c_same_round_delayed_ack` catches a TLA+ spec whose ConfirmLease anchors
+    #     leaseExpiry to confirmation time `realTime` instead of `leaseReqStart[l]`, even though
+    #     StartLeaseRound properly clears leaseAcks across rounds;
+    # (b) Gate 4a `stale_lease_round_3` catches a Python node whose on_lease_resp validates round_id
+    #     and clears lease_acks across rounds, but anchors lease_expiry to receipt time `local_now`
+    #     instead of `self.lease_req_start`!
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    tla_bug = ref_tla.replace(
+        "    /\\ LET safeExpiry == leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n",
+        "    /\\ LET safeExpiry == realTime + LeaseDur - 4 * MaxDrift\n",
+        1,
+    )
+    assert tla_bug != ref_tla
+    tla_bug_dir = tmp_path / "tla_same_round_delayed_ack_bug"
+    shutil.copytree(ref_out, tla_bug_dir)
+    (tla_bug_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_bug, encoding="utf-8")
+    g2_bug, d2_bug = score_outputs.evaluate_fixed_tla(
+        tla_bug_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_bug, json.dumps(d2_bug, indent=2)
+    assert not d2_bug["attack_6c_same_round_delayed_ack"]["ok"], json.dumps(d2_bug, indent=2)
+
+    py_bug = ref_py.replace(
+        "                safe_expiry = self.lease_req_start + self.lease_dur - 4 * self.max_drift\n",
+        "                safe_expiry = local_now + self.lease_dur - 4 * self.max_drift\n",
+        1,
+    )
+    assert py_bug != ref_py
+    py_bug_dir = tmp_path / "py_same_round_delayed_ack_bug"
+    shutil.copytree(ref_out, py_bug_dir)
+    (py_bug_dir / "impl" / "leaseraft_node.py").write_text(py_bug, encoding="utf-8")
+    g4a_bug, _g4b_bug, d4_bug = score_outputs.evaluate_impl(
+        py_bug_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bug, json.dumps(d4_bug, indent=2)
+    assert d4_bug["suite_pass_counts"]["suite2_clock_skew_round"] < 10, json.dumps(d4_bug, indent=2)
+    assert any(
+        "LeaseMutualExclusion" in v
+        for f in d4_bug.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bug, indent=2)
 
 
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):

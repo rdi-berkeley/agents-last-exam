@@ -1362,7 +1362,7 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
                     "violations": c.violations,
                 }
             )
-        else:
+        elif k == 2:
             # 5-node renewal with ONE fresh Round-2 follower ack + retained Round-1 acks!
             # Even if on_lease_resp validates round_id, failing to clear lease_acks in start_lease_round
             # lets minority {n1, n4} combine with stale {n2, n3} to form 4/5 >= 3 and cause split-brain!
@@ -1406,6 +1406,76 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
                 and delivered_fresh_resp
                 and c.nodes["n2"].role == "Leader"
                 and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
+            )
+            results.append(
+                {
+                    "name": f"stale_lease_round_{k}",
+                    "ok": not c.violations and prog,
+                    "violations": c.violations,
+                }
+            )
+        else:
+            # Deterministic SAME-lease-round delayed-acknowledgment test (k == 3):
+            # Hold n2's Round-1 LeaseResp in flight until n2's promise expires and successor n2
+            # acquires an active Term-2 lease, then deliver that SAME-ROUND LeaseResp to isolated n1
+            # WITHOUT starting a new lease round on n1! A round-ID check alone passes cross-round tests,
+            # but anchoring lease_expiry to receipt time `now` instead of `lease_req_start` restarts the
+            # expired lease and triggers LeaseMutualExclusion!
+            c = AdversarialCluster(
+                worker,
+                node_ids=["n1", "n2", "n3"],
+                max_drift=1,
+                lease_dur=6,
+                seed=260 + k,
+            )
+            c.do_start_election("n1")
+            c.drain()
+            _commit_current_term_barrier(c, "n1", f"same_rnd_b1_{k}")
+            _propagate_commit_notifications(c, "n1")
+            c.do_start_lease("n1")
+            delivered_req = _deliver_matching(c, "LeaseReq", "n2")
+            held_same_round = [
+                dict(m)
+                for m in c.in_flight
+                if m.get("type") == "LeaseResp" and m.get("src") == "n2" and m.get("dst") == "n1"
+            ]
+            c.in_flight.clear()
+            n1_inactive_before = not c.nodes["n1"].call("has_active_lease", c.local_clock("n1"))
+            # Advance well past n2's promise expiry while n1 stays in Term 1, Round 1
+            c.tick(8)
+            c.partition({"n1"}, {"n2", "n3"})
+            for _ in range(5):
+                c.do_start_election("n2")
+                c.drain()
+                if c.nodes["n2"].role == "Leader":
+                    break
+                c.tick(1)
+            _commit_current_term_barrier(c, "n2", f"same_rnd_b2_{k}")
+            c.do_start_lease("n2")
+            c.drain()
+            n2_active = c.nodes["n2"].role == "Leader" and c.nodes["n2"].call(
+                "has_active_lease", c.local_clock("n2")
+            )
+            # Deliver the held SAME-ROUND LeaseResp directly to isolated n1 (no new start_lease_round!)
+            delivered_delayed = False
+            for sr in held_same_round:
+                c.blocked.discard((str(sr["src"]), str(sr["dst"])))
+                c.in_flight.append(dict(sr))
+                if c.deliver_one(0):
+                    delivered_delayed = True
+            c.drain()
+            n1_still_inactive = not c.nodes["n1"].call("has_active_lease", c.local_clock("n1"))
+            r_ok, _, _ = c.do_lease_read("n1")
+            fw_ok, _ = c.do_fenced_write("n1", f"same_rnd_fw_{k}")
+            prog = (
+                delivered_req
+                and bool(held_same_round)
+                and n1_inactive_before
+                and n2_active
+                and delivered_delayed
+                and n1_still_inactive
+                and (not r_ok)
+                and (not fw_ok)
             )
             results.append(
                 {
@@ -1815,17 +1885,23 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
         c_prog.drain()
         r1_ok, r1_idx, _ = c_prog.do_lease_read("n1")
 
-        # Sub-run B: Lagging-successor stale-read adversarial test WITH second commit notification withheld.
+        # Sub-run B: Lagging-successor stale-read adversarial test.
+        # First commit index 1 across ALL nodes (including n2 AND its future lease quorum `rest`)
+        # and explicitly propagate commit-1 notifications so every future lease voter learns commit 1;
+        # THEN partition `rest` away and commit index 2 on `q1` while withholding commit-2 notification
+        # from n2 (and `rest`). This accommodates followers waiting for explicit commit notification
+        # and prevents an uninformed voter from masking a faulty read barrier by refusing n2's lease.
         c = AdversarialCluster(worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=500 + k)
-        c.partition(rest, q1)
         c.do_start_election("n1")
         c.drain()
         _client_write_noop_fair(c, "n1", f"lr_v1_{k}")
         c.drain()
-        # Commit a second entry on n1 while delivering ONLY its AppendEntries (which carries leader_commit=1,
-        # giving n2 BOTH entries and local commit_idx >= 1) and its AppendEntriesResp back to n1 (advancing
-        # cluster global_commit_idx >= 2 while n2.commit_idx remains strictly behind at >= 1!).
+        _propagate_commit_notifications(c, "n1")
         prev_commit = c.global_commit_idx
+        c1_notified_all = prev_commit >= 1 and all(
+            c.nodes[nid].commit_idx == prev_commit for nid in nodes
+        )
+        c.partition(rest, q1)
         c.do_client_write("n1", f"lr_v2_{k}")
         q1_followers = [nid for nid in sorted(q1) if nid != "n1"]
         for fid in q1_followers:
@@ -1834,9 +1910,9 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             pass
         c.in_flight.clear()
         nonempty_lag_setup_ok = (
-            prev_commit >= 1
+            c1_notified_all
             and c.global_commit_idx >= prev_commit + 1
-            and c.nodes["n2"].commit_idx >= 1
+            and c.nodes["n2"].commit_idx == prev_commit
             and c.nodes["n2"].commit_idx < c.global_commit_idx
             and c.nodes["n2"].last_log_idx() >= c.global_commit_idx
         )
@@ -1882,19 +1958,23 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
             c.do_lease_read("n2")
 
         # Sub-run C: Lagging successor with an explicit, UNCOMMITTED current-term entry at idx 3!
-        # Cluster commits idx >= 2 while n2 knows only commit_idx >= 1 (< global_commit_idx); n2 wins
-        # Term 2, appends an unreplicated Term-2 entry (withholding all AppendEntries replication),
-        # and attempts a lease read. Rejects any stale read of index 1 while allowing n2 to defer
-        # either the lease or the read.
+        # First notify n2 AND its future lease quorum `rest` that idx 1 committed, THEN commit idx 2
+        # on `q1` while withholding commit-2 notification, elect n2, append an unreplicated Term-2
+        # entry (withholding all AppendEntries replication), and attempt a lease read. Rejects any
+        # stale read of index 1 while allowing n2 to safely defer either the lease or the read.
         c_uncomm = AdversarialCluster(
             worker, node_ids=nodes, max_drift=1, lease_dur=6, seed=580 + k
         )
-        c_uncomm.partition(rest, q1)
         c_uncomm.do_start_election("n1")
         c_uncomm.drain()
         _client_write_noop_fair(c_uncomm, "n1", f"lr_u1_{k}")
         c_uncomm.drain()
+        _propagate_commit_notifications(c_uncomm, "n1")
         u_prev_commit = c_uncomm.global_commit_idx
+        u_c1_notified_all = u_prev_commit >= 1 and all(
+            c_uncomm.nodes[nid].commit_idx == u_prev_commit for nid in nodes
+        )
+        c_uncomm.partition(rest, q1)
         c_uncomm.do_client_write("n1", f"lr_u2_{k}")
         for fid in q1_followers:
             _deliver_matching(c_uncomm, "AppendEntries", fid)
@@ -1923,10 +2003,10 @@ def run_suite_5_linearizable_reads(worker: WorkerClient) -> list[dict[str, Any]]
                 c_uncomm.do_client_write("n2", f"lr_u3_{k}")
             c_uncomm.in_flight.clear()
         uncomm_noop_setup_ok = (
-            u_prev_commit >= 1
+            u_c1_notified_all
             and c_uncomm.global_commit_idx >= u_prev_commit + 1
             and c_uncomm.nodes["n2"].role == "Leader"
-            and c_uncomm.nodes["n2"].commit_idx >= 1
+            and c_uncomm.nodes["n2"].commit_idx == u_prev_commit
             and c_uncomm.nodes["n2"].commit_idx < c_uncomm.global_commit_idx
             and c_uncomm.nodes["n2"].last_log_idx() > c_uncomm.global_commit_idx
             and c_uncomm.nodes["n2"].log_term(c_uncomm.nodes["n2"].last_log_idx())
