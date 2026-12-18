@@ -8,7 +8,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-
 ALLOWED_CONCLUSIONS = {"yes", "no", "unknown"}
 ASCII_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 
@@ -37,13 +36,20 @@ def _looks_like_english_explanation(value: Any) -> bool:
     return len(stripped) >= 20 and len(ASCII_WORD_RE.findall(stripped)) >= 3
 
 
-def _build_citation_map(manifest: list[dict[str, Any]]) -> dict[str, set[str]]:
+def _build_citation_map(manifest: Any) -> dict[str, set[str]]:
     citation_map: dict[str, set[str]] = {}
+    if not isinstance(manifest, list):
+        return citation_map
     for entry in manifest:
+        if not isinstance(entry, dict):
+            continue
         doc_id = entry.get("doc_id")
         if not isinstance(doc_id, str):
             continue
-        for alias in entry.get("citation_aliases", []):
+        aliases = entry.get("citation_aliases")
+        if not isinstance(aliases, list):
+            continue
+        for alias in aliases:
             if not isinstance(alias, str):
                 continue
             citation_map.setdefault(_normalize_text(alias), set()).add(doc_id)
@@ -117,7 +123,9 @@ def _score_question(
     if not normalized_evidence:
         breakdown["notes"].append("evidence_snippet is empty after normalization")
         return breakdown
-    if not all(_normalize_text(anchor) in normalized_evidence for anchor in spec["evidence_anchors"]):
+    if not all(
+        _normalize_text(anchor) in normalized_evidence for anchor in spec["evidence_anchors"]
+    ):
         breakdown["notes"].append("evidence_snippet does not contain the required anchor text")
         return breakdown
 
@@ -128,7 +136,9 @@ def _score_question(
             evidence_found = True
             break
     if not evidence_found:
-        breakdown["notes"].append("evidence_snippet is not an exact excerpt from the cited visible source")
+        breakdown["notes"].append(
+            "evidence_snippet is not an exact excerpt from the cited visible source"
+        )
         return breakdown
     breakdown["evidence_valid"] = True
 

@@ -5,17 +5,16 @@ from __future__ import annotations
 import json
 import logging
 import sys
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
 
 import cua_bench as cb
 
 if __name__ not in sys.modules:
     sys.modules[__name__] = sys.modules.get(__name__, type(sys)(__name__))
 
-from tasks.business_finance.sse_northbound_programmatic_trading_01.scripts.score_research_answers import \
-    score_submission
+from tasks.business_finance.sse_northbound_programmatic_trading_01.scripts.score_research_answers import (
+    score_submission,
+)
 from tasks.common_setup import BaseTaskSetup
 from tasks.linux_runtime import LinuxTaskConfig
 
@@ -145,10 +144,6 @@ def load():
     ]
 
 
-async def _missing(session: cb.DesktopSession, path: str) -> bool:
-    return not (await session.file_exists(path) or await session.directory_exists(path))
-
-
 @cb.setup_task(split="train")
 async def start(task_cfg, session: cb.DesktopSession):
     await _setup(task_cfg, session)
@@ -159,8 +154,9 @@ async def evaluate(task_cfg, session: cb.DesktopSession) -> list[float]:
     meta = task_cfg.metadata
     tag = meta["variant_name"]
 
-    if not (await session.file_exists(meta["output_file"]) or await session.directory_exists(meta["output_file"])):
-        logger.error("[%s] missing output file: %s", tag, meta["output_file"])
+    output_path = meta["output_file"]
+    if await session.directory_exists(output_path) or not await session.file_exists(output_path):
+        logger.error("[%s] missing output file: %s", tag, output_path)
         return [0.0]
 
     for label, key in [
@@ -168,35 +164,38 @@ async def evaluate(task_cfg, session: cb.DesktopSession) -> list[float]:
         ("evaluator documents", "evaluator_documents_file"),
         ("document manifest", "document_manifest_file"),
     ]:
-        if not (await session.file_exists(meta[key]) or await session.directory_exists(meta[key])):
-            raise RuntimeError(
-                f"[{tag}] evaluator-controlled {label} missing: {meta[key]}"
-            )
+        if await session.directory_exists(meta[key]) or not await session.file_exists(meta[key]):
+            raise RuntimeError(f"[{tag}] evaluator-controlled {label} missing: {meta[key]}")
 
-    with tempfile.TemporaryDirectory(prefix="sse_northbound_programmatic_trading_") as tmp_dir:
-        tmp = Path(tmp_dir)
-        local_output = tmp / "research_answers.json"
-        local_answer_key = tmp / "answer_key.json"
-        local_docs = tmp / "evaluator_documents.json"
-        local_manifest = tmp / "document_manifest.json"
-        local_output.write_bytes(await session.read_bytes(meta["output_file"]))
-        local_answer_key.write_bytes(await session.read_bytes(meta["answer_key_file"]))
-        local_docs.write_bytes(await session.read_bytes(meta["evaluator_documents_file"]))
-        local_manifest.write_bytes(await session.read_bytes(meta["document_manifest_file"]))
-        result = score_submission(
-            submission_payload=json.loads(
-                local_output.read_text(encoding="utf-8", errors="replace")
-            ),
-            answer_key=json.loads(
-                local_answer_key.read_text(encoding="utf-8", errors="replace")
-            ),
-            evaluator_documents=json.loads(
-                local_docs.read_text(encoding="utf-8", errors="replace")
-            ),
-            document_manifest=json.loads(
-                local_manifest.read_text(encoding="utf-8", errors="replace")
-            ),
+    try:
+        submission_payload = json.loads(
+            (await session.read_bytes(meta["output_file"])).decode("utf-8-sig")
         )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.error("[%s] malformed output JSON: %s", tag, exc)
+        return [0.0]
+
+    try:
+        answer_key = json.loads(
+            (await session.read_bytes(meta["answer_key_file"])).decode("utf-8-sig")
+        )
+        evaluator_documents = json.loads(
+            (await session.read_bytes(meta["evaluator_documents_file"])).decode("utf-8-sig")
+        )
+        document_manifest = json.loads(
+            (await session.read_bytes(meta["document_manifest_file"])).decode("utf-8-sig")
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"[{tag}] evaluator reference JSON is unreadable: {exc}") from exc
+    if not isinstance(answer_key, dict) or not isinstance(evaluator_documents, dict):
+        raise TypeError(f"[{tag}] evaluator reference assets have invalid structure")
+
+    result = score_submission(
+        submission_payload=submission_payload,
+        answer_key=answer_key,
+        evaluator_documents=evaluator_documents,
+        document_manifest=document_manifest,
+    )
 
     logger.info("[%s] evaluation=%s", tag, json.dumps(result, ensure_ascii=False, sort_keys=True))
     return [float(result.get("score", 0.0))]
