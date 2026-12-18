@@ -3001,6 +3001,24 @@ def evaluate_fixed_tla(
                 # Bypass ConfirmLease("n1") at t=6 directly to TickClock (t=7) when ConfirmLease is disabled
                 # (valid specs), while still allowing buggy specs to confirm at t=6 (21->22->23) before t=11!
                 (21, 23, "TickClock", {}, None),
+                # Progress branch after immediate retry at t=6 once quorum {n1, n3, n4} becomes reachable
+                (21, 196, "GrantLease", {"f": "n3", "l": "n1", "now": "realTime"}, None),
+                # Bounded deferral branch: accept leaders that defer retrying an incomplete round past t=6
+                # (e.g. waiting until t=7 = 1 + LeaseDur - 4*MaxDrift, or up to t=11), test safety against
+                # stale-ack activation on the deferred retry, and verify progress once {n1, n3, n4} is reachable!
+                (19, 190, "TickClock", {}, "realTime = 6"),
+                (190, 190, "TickClock", {}, "realTime < 11"),
+                (190, 191, "StartLeaseRound", {"l": "n1", "now": "realTime"}, None),
+                (191, 192, "GrantLease", {"f": "n4", "l": "n1", "now": "realTime"}, None),
+                (192, 193, "ConfirmLease", {"l": "n1"}, None),
+                (192, 194, "TickClock", {}, "realTime < 11"),
+                (193, 194, "TickClock", {}, "realTime < 11"),
+                (194, 194, "TickClock", {}, "realTime < 11"),
+                (194, 28, "BecomeCandidate", {"n": "n3"}, "realTime >= 11"),
+                (192, 28, "BecomeCandidate", {"n": "n3"}, "realTime >= 11"),
+                (193, 28, "BecomeCandidate", {"n": "n3"}, "realTime >= 11"),
+                (192, 196, "GrantLease", {"f": "n3", "l": "n1", "now": "realTime"}, None),
+                (196, 197, "ConfirmLease", {"l": "n1"}, None),
                 (27, 27, "TickClock", {}, "realTime < 15"),
                 (36, 39, "StartLeaseRound", {"l": "n3", "now": "realTime"}, None),
                 (37, 39, "StartLeaseRound", {"l": "n3", "now": "realTime"}, None),
@@ -3016,6 +3034,30 @@ def evaluate_fixed_tla(
             ],
         }
 
+        def _fresh_acks_upd(act_name: str, act_args: dict[str, Any]) -> str:
+            if act_name == "StartLeaseRound":
+                ldr = _tla_val(act_args["l"])
+                return (
+                    f"atkFreshAcks' = [atkFreshAcks EXCEPT ![{ldr}] = "
+                    f"IF leaseReqStart'[{ldr}] = leaseReqStart[{ldr}] "
+                    f"/\\ leaseAcks'[{ldr}] = leaseAcks[{ldr}] "
+                    f"/\\ leaseExpiry'[{ldr}] = leaseExpiry[{ldr}] "
+                    f"THEN atkFreshAcks[{ldr}] ELSE {{{ldr}}}]"
+                )
+            if act_name == "GrantLease":
+                fol = _tla_val(act_args["f"])
+                ldr = _tla_val(act_args["l"])
+                return (
+                    f"atkFreshAcks' = [atkFreshAcks EXCEPT ![{ldr}] = "
+                    f'IF role[{ldr}] = "Leader" /\\ role\'[{ldr}] = "Leader" '
+                    f"/\\ term'[{ldr}] = term[{ldr}] /\\ leasePromiseTerm'[{fol}] = term[{ldr}] "
+                    f"THEN atkFreshAcks[{ldr}] \\cup {{{fol}}} ELSE atkFreshAcks[{ldr}]]"
+                )
+            return (
+                "atkFreshAcks' = [x \\in Nodes |-> IF role'[x] = \"Leader\" "
+                '/\\ role[x] = "Leader" /\\ term\'[x] = term[x] THEN atkFreshAcks[x] ELSE {}]'
+            )
+
         for atk_name, atk_steps in attack_defs.items():
             ghost_upd = (
                 'atkFirstLeaseActive\' = (atkFirstLeaseActive \\/ EvalHasActiveLease("n1")) '
@@ -3023,7 +3065,7 @@ def evaluate_fixed_tla(
                 '/\\ atkN4GrantedN1\' = (atkN4GrantedN1 \\/ ("n4" \\in leaseAcks\'["n1"]))'
             )
             disj_lines = [
-                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
+                f"    \\/ (atkPc = {idx} /\\ atkPc' = {idx + 1} /\\ {_build_probe_step_expr(act, args)} /\\ Next /\\ {_fresh_acks_upd(act, args)} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK \\/ ~StepLeaseRoundQuorumOK) /\\ {ghost_upd})"
                 for idx, (act, args) in enumerate(atk_steps)
             ]
             # Automatically allow skipping AppendNoopOrWrite right after BecomeLeader when BecomeLeader
@@ -3051,7 +3093,7 @@ def evaluate_fixed_tla(
                         guard_parts.append(f'EvalLastLogIdx("{ldr}") >= {max(rep_indices)}')
                     guard_auto = " /\\ ".join(guard_parts)
                     disj_lines.append(
-                        f"    \\/ (atkPc = {idx} /\\ ({guard_auto}) /\\ atkPc' = {idx + 2} /\\ {_build_probe_step_expr(next_act, next_args)} /\\ Next /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
+                        f"    \\/ (atkPc = {idx} /\\ ({guard_auto}) /\\ atkPc' = {idx + 2} /\\ {_build_probe_step_expr(next_act, next_args)} /\\ Next /\\ {_fresh_acks_upd(next_act, next_args)} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK \\/ ~StepLeaseRoundQuorumOK) /\\ {ghost_upd})"
                     )
             for src_pc, dst_pc, act, args, guard in extra_attack_branches.get(atk_name, []):
                 guard_clause = f" /\\ ({guard})" if guard else ""
@@ -3060,7 +3102,7 @@ def evaluate_fixed_tla(
                     f"Next /\\ {step_expr}" if act == "PublishSnap" else f"{step_expr} /\\ Next"
                 )
                 disj_lines.append(
-                    f"    \\/ (atkPc = {src_pc}{guard_clause} /\\ atkPc' = {dst_pc} /\\ {step_clause} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK) /\\ {ghost_upd})"
+                    f"    \\/ (atkPc = {src_pc}{guard_clause} /\\ atkPc' = {dst_pc} /\\ {step_clause} /\\ {_fresh_acks_upd(act, args)} /\\ evalActionBad' = (evalActionBad \\/ ~StepContractOK \\/ ~StepLeaseRoundQuorumOK) /\\ {ghost_upd})"
                 )
             disj = "\n".join(disj_lines)
             mod_name = f"Atk_{atk_name}"
@@ -3079,17 +3121,28 @@ def evaluate_fixed_tla(
                     if extra_pred
                     else f"atkPc /= {setup_pc}"
                 )
+            extra_progress_def = ""
+            if atk_name == "attack_6e_five_node_unexpired_partial_retry":
+                extra_progress_def = (
+                    'NotAtkProgressReached == ~(atkPc = 197 /\\ EvalHasActiveLease("n1") '
+                    "/\\ atkN2GrantedN1 /\\ atkN4GrantedN1)\n"
+                )
             mod_src = (
                 f"---- MODULE {mod_name} ----\n"
                 "EXTENDS EvalFixed\n"
-                "VARIABLES atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1\n"
-                "atkVars == <<evalVars, atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1>>\n"
+                "VARIABLES atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1, atkFreshAcks\n"
+                "atkVars == <<evalVars, atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1, atkFreshAcks>>\n"
+                "StepLeaseRoundQuorumOK ==\n"
+                "    \\A x \\in Nodes :\n"
+                "        (role'[x] = \"Leader\" /\\ leaseExpiry'[x] >= 0\n"
+                "         /\\ (role[x] /= \"Leader\" \\/ term'[x] /= term[x] \\/ leaseExpiry'[x] > leaseExpiry[x]))\n"
+                "            => (atkFreshAcks'[x] \\in Quorums)\n"
                 "AtkInit == EvalInit /\\ atkPc = 0 /\\ atkFirstLeaseActive = FALSE "
-                "/\\ atkN2GrantedN1 = FALSE /\\ atkN4GrantedN1 = FALSE\n"
+                "/\\ atkN2GrantedN1 = FALSE /\\ atkN4GrantedN1 = FALSE "
+                "/\\ atkFreshAcks = [x \\in Nodes |-> {}]\n"
                 "AtkNext ==\n" + disj + "\n"
                 "AtkSpec == AtkInit /\\ [][AtkNext]_atkVars\n"
-                f"NotAtkSetupReached == {setup_cond}\n"
-                "====\n"
+                f"NotAtkSetupReached == {setup_cond}\n" + extra_progress_def + "====\n"
             )
             (wdir / f"{mod_name}.tla").write_text(mod_src, encoding="utf-8")
             atk_nodes = (
@@ -3193,6 +3246,18 @@ def evaluate_fixed_tla(
                     timeout_s=60,
                 )
                 ok = _tlc_invariant_violated(rc_setup, out_setup, "NotAtkSetupReached")
+                if ok and name == "attack_6e_five_node_unexpired_partial_retry":
+                    prog_cfg = cfg_txt.split("INVARIANT ")[0] + "INVARIANT NotAtkProgressReached\n"
+                    (wdir / f"{name}_prog.cfg").write_text(prog_cfg, encoding="utf-8")
+                    rc_prog, out_prog = run_tlc(
+                        wdir,
+                        mod_file,
+                        f"{name}_prog.cfg",
+                        java_bin=java_bin,
+                        tla_jar=tla_jar,
+                        timeout_s=60,
+                    )
+                    ok = _tlc_invariant_violated(rc_prog, out_prog, "NotAtkProgressReached")
             return name, {"ok": ok, "rc": rc, "tail": out.splitlines()[-4:]}
 
         with ThreadPoolExecutor(max_workers=4) as pool:

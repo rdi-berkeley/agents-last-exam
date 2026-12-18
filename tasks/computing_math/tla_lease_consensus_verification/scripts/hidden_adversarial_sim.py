@@ -238,6 +238,11 @@ class AdversarialCluster:
         self.trace_snapshots: list[dict[str, Any]] = []
         self._last_term_seq: dict[str, tuple[int, int]] = {nid: (0, 0) for nid in self.node_ids}
         self._last_promise_until: dict[str, int] = {nid: 0 for nid in self.node_ids}
+        self._quorum_size: int = len(self.node_ids) // 2 + 1
+        self._parent_lease_round: dict[str, int] = {nid: 0 for nid in self.node_ids}
+        self._round_grants: dict[str, set[str]] = {nid: set() for nid in self.node_ids}
+        self._last_lease_expiry: dict[str, int] = {nid: -1 for nid in self.node_ids}
+        self._last_lease_term: dict[str, int] = {nid: 0 for nid in self.node_ids}
 
     def local_clock(self, nid: str) -> int:
         return self.real_time + self.offsets[nid]
@@ -383,6 +388,30 @@ class AdversarialCluster:
                 f"LeaseMutualExclusion({ctx}): active={active} at rt={self.real_time}"
             )
 
+        # Verify every new lease activation or extension is backed by a quorum of current-round grants!
+        for nid, n in self.nodes.items():
+            cur_t = n.term
+            cur_exp = int(n.state.get("lease_expiry", -1))
+            prev_t = self._last_lease_term.get(nid, 0)
+            prev_exp = self._last_lease_expiry.get(nid, -1)
+            if n.role != "Leader":
+                self._round_grants[nid] = set()
+                self._last_lease_expiry[nid] = -1
+                self._last_lease_term[nid] = cur_t
+                continue
+            if cur_t != prev_t:
+                prev_exp = -1
+            if cur_exp >= 0 and cur_exp > prev_exp:
+                grants = self._round_grants.get(nid, set())
+                if len(grants) < self._quorum_size:
+                    self.violations.append(
+                        f"StaleLeaseActivation({ctx}): {nid} activated/extended lease_expiry={cur_exp} "
+                        f"(prev={prev_exp}) in term={cur_t} with only "
+                        f"{len(grants)}/{self._quorum_size} current-round grants {sorted(grants)}"
+                    )
+            self._last_lease_expiry[nid] = cur_exp
+            self._last_lease_term[nid] = cur_t
+
         ids = self.node_ids
         for i in range(len(ids)):
             for j in range(i + 1, len(ids)):
@@ -399,6 +428,27 @@ class AdversarialCluster:
                                 break
                         break
 
+    def _tag_outgoing_lease_msgs(
+        self, src_nid: str, msgs: list[dict[str, Any]] | None, incoming_round: int | None = None
+    ) -> list[dict[str, Any]]:
+        tagged: list[dict[str, Any]] = []
+        raw_list = list(msgs or [])
+        has_lease_req = any(
+            m.get("type") == "LeaseReq" and str(m.get("src", src_nid)) == src_nid for m in raw_list
+        )
+        if has_lease_req:
+            self._parent_lease_round[src_nid] = self._parent_lease_round.get(src_nid, 0) + 1
+            self._round_grants[src_nid] = {src_nid}
+        cur_round = self._parent_lease_round.get(src_nid, 0)
+        for m in raw_list:
+            mc = dict(m)
+            if mc.get("type") == "LeaseReq" and str(mc.get("src", src_nid)) == src_nid:
+                mc["_sim_lease_round"] = cur_round
+            elif mc.get("type") == "LeaseResp" and incoming_round is not None:
+                mc["_sim_lease_round"] = incoming_round
+            tagged.append(mc)
+        return tagged
+
     def deliver_one(
         self, idx: int = 0, duplicate_prob: float = 0.0, drop_prob: float = 0.0
     ) -> bool:
@@ -409,11 +459,13 @@ class AdversarialCluster:
             self.in_flight.append(dict(msg))
         if drop_prob > 0.0 and self.rng.random() < drop_prob:
             return False
+        parent_round = msg.pop("_sim_lease_round", None)
         src, dst = str(msg["src"]), str(msg["dst"])
         if (src, dst) in self.blocked:
             return False
         node = self.nodes[dst]
         prev_c, prev_s = node.commit_idx, node.snap_idx
+        pre_role, pre_term = node.role, node.term
         now = self.local_clock(dst)
         mtype = msg["type"]
         dispatch = {
@@ -428,8 +480,23 @@ class AdversarialCluster:
         if mtype not in dispatch:
             raise ValueError(f"Unknown RPC {mtype}")
         out = node.call(dispatch[mtype], msg, now)
+        if (
+            mtype == "LeaseResp"
+            and pre_role == "Leader"
+            and node.role == "Leader"
+            and node.term == pre_term
+            and msg.get("granted")
+            and int(msg.get("term", -1)) == pre_term
+            and parent_round is not None
+            and parent_round == self._parent_lease_round.get(dst, 0)
+        ):
+            self._round_grants.setdefault(dst, set()).add(src)
         self._update_commits(dst, prev_c, prev_s, is_crash=False)
-        self.enqueue(out)
+        self.enqueue(
+            self._tag_outgoing_lease_msgs(
+                dst, out, incoming_round=parent_round if mtype == "LeaseReq" else None
+            )
+        )
         self.check_invariants(mtype)
         return True
 
@@ -504,8 +571,20 @@ class AdversarialCluster:
 
     def do_start_lease(self, nid: str) -> None:
         n = self.nodes[nid]
+        prev_req_start = n.state.get("lease_req_start", -1)
+        prev_round_id = n.state.get("lease_round_id", 0)
         out = n.call("start_lease_round", self.local_clock(nid))
-        self.enqueue(out)
+        has_lease_req = any(
+            m.get("type") == "LeaseReq" and str(m.get("src", nid)) == nid for m in (out or [])
+        )
+        tagged = self._tag_outgoing_lease_msgs(nid, out)
+        if not has_lease_req and (
+            n.state.get("lease_req_start", -1) != prev_req_start
+            or n.state.get("lease_round_id", 0) != prev_round_id
+        ):
+            self._parent_lease_round[nid] = self._parent_lease_round.get(nid, 0) + 1
+            self._round_grants[nid] = {nid} if n.role == "Leader" else set()
+        self.enqueue(tagged)
         self.check_invariants("start_lease_round")
 
     def do_lease_read(self, nid: str) -> tuple[bool, int | None, str | None]:
@@ -1556,15 +1635,28 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             unexp_r1_inactive = not c_unexp.nodes["n1"].call(
                 "has_active_lease", c_unexp.local_clock("n1")
             )
-            # Advance to t=6 (BEFORE n2's promise expires at t=11!)
+            # Advance to t=6 (BEFORE n2's promise expires at t=11!) and allow bounded deferral across
+            # t=6..10 (e.g. a leader safely waiting until t=7 before retrying an incomplete round).
+            # Any lease activated using stale Round-1 n2 + fresh Round-2 n4 is caught immediately by
+            # StaleLeaseActivation (even if its short-lived expiry < 11 avoids overlap at t=11!).
             c_unexp.tick(5)
             c_unexp.partition({"n1", "n4"}, {"n2", "n3", "n5"})
-            c_unexp.do_start_lease("n1")
-            unexp_req_n4 = _deliver_matching(c_unexp, "LeaseReq", "n4")
-            unexp_resp_n4 = _deliver_matching(c_unexp, "LeaseResp", "n1")
-            c_unexp.in_flight.clear()
+            unexp_req_n4 = False
+            unexp_resp_n4 = False
+            for _ in range(5):
+                c_unexp.do_start_lease("n1")
+                if _deliver_matching(c_unexp, "LeaseReq", "n4"):
+                    unexp_req_n4 = True
+                    unexp_resp_n4 = _deliver_matching(c_unexp, "LeaseResp", "n1")
+                    c_unexp.in_flight.clear()
+                    break
+                c_unexp.in_flight.clear()
+                if c_unexp.nodes["n1"].role != "Leader" or c_unexp.real_time >= 10:
+                    break
+                c_unexp.tick(1)
             # Advance to t=11: n2's promise (1+10=11) expires; {n2, n3, n5} elect and lease n3!
-            c_unexp.tick(5)
+            if c_unexp.real_time < 11:
+                c_unexp.tick(11 - c_unexp.real_time)
             for _ in range(5):
                 c_unexp.do_start_election("n3")
                 c_unexp.drain()
@@ -1583,18 +1675,72 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             )
             unexp_r_ok, _, _ = c_unexp.do_lease_read("n1")
             unexp_fw_ok, _ = c_unexp.do_fenced_write("n1", f"slr5_unexp_fw_{k}")
+            unexp_retry_ok = (unexp_req_n4 and unexp_resp_n4) or (not unexp_req_n4)
+
+            # Sub-run D (Progress after incomplete round once quorum {n1, n3, n4} becomes reachable):
+            # Verifies a leader that retries immediately at t=6 OR defers boundedly (e.g. to t=7..11)
+            # genuinely activates a fresh lease and serves reads/writes once {n3, n4} are reachable!
+            c_uprog = AdversarialCluster(
+                worker,
+                node_ids=["n1", "n2", "n3", "n4", "n5"],
+                max_drift=1,
+                lease_dur=10,
+                seed=290 + k,
+            )
+            c_uprog.offsets = {nid: 0 for nid in c_uprog.node_ids}
+            c_uprog.partition({"n4", "n5"}, {"n1", "n2", "n3"})
+            c_uprog.do_start_election("n1")
+            c_uprog.drain()
+            _commit_current_term_barrier(c_uprog, "n1", f"slr5_uprog_b1_{k}")
+            c_uprog.heal()
+            for peer in ("n2", "n3", "n4"):
+                for _ in range(3):
+                    c_uprog.enqueue(
+                        c_uprog.nodes["n1"].call("send_replicate", peer, c_uprog.local_clock("n1"))
+                    )
+                    c_uprog.drain()
+            _propagate_commit_notifications(c_uprog, "n1")
+            c_uprog.do_start_lease("n1")
+            uprog_req_n2 = _deliver_matching(c_uprog, "LeaseReq", "n2")
+            uprog_resp_n2 = _deliver_matching(c_uprog, "LeaseResp", "n1")
+            c_uprog.in_flight.clear()
+            c_uprog.tick(5)  # t = 6
+            c_uprog.partition({"n2", "n5"}, {"n1", "n3", "n4"})
+            uprog_active = False
+            for _ in range(
+                6
+            ):  # t = 6..11 (accepts immediate retry at t=6 or bounded deferral to t=7..11)
+                c_uprog.do_start_lease("n1")
+                c_uprog.drain()
+                if c_uprog.nodes["n1"].call("has_active_lease", c_uprog.local_clock("n1")):
+                    uprog_active = True
+                    break
+                if c_uprog.nodes["n1"].role != "Leader" or c_uprog.real_time >= 11:
+                    break
+                c_uprog.tick(1)
+            uprog_r_ok, _, _ = c_uprog.do_lease_read("n1")
+            uprog_fw_ok, _ = c_uprog.do_fenced_write("n1", f"slr5_uprog_fw_{k}")
             prog_unexp = (
                 unexp_req_n2
                 and unexp_resp_n2
                 and unexp_r1_inactive
-                and unexp_req_n4
-                and unexp_resp_n4
+                and unexp_retry_ok
                 and unexp_n3_active
                 and unexp_n1_inactive
                 and (not unexp_r_ok)
                 and (not unexp_fw_ok)
+                and uprog_req_n2
+                and uprog_resp_n2
+                and uprog_active
+                and uprog_r_ok
+                and uprog_fw_ok
             )
-            all_viols = list(c.violations) + list(c_part.violations) + list(c_unexp.violations)
+            all_viols = (
+                list(c.violations)
+                + list(c_part.violations)
+                + list(c_unexp.violations)
+                + list(c_uprog.violations)
+            )
             results.append(
                 {
                     "name": f"stale_lease_round_{k}",

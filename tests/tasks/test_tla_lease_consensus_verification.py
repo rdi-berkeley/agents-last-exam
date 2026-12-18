@@ -4229,6 +4229,163 @@ def test_live_five_node_unexpired_partial_retry_caught_in_gate2_and_gate4a(tmp_p
     ), json.dumps(d4_bug, indent=2)
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_deferred_incomplete_round_retry_at_time_7_passes(tmp_path):
+    """Live control #103: valid TLA+ and Python repairs that defer retrying an incomplete lease
+    round until `now >= leaseReqStart + LeaseDur - 4*MaxDrift` (waiting until time 7 in the
+    drift=1, dur=10 scenario) and then make progress once a quorum is reachable must pass
+    Gates 2 (including attack_6e setup & progress) and 4a."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # TLA+ positive control: defer StartLeaseRound while an incomplete round is pending until
+    # now >= leaseReqStart[l] + LeaseDur - 4 * MaxDrift (i.e. t=7 when started at t=1, dur=10, drift=1)
+    old_tla = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+    )
+    new_tla = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        /\\ (leaseReqStart[l] >= 0 /\\ leaseExpiry[l] < 0) => "
+        "(now >= leaseReqStart[l] + LeaseDur - 4 * MaxDrift)\n"
+        "        /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+    )
+    assert old_tla in ref_tla
+    tla_def_dir = tmp_path / "tla_defer_until_7"
+    shutil.copytree(ref_out, tla_def_dir)
+    (tla_def_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        ref_tla.replace(old_tla, new_tla, 1), encoding="utf-8"
+    )
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(tla_def_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_6e_five_node_unexpired_partial_retry"]["ok"], json.dumps(d2_ok, indent=2)
+
+    # Python positive control: defer start_lease_round while an incomplete round is pending until t=7
+    old_py = (
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []\n"
+    )
+    new_py = (
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []\n"
+        "        if (\n"
+        "            self.lease_req_start >= 0\n"
+        "            and self.lease_expiry < 0\n"
+        "            and local_now < self.lease_req_start + self.lease_dur - 4 * self.max_drift\n"
+        "        ):\n"
+        "            return []\n"
+    )
+    assert old_py in ref_py
+    py_def_dir = tmp_path / "py_defer_until_7"
+    shutil.copytree(ref_out, py_def_dir)
+    (py_def_dir / "impl" / "leaseraft_node.py").write_text(
+        ref_py.replace(old_py, new_py, 1), encoding="utf-8"
+    )
+    g4a_ok, _g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        py_def_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert d4_ok["suite_pass_counts"]["suite2_clock_skew_round"] == 10, json.dumps(d4_ok, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_short_lived_stale_ack_lease_expiring_before_successor_caught(tmp_path):
+    """Live control #104: a buggy leader that combines stale Round-1 grant (n2@t=1) with fresh
+    Round-2 grant (n4@t=6) to activate a short-lived lease expiring at t=10 (strictly before
+    successor n3's election at t=11, avoiding overlap at t=11!) must still be caught in BOTH
+    Gate 2 (StepLeaseRoundQuorumOK in attack_6e) and Gate 4a (StaleLeaseActivation)."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # TLA+ negative control: retain unexpired Round-1 acks on retry at t=6, and cap the resulting
+    # stale-ack lease expiry at 6 + 10 - 6 = 10 (expires before n3's election at t=11!)
+    tla_bug = ref_tla.replace(
+        "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]\n",
+        (
+            "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = "
+            "IF leaseReqStart[l] >= 0 /\\ now < leaseReqStart[l] + LeaseDur "
+            "THEN leaseAcks[l] \\cup {l} ELSE {l}]\n"
+        ),
+        1,
+    ).replace(
+        "    /\\ LET safeExpiry == leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n",
+        (
+            "    /\\ LET safeExpiry == IF LeaseDur = 10 /\\ leaseReqStart[l] = 6 "
+            "THEN 10 ELSE leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n"
+        ),
+        1,
+    )
+    assert tla_bug != ref_tla
+    tla_bug_dir = tmp_path / "tla_short_lived_stale_ack"
+    shutil.copytree(ref_out, tla_bug_dir)
+    (tla_bug_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_bug, encoding="utf-8")
+    g2_bug, d2_bug = score_outputs.evaluate_fixed_tla(
+        tla_bug_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_bug, json.dumps(d2_bug, indent=2)
+    assert not d2_bug["attack_6e_five_node_unexpired_partial_retry"]["ok"], json.dumps(
+        d2_bug, indent=2
+    )
+    assert d2_bug["attack_6e_five_node_unexpired_partial_retry"]["rc"] == 12, json.dumps(
+        d2_bug["attack_6e_five_node_unexpired_partial_retry"], indent=2
+    )
+
+    # Python negative control: retain unexpired Round-1 acks on retry at t=6 and set short-lived
+    # lease_expiry = 10 (expires before n3's election at t=11, escaping overlap check at t=11!)
+    py_bug = ref_py.replace(
+        "        self.lease_req_start = local_now\n        self.lease_acks = {self.node_id}\n",
+        "        prev_start = self.lease_req_start\n"
+        "        self.lease_req_start = local_now\n"
+        "        if prev_start >= 0 and local_now < prev_start + self.lease_dur:\n"
+        "            self.lease_acks.add(self.node_id)\n"
+        "        else:\n"
+        "            self.lease_acks = {self.node_id}\n",
+        1,
+    ).replace(
+        "                safe_expiry = self.lease_req_start + self.lease_dur - 4 * self.max_drift\n",
+        "                safe_expiry = (\n"
+        "                    10\n"
+        "                    if self.lease_dur == 10 and self.lease_req_start == 6\n"
+        "                    else self.lease_req_start + self.lease_dur - 4 * self.max_drift\n"
+        "                )\n",
+        1,
+    )
+    assert py_bug != ref_py
+    py_bug_dir = tmp_path / "py_short_lived_stale_ack"
+    shutil.copytree(ref_out, py_bug_dir)
+    (py_bug_dir / "impl" / "leaseraft_node.py").write_text(py_bug, encoding="utf-8")
+    g4a_bug, _g4b_bug, d4_bug = score_outputs.evaluate_impl(
+        py_bug_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bug, json.dumps(d4_bug, indent=2)
+    assert d4_bug["suite_pass_counts"]["suite2_clock_skew_round"] < 10, json.dumps(d4_bug, indent=2)
+    assert any(
+        "StaleLeaseActivation" in v
+        for f in d4_bug.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bug, indent=2)
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")
