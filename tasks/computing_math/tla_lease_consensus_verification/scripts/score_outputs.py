@@ -3005,21 +3005,24 @@ def evaluate_fixed_tla(
                 (21, 196, "GrantLease", {"f": "n3", "l": "n1", "now": "realTime"}, None),
                 # Bounded deferral branch: accept leaders that defer retrying an incomplete round past t=6
                 # (e.g. waiting until t=7 = 1 + LeaseDur - 4*MaxDrift, or up to t=11), test safety against
-                # stale-ack activation on the deferred retry, and verify progress once {n1, n3, n4} is reachable!
+                # stale-ack activation on the deferred retry, allow the same bounded wait up to realTime=15
+                # for conservative voters (matching pc=27 on the immediate-retry path), and verify progress
+                # once quorum {n1, n3, n4} becomes reachable!
                 (19, 190, "TickClock", {}, "realTime = 6"),
                 (190, 190, "TickClock", {}, "realTime < 11"),
                 (190, 191, "StartLeaseRound", {"l": "n1", "now": "realTime"}, None),
                 (191, 192, "GrantLease", {"f": "n4", "l": "n1", "now": "realTime"}, None),
                 (192, 193, "ConfirmLease", {"l": "n1"}, None),
-                (192, 194, "TickClock", {}, "realTime < 11"),
-                (193, 194, "TickClock", {}, "realTime < 11"),
-                (194, 194, "TickClock", {}, "realTime < 11"),
+                (192, 194, "TickClock", {}, "realTime < 15"),
+                (193, 194, "TickClock", {}, "realTime < 15"),
+                (194, 194, "TickClock", {}, "realTime < 15"),
                 (194, 28, "BecomeCandidate", {"n": "n3"}, "realTime >= 11"),
                 (192, 28, "BecomeCandidate", {"n": "n3"}, "realTime >= 11"),
                 (193, 28, "BecomeCandidate", {"n": "n3"}, "realTime >= 11"),
                 (192, 196, "GrantLease", {"f": "n3", "l": "n1", "now": "realTime"}, None),
                 (196, 197, "ConfirmLease", {"l": "n1"}, None),
                 (27, 27, "TickClock", {}, "realTime < 15"),
+                (28, 28, "TickClock", {}, "realTime < 15"),
                 (36, 39, "StartLeaseRound", {"l": "n3", "now": "realTime"}, None),
                 (37, 39, "StartLeaseRound", {"l": "n3", "now": "realTime"}, None),
             ],
@@ -3129,14 +3132,14 @@ def evaluate_fixed_tla(
                 )
             mod_src = (
                 f"---- MODULE {mod_name} ----\n"
-                "EXTENDS EvalFixed\n"
+                "EXTENDS EvalFixed, FiniteSets\n"
                 "VARIABLES atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1, atkFreshAcks\n"
                 "atkVars == <<evalVars, atkPc, atkFirstLeaseActive, atkN2GrantedN1, atkN4GrantedN1, atkFreshAcks>>\n"
                 "StepLeaseRoundQuorumOK ==\n"
                 "    \\A x \\in Nodes :\n"
                 "        (role'[x] = \"Leader\" /\\ leaseExpiry'[x] >= 0\n"
                 "         /\\ (role[x] /= \"Leader\" \\/ term'[x] /= term[x] \\/ leaseExpiry'[x] > leaseExpiry[x]))\n"
-                "            => (atkFreshAcks'[x] \\in Quorums)\n"
+                "            => (2 * Cardinality(atkFreshAcks'[x]) > Cardinality(Nodes))\n"
                 "AtkInit == EvalInit /\\ atkPc = 0 /\\ atkFirstLeaseActive = FALSE "
                 "/\\ atkN2GrantedN1 = FALSE /\\ atkN4GrantedN1 = FALSE "
                 "/\\ atkFreshAcks = [x \\in Nodes |-> {}]\n"

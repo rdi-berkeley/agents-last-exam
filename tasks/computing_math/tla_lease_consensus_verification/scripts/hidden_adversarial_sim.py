@@ -241,6 +241,10 @@ class AdversarialCluster:
         self._quorum_size: int = len(self.node_ids) // 2 + 1
         self._parent_lease_round: dict[str, int] = {nid: 0 for nid in self.node_ids}
         self._round_grants: dict[str, set[str]] = {nid: set() for nid in self.node_ids}
+        self._round_term: dict[str, int] = {nid: -1 for nid in self.node_ids}
+        self._round_req_start: dict[str, int] = {nid: -1 for nid in self.node_ids}
+        self._round_local_start: dict[str, int] = {nid: -1 for nid in self.node_ids}
+        self._round_cand_id: dict[str, Any] = {nid: None for nid in self.node_ids}
         self._last_lease_expiry: dict[str, int] = {nid: -1 for nid in self.node_ids}
         self._last_lease_term: dict[str, int] = {nid: 0 for nid in self.node_ids}
 
@@ -388,7 +392,8 @@ class AdversarialCluster:
                 f"LeaseMutualExclusion({ctx}): active={active} at rt={self.real_time}"
             )
 
-        # Verify every new lease activation or extension is backed by a quorum of current-round grants!
+        # Verify every new lease activation or extension is backed by a quorum of current-round grants
+        # and does not exceed the safe expiry window of the round's original start timestamp!
         for nid, n in self.nodes.items():
             cur_t = n.term
             cur_exp = int(n.state.get("lease_expiry", -1))
@@ -396,6 +401,10 @@ class AdversarialCluster:
             prev_exp = self._last_lease_expiry.get(nid, -1)
             if n.role != "Leader":
                 self._round_grants[nid] = set()
+                self._round_term[nid] = -1
+                self._round_req_start[nid] = -1
+                self._round_local_start[nid] = -1
+                self._round_cand_id[nid] = None
                 self._last_lease_expiry[nid] = -1
                 self._last_lease_term[nid] = cur_t
                 continue
@@ -409,6 +418,14 @@ class AdversarialCluster:
                         f"(prev={prev_exp}) in term={cur_t} with only "
                         f"{len(grants)}/{self._quorum_size} current-round grants {sorted(grants)}"
                     )
+                orig_local = self._round_local_start.get(nid, -1)
+                if orig_local >= 0:
+                    max_safe_exp = orig_local + self.lease_dur - 4 * self.max_drift
+                    if cur_exp > max_safe_exp:
+                        self.violations.append(
+                            f"StaleLeaseActivation({ctx}): {nid} activated lease_expiry={cur_exp} "
+                            f"> round max safe expiry {max_safe_exp} (original_start={orig_local})"
+                        )
             self._last_lease_expiry[nid] = cur_exp
             self._last_lease_term[nid] = cur_t
 
@@ -428,17 +445,59 @@ class AdversarialCluster:
                                 break
                         break
 
+    def _begin_parent_lease_round(
+        self, src_nid: str, cur_req_start: int, cur_rid: Any, local_now: int
+    ) -> None:
+        n = self.nodes[src_nid]
+        self._parent_lease_round[src_nid] = self._parent_lease_round.get(src_nid, 0) + 1
+        self._round_grants[src_nid] = {src_nid} if n.role == "Leader" else set()
+        self._round_term[src_nid] = n.term
+        self._round_req_start[src_nid] = cur_req_start
+        self._round_local_start[src_nid] = local_now
+        self._round_cand_id[src_nid] = cur_rid
+
     def _tag_outgoing_lease_msgs(
-        self, src_nid: str, msgs: list[dict[str, Any]] | None, incoming_round: int | None = None
+        self,
+        src_nid: str,
+        msgs: list[dict[str, Any]] | None,
+        incoming_round: int | None = None,
+        local_now: int | None = None,
     ) -> list[dict[str, Any]]:
         tagged: list[dict[str, Any]] = []
         raw_list = list(msgs or [])
-        has_lease_req = any(
-            m.get("type") == "LeaseReq" and str(m.get("src", src_nid)) == src_nid for m in raw_list
-        )
-        if has_lease_req:
-            self._parent_lease_round[src_nid] = self._parent_lease_round.get(src_nid, 0) + 1
-            self._round_grants[src_nid] = {src_nid}
+        lease_reqs = [
+            m
+            for m in raw_list
+            if m.get("type") == "LeaseReq" and str(m.get("src", src_nid)) == src_nid
+        ]
+        if lease_reqs:
+            n = self.nodes[src_nid]
+            cur_req_start = int(n.state.get("lease_req_start", -1))
+            emitted_rids = {m["round_id"] for m in lease_reqs if "round_id" in m}
+            cur_rid = (
+                next(iter(emitted_rids))
+                if len(emitted_rids) == 1
+                else n.state.get("lease_round_id")
+            )
+            # Same-round retransmission preserves earlier grants iff it stays in the same term,
+            # preserves the original lease_req_start, and re-sends the exact same round_id.
+            is_retransmission = (
+                self._parent_lease_round.get(src_nid, 0) > 0
+                and n.role == "Leader"
+                and n.term == self._round_term.get(src_nid, -1)
+                and cur_req_start >= 0
+                and cur_req_start == self._round_req_start.get(src_nid, -1)
+                and len(emitted_rids) <= 1
+                and cur_rid is not None
+                and cur_rid == self._round_cand_id.get(src_nid)
+            )
+            if not is_retransmission:
+                self._begin_parent_lease_round(
+                    src_nid,
+                    cur_req_start,
+                    cur_rid,
+                    self.local_clock(src_nid) if local_now is None else local_now,
+                )
         cur_round = self._parent_lease_round.get(src_nid, 0)
         for m in raw_list:
             mc = dict(m)
@@ -571,19 +630,24 @@ class AdversarialCluster:
 
     def do_start_lease(self, nid: str) -> None:
         n = self.nodes[nid]
+        local_now = self.local_clock(nid)
         prev_req_start = n.state.get("lease_req_start", -1)
         prev_round_id = n.state.get("lease_round_id", 0)
-        out = n.call("start_lease_round", self.local_clock(nid))
+        out = n.call("start_lease_round", local_now)
         has_lease_req = any(
             m.get("type") == "LeaseReq" and str(m.get("src", nid)) == nid for m in (out or [])
         )
-        tagged = self._tag_outgoing_lease_msgs(nid, out)
+        tagged = self._tag_outgoing_lease_msgs(nid, out, local_now=local_now)
         if not has_lease_req and (
             n.state.get("lease_req_start", -1) != prev_req_start
             or n.state.get("lease_round_id", 0) != prev_round_id
         ):
-            self._parent_lease_round[nid] = self._parent_lease_round.get(nid, 0) + 1
-            self._round_grants[nid] = {nid} if n.role == "Leader" else set()
+            self._begin_parent_lease_round(
+                nid,
+                int(n.state.get("lease_req_start", -1)),
+                n.state.get("lease_round_id"),
+                local_now,
+            )
         self.enqueue(tagged)
         self.check_invariants("start_lease_round")
 

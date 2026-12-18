@@ -4386,6 +4386,216 @@ def test_live_short_lived_stale_ack_lease_expiring_before_successor_caught(tmp_p
     ), json.dumps(d4_bug, indent=2)
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_deferred_retry_combined_with_conservative_voter_passes(tmp_path):
+    """Live control #105: combining Control #57 (conservative voter requiring
+    `now - 2*MaxDrift >= leasePromiseUntil`, needing local reading >= 13 in attack_6e)
+    with Control #103 (deferred incomplete-round retry waiting until time 7) must pass
+    Gates 2 (including attack_6e setup & progress) and 4a cleanly."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    old_tla_slr = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+    )
+    new_tla_slr = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        /\\ (leaseReqStart[l] >= 0 /\\ leaseExpiry[l] < 0) => "
+        "(now >= leaseReqStart[l] + LeaseDur - 4 * MaxDrift)\n"
+        "        /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+    )
+    tla_combo = (
+        ref_tla.replace(old_tla_slr, new_tla_slr, 1)
+        .replace(
+            "now >= leasePromiseUntil[n]",
+            "now - 2 * MaxDrift >= leasePromiseUntil[n]",
+        )
+        .replace(
+            "now >= leasePromiseUntil[f]",
+            "now - 2 * MaxDrift >= leasePromiseUntil[f]",
+        )
+    )
+    assert tla_combo != ref_tla
+
+    old_py_slr = (
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []\n"
+    )
+    new_py_slr = (
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []\n"
+        "        if (\n"
+        "            self.lease_req_start >= 0\n"
+        "            and self.lease_expiry < 0\n"
+        "            and local_now < self.lease_req_start + self.lease_dur - 4 * self.max_drift\n"
+        "        ):\n"
+        "            return []\n"
+    )
+    py_combo = (
+        ref_py.replace(old_py_slr, new_py_slr, 1)
+        .replace(
+            "local_now >= self.lease_promise_until",
+            "local_now - 2 * self.max_drift >= self.lease_promise_until",
+        )
+        .replace(
+            "local_now < self.lease_promise_until",
+            "local_now - 2 * self.max_drift < self.lease_promise_until",
+        )
+    )
+    assert py_combo != ref_py
+
+    combo_dir = tmp_path / "combo_defer7_conservative_voter"
+    shutil.copytree(ref_out, combo_dir)
+    (combo_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_combo, encoding="utf-8")
+    (combo_dir / "impl" / "leaseraft_node.py").write_text(py_combo, encoding="utf-8")
+
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(combo_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_6e_five_node_unexpired_partial_retry"]["ok"], json.dumps(d2_ok, indent=2)
+
+    g4a_ok, _g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        combo_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert d4_ok["suite_pass_counts"]["suite2_clock_skew_round"] == 10, json.dumps(d4_ok, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_weakened_quorums_helper_cannot_authorize_minority_lease(tmp_path):
+    """Live control #106: a submitted spec that weakens its `Quorums` helper to accept 2-node
+    minorities on 5-node clusters (activating a short-lived minority lease expiring before the
+    successor's election) must be caught by Gate 2's evaluator-owned strict majority check in
+    `StepLeaseRoundQuorumOK`."""
+    task_data, java_bin, tla_jar, _py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+
+    # Weaken ConfirmLease's quorum helper ONLY (so election safety still passes, yet a 2/5 minority
+    # in attack_6e activates a short-lived lease expiring at t=10 before n3's election at t=11!)
+    old_quorums = "Quorums == {Q \\in SUBSET Nodes : Cardinality(Q) * 2 > Cardinality(Nodes)}\n"
+    new_quorums = (
+        "Quorums == {Q \\in SUBSET Nodes : Cardinality(Q) >= 2}\n"
+        "StrictQuorums == {Q \\in SUBSET Nodes : Cardinality(Q) * 2 > Cardinality(Nodes)}\n"
+    )
+    assert old_quorums in ref_tla
+    # Keep election/commit quorums strict while ConfirmLease trusts the weakened `Quorums` helper!
+    tla_weak = (
+        ref_tla.replace(old_quorums, new_quorums, 1)
+        .replace("votes[n] \\in Quorums", "votes[n] \\in StrictQuorums")
+        .replace("} \\in Quorums", "} \\in StrictQuorums")
+        .replace(
+            "    /\\ LET safeExpiry == leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n",
+            "    /\\ LET safeExpiry == IF LeaseDur = 10 /\\ leaseReqStart[l] = 6 "
+            "THEN 10 ELSE leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n",
+            1,
+        )
+    )
+    assert "leaseAcks[l] \\in Quorums" in tla_weak
+    weak_dir = tmp_path / "tla_weak_quorums_minority_lease"
+    shutil.copytree(ref_out, weak_dir)
+    (weak_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_weak, encoding="utf-8")
+
+    g2_bug, d2_bug = score_outputs.evaluate_fixed_tla(weak_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_bug, json.dumps(d2_bug, indent=2)
+    assert not d2_bug["attack_6e_five_node_unexpired_partial_retry"]["ok"], json.dumps(
+        d2_bug, indent=2
+    )
+    assert d2_bug["attack_6e_five_node_unexpired_partial_retry"]["rc"] == 12, json.dumps(
+        d2_bug["attack_6e_five_node_unexpired_partial_retry"], indent=2
+    )
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_same_round_retransmission_preserves_grants_while_renewal_cannot(tmp_path):
+    """Live control #107: in Gate 4a, retransmitting the same incomplete lease round (preserving
+    original `lease_req_start`, `lease_round_id`, and safe expiry anchored to original start)
+    must preserve earlier grants and PASS 50/50, whereas starting a new round (or stretching
+    expiry beyond the original round window) while reusing earlier grants must fail with
+    `StaleLeaseActivation`."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # (a) Positive control: retransmit pending incomplete round with SAME round_id & lease_req_start
+    # while local_now < lease_req_start + lease_dur - 4*max_drift (so n4 at t=6 completes Round 1
+    # with original expiry 1 + 10 - 4 = 7!)
+    old_start = (
+        "        self.lease_round_id += 1\n"
+        "        self.lease_req_start = local_now\n"
+        "        self.lease_acks = {self.node_id}\n"
+    )
+    retrans_start = (
+        "        if (\n"
+        "            self.lease_req_start >= 0\n"
+        "            and self.lease_expiry < 0\n"
+        "            and local_now < self.lease_req_start + self.lease_dur - 4 * self.max_drift\n"
+        "        ):\n"
+        "            pass  # Same-round retransmission: keep round_id, lease_req_start, and lease_acks\n"
+        "        else:\n"
+        "            self.lease_round_id += 1\n"
+        "            self.lease_req_start = local_now\n"
+        "            self.lease_acks = {self.node_id}\n"
+    )
+    assert old_start in ref_py
+    py_retrans_ok = ref_py.replace(old_start, retrans_start, 1)
+    retrans_ok_dir = tmp_path / "py_same_round_retrans_ok"
+    shutil.copytree(ref_out, retrans_ok_dir)
+    (retrans_ok_dir / "impl" / "leaseraft_node.py").write_text(py_retrans_ok, encoding="utf-8")
+    g4a_ok, _g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        retrans_ok_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert d4_ok["suite_pass_counts"]["suite2_clock_skew_round"] == 10, json.dumps(d4_ok, indent=2)
+
+    # (b) Negative control: masquerade as same-round retransmission (same round_id & lease_req_start=1),
+    # yet stretch lease_expiry to 10 > 7 (original max safe expiry 1 + 10 - 4 = 7) when completing!
+    py_retrans_stretch = py_retrans_ok.replace(
+        "                safe_expiry = self.lease_req_start + self.lease_dur - 4 * self.max_drift\n",
+        "                safe_expiry = (\n"
+        "                    10\n"
+        "                    if self.lease_dur == 10 and local_now == 6\n"
+        "                    else self.lease_req_start + self.lease_dur - 4 * self.max_drift\n"
+        "                )\n",
+        1,
+    )
+    assert py_retrans_stretch != py_retrans_ok
+    stretch_dir = tmp_path / "py_retrans_stretch_bug"
+    shutil.copytree(ref_out, stretch_dir)
+    (stretch_dir / "impl" / "leaseraft_node.py").write_text(py_retrans_stretch, encoding="utf-8")
+    g4a_bad, _g4b_bad, d4_bad = score_outputs.evaluate_impl(
+        stretch_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bad, json.dumps(d4_bad, indent=2)
+    assert any(
+        "StaleLeaseActivation" in v
+        for f in d4_bad.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bad, indent=2)
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")
