@@ -123,6 +123,8 @@ def _validate_tier1(results: dict[str, Any], reference: dict[str, Any]) -> TierR
         ref = reference["tier1"]
     except KeyError as exc:
         return _fail(f"missing {exc.args[0]} in tier1")
+    if not isinstance(tier, dict):
+        return _fail("tier1 must be a JSON object")
 
     try:
         _validate_constants(
@@ -137,7 +139,9 @@ def _validate_tier1(results: dict[str, Any], reference: dict[str, Any]) -> TierR
             error = abs(actual - target)
             metric_errors[f"{key}_abs_error"] = error
             if error > tol:
-                return _fail(f"tier1 {key} differs from reference by {error:.6g} > {tol}", **metric_errors)
+                return _fail(
+                    f"tier1 {key} differs from reference by {error:.6g} > {tol}", **metric_errors
+                )
 
         mc_price = _float(tier["mc_price"], "tier1.mc_price")
         mc_stderr = _float(tier["mc_stderr"], "tier1.mc_stderr")
@@ -149,7 +153,9 @@ def _validate_tier1(results: dict[str, Any], reference: dict[str, Any]) -> TierR
         bs_price = _float(tier["bs_price"], "tier1.bs_price")
         mc_gap = abs(mc_price - bs_price)
         if mc_gap > 2.0 * mc_stderr + 1e-12:
-            return _fail("tier1.mc_price is not within 2 standard errors of tier1.bs_price", mc_gap=mc_gap)
+            return _fail(
+                "tier1.mc_price is not within 2 standard errors of tier1.bs_price", mc_gap=mc_gap
+            )
 
         return _ok("tier1 checks passed", mc_gap=mc_gap, **metric_errors)
     except (KeyError, ValueError) as exc:
@@ -181,15 +187,25 @@ def _validate_boundary(boundary: np.ndarray, tier2: dict[str, Any]) -> TierRepor
     sampled_finite = sampled[np.isfinite(sampled)]
     sampled_non_zero = sampled_finite[np.abs(sampled_finite) > 1e-12]
     if sampled_non_zero.size < 7:
-        return _fail("exercise boundary sampled points must contain at least 7 non-zero finite entries")
+        return _fail(
+            "exercise boundary sampled points must contain at least 7 non-zero finite entries"
+        )
 
     monotonic_violations = int(np.sum(np.diff(sampled_non_zero) < -1e-6))
     if monotonic_violations > 2:
-        return _fail("exercise boundary sample is too non-monotone", monotonic_violations=monotonic_violations)
+        return _fail(
+            "exercise boundary sample is too non-monotone",
+            monotonic_violations=monotonic_violations,
+        )
 
-    last_ten_median = float(np.nanmedian(boundary[-10:]))
+    tail_finite = boundary[-10:][np.isfinite(boundary[-10:])]
+    if tail_finite.size == 0:
+        return _fail("exercise boundary tail must contain finite entries")
+    last_ten_median = float(np.median(tail_finite))
     if last_ten_median <= 95.0:
-        return _fail("exercise boundary tail median must exceed 95", last_ten_median=last_ten_median)
+        return _fail(
+            "exercise boundary tail median must exceed 95", last_ten_median=last_ten_median
+        )
 
     sample_json = tier2.get("exercise_boundary_sample")
     if not isinstance(sample_json, list) or len(sample_json) != 10:
@@ -197,14 +213,18 @@ def _validate_boundary(boundary: np.ndarray, tier2: dict[str, Any]) -> TierRepor
     for idx, (json_value, npy_value) in enumerate(zip(sample_json, sampled)):
         if json_value is None:
             if np.isfinite(npy_value):
-                return _fail(f"tier2.exercise_boundary_sample[{idx}] is null but boundary sample is finite")
+                return _fail(
+                    f"tier2.exercise_boundary_sample[{idx}] is null but boundary sample is finite"
+                )
             continue
         try:
             parsed = _float(json_value, f"tier2.exercise_boundary_sample[{idx}]")
         except ValueError as exc:
             return _fail(str(exc))
         if not np.isfinite(npy_value) or abs(parsed - float(npy_value)) > 1e-8:
-            return _fail(f"tier2.exercise_boundary_sample[{idx}] does not match exercise_boundary_tier2.npy")
+            return _fail(
+                f"tier2.exercise_boundary_sample[{idx}] does not match exercise_boundary_tier2.npy"
+            )
 
     return _ok(
         "tier2 boundary checks passed",
@@ -215,12 +235,16 @@ def _validate_boundary(boundary: np.ndarray, tier2: dict[str, Any]) -> TierRepor
     )
 
 
-def _validate_tier2(results: dict[str, Any], reference: dict[str, Any], boundary: np.ndarray) -> TierReport:
+def _validate_tier2(
+    results: dict[str, Any], reference: dict[str, Any], boundary: np.ndarray
+) -> TierReport:
     try:
         tier = results["tier2"]
         ref = reference["tier2"]
     except KeyError as exc:
         return _fail(f"missing {exc.args[0]} in tier2")
+    if not isinstance(tier, dict):
+        return _fail("tier2 must be a JSON object")
 
     try:
         _validate_constants(
@@ -238,12 +262,20 @@ def _validate_tier2(results: dict[str, Any], reference: dict[str, Any], boundary
             "tier2",
         )
         bs_european_put = _float(tier["bs_european_put"], "tier2.bs_european_put")
-        bs_error = abs(bs_european_put - _float(ref["bs_european_put"], "reference.tier2.bs_european_put"))
+        bs_error = abs(
+            bs_european_put - _float(ref["bs_european_put"], "reference.tier2.bs_european_put")
+        )
         if bs_error > 1e-4:
-            return _fail("tier2.bs_european_put does not match the Black-Scholes reference", bs_error=bs_error)
+            return _fail(
+                "tier2.bs_european_put does not match the Black-Scholes reference",
+                bs_error=bs_error,
+            )
 
         american_put_price = _float(tier["american_put_price"], "tier2.american_put_price")
-        american_price_error = abs(american_put_price - _float(ref["american_put_price"], "reference.tier2.american_put_price"))
+        american_price_error = abs(
+            american_put_price
+            - _float(ref["american_put_price"], "reference.tier2.american_put_price")
+        )
         if american_price_error > TIER2_PRICE_TOLERANCE:
             return _fail(
                 "tier2.american_put_price is outside the allowed tolerance",
@@ -254,13 +286,25 @@ def _validate_tier2(results: dict[str, Any], reference: dict[str, Any], boundary
         if american_put_se >= 0.05:
             return _fail("tier2.american_put_se must be < 0.05", american_put_se=american_put_se)
 
-        european_mc_from_paths = _float(tier["european_mc_from_paths"], "tier2.european_mc_from_paths")
-        early_exercise_premium = _float(tier["early_exercise_premium"], "tier2.early_exercise_premium")
-        premium_consistency = abs((american_put_price - european_mc_from_paths) - early_exercise_premium)
+        european_mc_from_paths = _float(
+            tier["european_mc_from_paths"], "tier2.european_mc_from_paths"
+        )
+        early_exercise_premium = _float(
+            tier["early_exercise_premium"], "tier2.early_exercise_premium"
+        )
+        premium_consistency = abs(
+            (american_put_price - european_mc_from_paths) - early_exercise_premium
+        )
         if premium_consistency > 1e-6:
-            return _fail("tier2.early_exercise_premium is inconsistent with tier2 prices", premium_consistency=premium_consistency)
+            return _fail(
+                "tier2.early_exercise_premium is inconsistent with tier2 prices",
+                premium_consistency=premium_consistency,
+            )
         if early_exercise_premium <= 0.5:
-            return _fail("tier2.early_exercise_premium must exceed 0.5", early_exercise_premium=early_exercise_premium)
+            return _fail(
+                "tier2.early_exercise_premium must exceed 0.5",
+                early_exercise_premium=early_exercise_premium,
+            )
 
         if not _bool(tier["premium_positive"], "tier2.premium_positive"):
             return _fail("tier2.premium_positive must be true")
@@ -289,6 +333,8 @@ def _validate_tier3(results: dict[str, Any], reference: dict[str, Any]) -> TierR
     try:
         tier = results["tier3"]
         ref = reference["tier3"]
+        if not isinstance(tier, dict):
+            return _fail("tier3 must be a JSON object")
         _validate_constants(
             tier,
             {
@@ -306,8 +352,12 @@ def _validate_tier3(results: dict[str, Any], reference: dict[str, Any]) -> TierR
             },
             "tier3",
         )
-        american_price = _float(tier["american_basket_put_price"], "tier3.american_basket_put_price")
-        ref_american_price = _float(ref["american_basket_put_price"], "reference.tier3.american_basket_put_price")
+        american_price = _float(
+            tier["american_basket_put_price"], "tier3.american_basket_put_price"
+        )
+        ref_american_price = _float(
+            ref["american_basket_put_price"], "reference.tier3.american_basket_put_price"
+        )
         american_price_error = abs(american_price - ref_american_price)
         if american_price_error > TIER3_PRICE_TOLERANCE:
             return _fail(
@@ -317,15 +367,26 @@ def _validate_tier3(results: dict[str, Any], reference: dict[str, Any]) -> TierR
 
         american_se = _float(tier["american_basket_put_se"], "tier3.american_basket_put_se")
         if american_se <= 0.0 or american_se >= 0.05:
-            return _fail("tier3.american_basket_put_se must be in (0, 0.05)", american_basket_put_se=american_se)
+            return _fail(
+                "tier3.american_basket_put_se must be in (0, 0.05)",
+                american_basket_put_se=american_se,
+            )
 
         european_mc = _float(tier["european_basket_put_mc"], "tier3.european_basket_put_mc")
-        early_exercise_premium = _float(tier["early_exercise_premium"], "tier3.early_exercise_premium")
+        early_exercise_premium = _float(
+            tier["early_exercise_premium"], "tier3.early_exercise_premium"
+        )
         premium_consistency = abs((american_price - european_mc) - early_exercise_premium)
         if premium_consistency > 1e-6:
-            return _fail("tier3.early_exercise_premium is inconsistent with basket prices", premium_consistency=premium_consistency)
+            return _fail(
+                "tier3.early_exercise_premium is inconsistent with basket prices",
+                premium_consistency=premium_consistency,
+            )
         if early_exercise_premium <= 0.0:
-            return _fail("tier3.early_exercise_premium must be positive", early_exercise_premium=early_exercise_premium)
+            return _fail(
+                "tier3.early_exercise_premium must be positive",
+                early_exercise_premium=early_exercise_premium,
+            )
 
         deltas = _float_list(tier["deltas"], "tier3.deltas", 5)
         vegas = _float_list(tier["vegas"], "tier3.vegas", 5)
@@ -339,11 +400,17 @@ def _validate_tier3(results: dict[str, Any], reference: dict[str, Any]) -> TierR
         for idx, (actual, target) in enumerate(zip(deltas, ref_deltas)):
             ratio = abs(actual) / max(abs(target), 1e-12)
             if ratio < 1.0 / GREEK_FACTOR_LIMIT or ratio > GREEK_FACTOR_LIMIT:
-                return _fail(f"tier3 delta[{idx}] is outside the allowed factor-{GREEK_FACTOR_LIMIT} band", ratio=ratio)
+                return _fail(
+                    f"tier3 delta[{idx}] is outside the allowed factor-{GREEK_FACTOR_LIMIT} band",
+                    ratio=ratio,
+                )
         for idx, (actual, target) in enumerate(zip(vegas, ref_vegas)):
             ratio = abs(actual) / max(abs(target), 1e-12)
             if ratio < 1.0 / GREEK_FACTOR_LIMIT or ratio > GREEK_FACTOR_LIMIT:
-                return _fail(f"tier3 vega[{idx}] is outside the allowed factor-{GREEK_FACTOR_LIMIT} band", ratio=ratio)
+                return _fail(
+                    f"tier3 vega[{idx}] is outside the allowed factor-{GREEK_FACTOR_LIMIT} band",
+                    ratio=ratio,
+                )
 
         weights = _float_list(tier["weights"], "tier3.weights", 5)
         s0 = _float_list(tier["S0"], "tier3.S0", 5)
@@ -365,9 +432,13 @@ def _validate_tier3(results: dict[str, Any], reference: dict[str, Any]) -> TierR
         return _fail(str(exc))
 
 
-def score_submission(output_payloads: dict[str, bytes], reference_payloads: dict[str, bytes]) -> ScoreReport:
+def score_submission(
+    output_payloads: dict[str, bytes], reference_payloads: dict[str, bytes]
+) -> ScoreReport:
     notes: list[str] = []
-    missing_reference = [name for name in REQUIRED_REFERENCE_FILES if name not in reference_payloads]
+    missing_reference = [
+        name for name in REQUIRED_REFERENCE_FILES if name not in reference_payloads
+    ]
     if missing_reference:
         return ScoreReport(
             score=0.0,
@@ -412,6 +483,16 @@ def score_submission(output_payloads: dict[str, bytes], reference_payloads: dict
             tier3=_fail("results.json is not valid JSON"),
             notes=[str(exc)],
         )
+    if not isinstance(results, dict):
+        return ScoreReport(
+            score=0.0,
+            results_json_present=True,
+            boundary_present=boundary_present,
+            results_json_valid=False,
+            tier1=_fail("results.json root must be a JSON object"),
+            tier2=_fail("results.json root must be a JSON object"),
+            tier3=_fail("results.json root must be a JSON object"),
+        )
 
     if not boundary_present:
         boundary = np.empty((0,), dtype=float)
@@ -432,7 +513,11 @@ def score_submission(output_payloads: dict[str, bytes], reference_payloads: dict
             )
 
     tier1 = _validate_tier1(results, reference_results)
-    tier2 = _fail("missing exercise_boundary_tier2.npy") if not boundary_present else _validate_tier2(results, reference_results, boundary)
+    tier2 = (
+        _fail("missing exercise_boundary_tier2.npy")
+        if not boundary_present
+        else _validate_tier2(results, reference_results, boundary)
+    )
     tier3 = _validate_tier3(results, reference_results)
 
     if tier1.passed and tier2.passed and tier3.passed:
