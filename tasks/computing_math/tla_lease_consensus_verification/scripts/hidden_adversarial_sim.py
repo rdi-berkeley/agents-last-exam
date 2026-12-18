@@ -241,9 +241,9 @@ class AdversarialCluster:
         self._quorum_size: int = len(self.node_ids) // 2 + 1
         self._parent_lease_round: dict[str, int] = {nid: 0 for nid in self.node_ids}
         self._round_grants: dict[str, set[str]] = {nid: set() for nid in self.node_ids}
+        self._round_grant_promises: dict[str, dict[str, int]] = {nid: {} for nid in self.node_ids}
         self._round_term: dict[str, int] = {nid: -1 for nid in self.node_ids}
         self._round_req_start: dict[str, int] = {nid: -1 for nid in self.node_ids}
-        self._round_local_start: dict[str, int] = {nid: -1 for nid in self.node_ids}
         self._round_cand_id: dict[str, Any] = {nid: None for nid in self.node_ids}
         self._last_lease_expiry: dict[str, int] = {nid: -1 for nid in self.node_ids}
         self._last_lease_term: dict[str, int] = {nid: 0 for nid in self.node_ids}
@@ -393,7 +393,7 @@ class AdversarialCluster:
             )
 
         # Verify every new lease activation or extension is backed by a quorum of current-round grants
-        # and does not exceed the safe expiry window of the round's original start timestamp!
+        # whose durable term-matching promise deadlines safely cover lease_expiry (cur_exp <= min_Q(P_q) - 2*max_drift)!
         for nid, n in self.nodes.items():
             cur_t = n.term
             cur_exp = int(n.state.get("lease_expiry", -1))
@@ -401,9 +401,9 @@ class AdversarialCluster:
             prev_exp = self._last_lease_expiry.get(nid, -1)
             if n.role != "Leader":
                 self._round_grants[nid] = set()
+                self._round_grant_promises[nid] = {}
                 self._round_term[nid] = -1
                 self._round_req_start[nid] = -1
-                self._round_local_start[nid] = -1
                 self._round_cand_id[nid] = None
                 self._last_lease_expiry[nid] = -1
                 self._last_lease_term[nid] = cur_t
@@ -418,14 +418,28 @@ class AdversarialCluster:
                         f"(prev={prev_exp}) in term={cur_t} with only "
                         f"{len(grants)}/{self._quorum_size} current-round grants {sorted(grants)}"
                     )
-                orig_local = self._round_local_start.get(nid, -1)
-                if orig_local >= 0:
-                    max_safe_exp = orig_local + self.lease_dur - 4 * self.max_drift
-                    if cur_exp > max_safe_exp:
+                else:
+                    grant_promises = self._round_grant_promises.get(nid, {})
+                    backed = sorted(
+                        (grant_promises[g] for g in grants if g in grant_promises),
+                        reverse=True,
+                    )
+                    if len(backed) < self._quorum_size:
                         self.violations.append(
-                            f"StaleLeaseActivation({ctx}): {nid} activated lease_expiry={cur_exp} "
-                            f"> round max safe expiry {max_safe_exp} (original_start={orig_local})"
+                            f"StaleLeaseActivation({ctx}): {nid} activated/extended lease_expiry={cur_exp} "
+                            f"(prev={prev_exp}) in term={cur_t} with only "
+                            f"{len(backed)}/{self._quorum_size} durable term-{cur_t} promises "
+                            f"(grants={sorted(grants)})"
                         )
+                    else:
+                        quorum_min_promise = backed[self._quorum_size - 1]
+                        max_safe_exp = quorum_min_promise - 2 * self.max_drift
+                        if cur_exp > max_safe_exp:
+                            self.violations.append(
+                                f"StaleLeaseActivation({ctx}): {nid} activated lease_expiry={cur_exp} "
+                                f"> quorum durable promise bound {max_safe_exp} "
+                                f"(quorum_min_promise={quorum_min_promise}, max_drift={self.max_drift})"
+                            )
             self._last_lease_expiry[nid] = cur_exp
             self._last_lease_term[nid] = cur_t
 
@@ -445,15 +459,18 @@ class AdversarialCluster:
                                 break
                         break
 
-    def _begin_parent_lease_round(
-        self, src_nid: str, cur_req_start: int, cur_rid: Any, local_now: int
-    ) -> None:
+    def _begin_parent_lease_round(self, src_nid: str, cur_req_start: int, cur_rid: Any) -> None:
         n = self.nodes[src_nid]
         self._parent_lease_round[src_nid] = self._parent_lease_round.get(src_nid, 0) + 1
         self._round_grants[src_nid] = {src_nid} if n.role == "Leader" else set()
+        if n.role == "Leader" and int(n.state.get("lease_promise_term", 0)) == n.term:
+            self._round_grant_promises[src_nid] = {
+                src_nid: int(n.state.get("lease_promise_until", 0))
+            }
+        else:
+            self._round_grant_promises[src_nid] = {}
         self._round_term[src_nid] = n.term
         self._round_req_start[src_nid] = cur_req_start
-        self._round_local_start[src_nid] = local_now
         self._round_cand_id[src_nid] = cur_rid
 
     def _tag_outgoing_lease_msgs(
@@ -461,7 +478,7 @@ class AdversarialCluster:
         src_nid: str,
         msgs: list[dict[str, Any]] | None,
         incoming_round: int | None = None,
-        local_now: int | None = None,
+        incoming_promise: tuple[int, int] | None = None,
     ) -> list[dict[str, Any]]:
         tagged: list[dict[str, Any]] = []
         raw_list = list(msgs or [])
@@ -491,13 +508,15 @@ class AdversarialCluster:
                 and cur_rid is not None
                 and cur_rid == self._round_cand_id.get(src_nid)
             )
-            if not is_retransmission:
-                self._begin_parent_lease_round(
-                    src_nid,
-                    cur_req_start,
-                    cur_rid,
-                    self.local_clock(src_nid) if local_now is None else local_now,
-                )
+            if is_retransmission:
+                if int(n.state.get("lease_promise_term", 0)) == n.term:
+                    cur_pu = int(n.state.get("lease_promise_until", 0))
+                    prev_pu = self._round_grant_promises.setdefault(src_nid, {}).get(src_nid)
+                    self._round_grant_promises[src_nid][src_nid] = (
+                        cur_pu if prev_pu is None else max(prev_pu, cur_pu)
+                    )
+            else:
+                self._begin_parent_lease_round(src_nid, cur_req_start, cur_rid)
         cur_round = self._parent_lease_round.get(src_nid, 0)
         for m in raw_list:
             mc = dict(m)
@@ -505,6 +524,9 @@ class AdversarialCluster:
                 mc["_sim_lease_round"] = cur_round
             elif mc.get("type") == "LeaseResp" and incoming_round is not None:
                 mc["_sim_lease_round"] = incoming_round
+                if incoming_promise is not None:
+                    mc["_sim_promise_term"] = incoming_promise[0]
+                    mc["_sim_promise_until"] = incoming_promise[1]
             tagged.append(mc)
         return tagged
 
@@ -519,6 +541,8 @@ class AdversarialCluster:
         if drop_prob > 0.0 and self.rng.random() < drop_prob:
             return False
         parent_round = msg.pop("_sim_lease_round", None)
+        grant_promise_term = msg.pop("_sim_promise_term", None)
+        grant_promise_until = msg.pop("_sim_promise_until", None)
         src, dst = str(msg["src"]), str(msg["dst"])
         if (src, dst) in self.blocked:
             return False
@@ -550,10 +574,26 @@ class AdversarialCluster:
             and parent_round == self._parent_lease_round.get(dst, 0)
         ):
             self._round_grants.setdefault(dst, set()).add(src)
+            if grant_promise_term == pre_term and grant_promise_until is not None:
+                prev_pu = self._round_grant_promises.setdefault(dst, {}).get(src)
+                self._round_grant_promises[dst][src] = (
+                    grant_promise_until if prev_pu is None else max(prev_pu, grant_promise_until)
+                )
         self._update_commits(dst, prev_c, prev_s, is_crash=False)
+        incoming_promise = (
+            (
+                int(node.state.get("lease_promise_term", 0)),
+                int(node.state.get("lease_promise_until", 0)),
+            )
+            if mtype == "LeaseReq"
+            else None
+        )
         self.enqueue(
             self._tag_outgoing_lease_msgs(
-                dst, out, incoming_round=parent_round if mtype == "LeaseReq" else None
+                dst,
+                out,
+                incoming_round=parent_round if mtype == "LeaseReq" else None,
+                incoming_promise=incoming_promise,
             )
         )
         self.check_invariants(mtype)
@@ -637,7 +677,7 @@ class AdversarialCluster:
         has_lease_req = any(
             m.get("type") == "LeaseReq" and str(m.get("src", nid)) == nid for m in (out or [])
         )
-        tagged = self._tag_outgoing_lease_msgs(nid, out, local_now=local_now)
+        tagged = self._tag_outgoing_lease_msgs(nid, out)
         if not has_lease_req and (
             n.state.get("lease_req_start", -1) != prev_req_start
             or n.state.get("lease_round_id", 0) != prev_round_id
@@ -646,7 +686,6 @@ class AdversarialCluster:
                 nid,
                 int(n.state.get("lease_req_start", -1)),
                 n.state.get("lease_round_id"),
-                local_now,
             )
         self.enqueue(tagged)
         self.check_invariants("start_lease_round")

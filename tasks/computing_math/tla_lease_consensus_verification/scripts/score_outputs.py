@@ -577,7 +577,12 @@ def _build_step_expr(action: str, args: dict[str, Any], *, probe: bool = False) 
     if action == "GrantLease":
         f = _tla_val(args["f"])
         l = _tla_val(args["l"])
-        now_expr = "realTime" if args["now"] == "realTime" else str(int(args["now"]))
+        if args["now"] == "realTime":
+            now_expr = "realTime"
+        elif args["now"] == "realTimePlusDrift":
+            now_expr = "(realTime + MaxDrift)"
+        else:
+            now_expr = str(int(args["now"]))
         return (
             f"(/\\ GrantLease({f}, {l}) "
             f"/\\ {now_expr} \\in (realTime - MaxDrift)..(realTime + MaxDrift) "
@@ -611,6 +616,9 @@ def _build_probe_step_expr(action: str, args: dict[str, Any]) -> str:
         )
     if action == "PublishSnap":
         return r"(snapMsgs' /= snapMsgs /\ \A x \in Nodes : snapIdx'[x] = snapIdx[x])"
+    if action == "StartLeaseRoundStepDown":
+        l = _tla_val(args["l"])
+        return f'(/\\ StartLeaseRound({l}) /\\ role\'[{l}] /= "Leader")'
     return _build_step_expr(action, args, probe=True)
 
 
@@ -2953,6 +2961,7 @@ def evaluate_fixed_tla(
                 # timed out (either on TickClock before pc=35 or inside StartLeaseRound at pc=35->36),
                 # do not require n1 to request n4's grant; instead heal, catch n1 up to Term 2, wait for
                 # n2's lease to expire, and verify n1 can recover and acquire a fresh Term-3 lease!
+                (35, 36, "StartLeaseRoundStepDown", {"l": "n1"}, None),
                 (
                     35,
                     200,
@@ -3021,10 +3030,30 @@ def evaluate_fixed_tla(
                 (193, 28, "BecomeCandidate", {"n": "n3"}, "realTime >= 11"),
                 (192, 196, "GrantLease", {"f": "n3", "l": "n1", "now": "realTime"}, None),
                 (196, 197, "ConfirmLease", {"l": "n1"}, None),
+                # Same-round continuation / retransmission branch at t=6: accept leaders that retain
+                # Round 1's original start timestamp (1), complete quorum {n1, n2, n4} at t=6 with a
+                # safe expiry bounded by n2's durable promise (<= 9 for start=1, dur=10, drift=1), and
+                # step down if a round times out instead of starting a fresh round in 6..11. Also test
+                # successor election starting from realTime >= 7 (including n2 reading realTime+MaxDrift)
+                # so both stretched expiry (>= 10) and short durable promises violate LeaseMutualExclusion!
+                (19, 180, "StartLeaseRound", {"l": "n1", "now": 1}, None),
+                (180, 181, "GrantLease", {"f": "n4", "l": "n1", "now": 6}, None),
+                (
+                    19,
+                    181,
+                    "GrantLease",
+                    {"f": "n4", "l": "n1", "now": 6},
+                    'leaseReqStart["n1"] = 1',
+                ),
+                (181, 182, "ConfirmLease", {"l": "n1"}, None),
+                (182, 183, "TickClock", {}, None),
+                (183, 183, "TickClock", {}, "realTime < 15"),
+                (183, 28, "BecomeCandidate", {"n": "n3"}, None),
                 (27, 27, "TickClock", {}, "realTime < 15"),
                 (28, 28, "TickClock", {}, "realTime < 15"),
                 (36, 39, "StartLeaseRound", {"l": "n3", "now": "realTime"}, None),
                 (37, 39, "StartLeaseRound", {"l": "n3", "now": "realTime"}, None),
+                (39, 40, "GrantLease", {"f": "n2", "l": "n3", "now": "realTimePlusDrift"}, None),
             ],
             "attack_8b_five_node_stale_commit_noop_first": [
                 (22, 100, "AppendNoopOrWrite", {"l": "n2", "val": "v2"}, None),
@@ -3127,7 +3156,7 @@ def evaluate_fixed_tla(
             extra_progress_def = ""
             if atk_name == "attack_6e_five_node_unexpired_partial_retry":
                 extra_progress_def = (
-                    'NotAtkProgressReached == ~(atkPc = 197 /\\ EvalHasActiveLease("n1") '
+                    'NotAtkProgressReached == ~(atkPc \\in {182, 197} /\\ EvalHasActiveLease("n1") '
                     "/\\ atkN2GrantedN1 /\\ atkN4GrantedN1)\n"
                 )
             mod_src = (

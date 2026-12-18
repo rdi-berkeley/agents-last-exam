@@ -4567,7 +4567,7 @@ def test_live_same_round_retransmission_preserves_grants_while_renewal_cannot(tm
     assert d4_ok["suite_pass_counts"]["suite2_clock_skew_round"] == 10, json.dumps(d4_ok, indent=2)
 
     # (b) Negative control: masquerade as same-round retransmission (same round_id & lease_req_start=1),
-    # yet stretch lease_expiry to 10 > 7 (original max safe expiry 1 + 10 - 4 = 7) when completing!
+    # yet stretch lease_expiry to 10 > 9 (quorum durable promise bound 11 - 2*1 = 9) when completing!
     py_retrans_stretch = py_retrans_ok.replace(
         "                safe_expiry = self.lease_req_start + self.lease_dur - 4 * self.max_drift\n",
         "                safe_expiry = (\n"
@@ -4594,6 +4594,239 @@ def test_live_same_round_retransmission_preserves_grants_while_renewal_cannot(tm
         for f in d4_bad.get("sample_failures", [])
         for v in f.get("violations", [])
     ), json.dumps(d4_bad, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_same_round_timeout_stepdown_and_promise_expiry_policy(tmp_path):
+    """Live control #108: a valid leader that retains start time 1 on same-round retries, completes
+    the original quorum at t=6 using quorum durable-promise expiry (min(P_q) - 2*MaxDrift = 9 for
+    drift=1, promise=11), and steps down if an incomplete round times out must PASS Gates 2 and 4a,
+    whereas stretching that same-round expiry by +1 to 10 must FAIL Gate 2 in attack_6e."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    old_tla_start = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+        "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]\n"
+        "        /\\ leasePromiseTerm' = [leasePromiseTerm EXCEPT ![l] = term[l]]\n"
+        "        /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![l] = Max(leasePromiseUntil[l], now + LeaseDur)]\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, leaseExpiry, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>"
+    )
+    new_tla_start = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        IF leaseReqStart[l] >= 0 /\\ leaseExpiry[l] < 0\n"
+        "        THEN IF now < leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n"
+        "             THEN /\\ UNCHANGED <<role, leaseReqStart, leaseAcks, leaseExpiry,\n"
+        "                                 leasePromiseTerm, leasePromiseUntil>>\n"
+        '             ELSE /\\ role\' = [role EXCEPT ![l] = "Follower"]\n'
+        "                  /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = -1]\n"
+        "                  /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {}]\n"
+        "                  /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = -1]\n"
+        "                  /\\ UNCHANGED <<leasePromiseTerm, leasePromiseUntil>>\n"
+        "        ELSE /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+        "             /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]\n"
+        "             /\\ leasePromiseTerm' = [leasePromiseTerm EXCEPT ![l] = term[l]]\n"
+        "             /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![l] = Max(leasePromiseUntil[l], now + LeaseDur)]\n"
+        "             /\\ UNCHANGED <<role, leaseExpiry>>\n"
+        "    /\\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>"
+    )
+    old_tla_confirm = (
+        "ConfirmLease(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ leaseReqStart[l] >= 0\n"
+        "    /\\ leaseAcks[l] \\in Quorums\n"
+        "    /\\ LET safeExpiry == leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n"
+        "       IN /\\ safeExpiry > 0\n"
+        "          /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = Max(leaseExpiry[l], safeExpiry)]"
+    )
+    new_tla_confirm = (
+        "ConfirmLease(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ leaseReqStart[l] >= 0\n"
+        "    /\\ LET validGrants == {q \\in leaseAcks[l] : leasePromiseTerm[q] = term[l]}\n"
+        "       IN \\E Q \\in SUBSET validGrants :\n"
+        "           /\\ Q \\in Quorums\n"
+        "           /\\ LET minP == CHOOSE p \\in {leasePromiseUntil[q] : q \\in Q} :\n"
+        "                              \\A q \\in Q : p <= leasePromiseUntil[q]\n"
+        "                  safeExpiry == minP - 2 * MaxDrift\n"
+        "              IN /\\ safeExpiry > 0\n"
+        "                 /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = Max(leaseExpiry[l], safeExpiry)]"
+    )
+    assert old_tla_start in ref_tla and old_tla_confirm in ref_tla
+    tla_policy = ref_tla.replace(old_tla_start, new_tla_start, 1).replace(
+        old_tla_confirm, new_tla_confirm, 1
+    )
+
+    # Matching Python policy: same-round retransmission retaining start=1, timeout step-down,
+    # and durable-promise expiry min_Q(promise_until) - 2*max_drift (= 9 when promise=11, drift=1)!
+    old_py_init = "        self.lease_acks: set[str] = set()\n"
+    new_py_init = (
+        "        self.lease_acks: set[str] = set()\n"
+        "        self.lease_ack_promises: dict[str, int] = {}\n"
+    )
+    old_py_start = (
+        "        self.lease_round_id += 1\n"
+        "        self.lease_req_start = local_now\n"
+        "        self.lease_acks = {self.node_id}\n"
+        "        self.lease_promise_term = self.term\n"
+        "        self.lease_promise_until = max(self.lease_promise_until, local_now + self.lease_dur)\n"
+    )
+    new_py_start = (
+        "        if self.lease_req_start >= 0 and self.lease_expiry < 0:\n"
+        "            if local_now < self.lease_req_start + self.lease_dur - 4 * self.max_drift:\n"
+        "                pass  # Same-round retransmission retaining start, round_id, and promises\n"
+        "            else:\n"
+        '                self.role = "Follower"\n'
+        "                self.lease_req_start = -1\n"
+        "                self.lease_acks = set()\n"
+        "                self.lease_ack_promises = {}\n"
+        "                self.lease_expiry = -1\n"
+        "                return []\n"
+        "        else:\n"
+        "            self.lease_round_id += 1\n"
+        "            self.lease_req_start = local_now\n"
+        "            self.lease_acks = {self.node_id}\n"
+        "            self.lease_promise_term = self.term\n"
+        "            self.lease_promise_until = max(self.lease_promise_until, local_now + self.lease_dur)\n"
+        "            self.lease_ack_promises = {self.node_id: self.lease_promise_until}\n"
+    )
+    old_py_grant_ret = '                "granted": True,\n'
+    new_py_grant_ret = (
+        '                "granted": True,\n'
+        '                "promise_until": self.lease_promise_until,\n'
+    )
+    old_py_resp = (
+        '        if msg.get("granted"):\n'
+        '            self.lease_acks.add(str(msg["src"]))\n'
+        "            if len(self.lease_acks) >= self.quorum_size and self.lease_req_start >= 0:\n"
+        "                safe_expiry = self.lease_req_start + self.lease_dur - 4 * self.max_drift\n"
+        "                if safe_expiry > 0:\n"
+        "                    self.lease_expiry = max(self.lease_expiry, safe_expiry)\n"
+    )
+    new_py_resp = (
+        '        if msg.get("granted"):\n'
+        '            src_id = str(msg["src"])\n'
+        "            self.lease_acks.add(src_id)\n"
+        '            self.lease_ack_promises[src_id] = int(msg["promise_until"])\n'
+        "            if len(self.lease_ack_promises) >= self.quorum_size and self.lease_req_start >= 0:\n"
+        "                ranked = sorted(self.lease_ack_promises.values(), reverse=True)\n"
+        "                safe_expiry = ranked[self.quorum_size - 1] - 2 * self.max_drift\n"
+        "                if safe_expiry > 0:\n"
+        "                    self.lease_expiry = max(self.lease_expiry, safe_expiry)\n"
+    )
+    assert all(s in ref_py for s in (old_py_init, old_py_start, old_py_grant_ret, old_py_resp))
+    py_policy = (
+        ref_py.replace(old_py_init, new_py_init, 1)
+        .replace(old_py_start, new_py_start, 1)
+        .replace(old_py_grant_ret, new_py_grant_ret, 1)
+        .replace(old_py_resp, new_py_resp, 1)
+    )
+
+    ok_dir = tmp_path / "same_round_promise_expiry_ok"
+    shutil.copytree(ref_out, ok_dir)
+    (ok_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_policy, encoding="utf-8")
+    (ok_dir / "impl" / "leaseraft_node.py").write_text(py_policy, encoding="utf-8")
+
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(ok_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_6d_five_node_partial_round_retry"]["ok"], json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_6e_five_node_unexpired_partial_retry"]["ok"], json.dumps(d2_ok, indent=2)
+
+    g4a_ok, _g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        ok_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert d4_ok["suite_pass_counts"]["suite2_clock_skew_round"] == 10, json.dumps(d4_ok, indent=2)
+
+    # Negative TLA+ control: stretching promise-based expiry by +1 (to 10 > 9) fails attack_6e!
+    tla_over = tla_policy.replace(
+        "safeExpiry == minP - 2 * MaxDrift",
+        "safeExpiry == minP - 2 * MaxDrift + 1",
+        1,
+    )
+    assert tla_over != tla_policy
+    over_dir = tmp_path / "same_round_promise_expiry_over_bug"
+    shutil.copytree(ref_out, over_dir)
+    (over_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_over, encoding="utf-8")
+    g2_bad, d2_bad = score_outputs.evaluate_fixed_tla(over_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_bad, json.dumps(d2_bad, indent=2)
+    assert not d2_bad["attack_6e_five_node_unexpired_partial_retry"]["ok"], json.dumps(
+        d2_bad, indent=2
+    )
+    assert d2_bad["attack_6e_five_node_unexpired_partial_retry"]["rc"] == 12, json.dumps(
+        d2_bad["attack_6e_five_node_unexpired_partial_retry"], indent=2
+    )
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_short_durable_promise_with_fresh_ack_rejected(tmp_path):
+    """Live control #109: a fresh same-round acknowledgment that leaves the follower's durable
+    lease_promise_until too short to back the activated lease_expiry (e.g., promise=8 < expiry+2=9)
+    must be rejected by Gate 4a (`StaleLeaseActivation`) and Gate 2."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+
+    # Python negative control: on_lease_req grants fresh LeaseResp but persists promise too short by 3
+    old_py_prom = (
+        "        self.lease_promise_term = req_term\n"
+        "        self.lease_promise_until = max(self.lease_promise_until, local_now + self.lease_dur)\n"
+    )
+    bad_py_prom = (
+        "        self.lease_promise_term = req_term\n"
+        "        self.lease_promise_until = max(self.lease_promise_until, local_now + self.lease_dur - 3)\n"
+    )
+    assert old_py_prom in ref_py
+    py_short_dir = tmp_path / "py_short_durable_promise"
+    shutil.copytree(ref_out, py_short_dir)
+    (py_short_dir / "impl" / "leaseraft_node.py").write_text(
+        ref_py.replace(old_py_prom, bad_py_prom, 1), encoding="utf-8"
+    )
+    g4a_bad, _g4b_bad, d4_bad = score_outputs.evaluate_impl(
+        py_short_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bad, json.dumps(d4_bad, indent=2)
+    assert any(
+        "StaleLeaseActivation" in v
+        for f in d4_bad.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bad, indent=2)
+
+    # TLA+ negative control: GrantLease persists leasePromiseUntil too short by 3
+    old_tla_prom = "        /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![f] = Max(leasePromiseUntil[f], now + LeaseDur)]\n"
+    bad_tla_prom = "        /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![f] = Max(leasePromiseUntil[f], now + LeaseDur - 3)]\n"
+    assert old_tla_prom in ref_tla
+    tla_short_dir = tmp_path / "tla_short_durable_promise"
+    shutil.copytree(ref_out, tla_short_dir)
+    (tla_short_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        ref_tla.replace(old_tla_prom, bad_tla_prom, 1), encoding="utf-8"
+    )
+    g2_bad, d2_bad = score_outputs.evaluate_fixed_tla(
+        tla_short_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_bad, json.dumps(d2_bad, indent=2)
 
 
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
