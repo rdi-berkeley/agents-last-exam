@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Iterable
 from urllib.parse import urlparse
 
+import numpy as np
 import pandas as pd
 
 REQUIRED_COLUMNS = ["date", "MKT_RF", "SMB", "HML", "RMW", "CMA"]
@@ -98,9 +100,14 @@ def _read_csv_frame(csv_text: str | bytes) -> pd.DataFrame:
     return pd.read_csv(io.StringIO(_as_text(csv_text)))
 
 
-def _normalize_frame(frame: pd.DataFrame, *, label: str) -> tuple[pd.DataFrame | None, str | None]:
+def _normalize_frame(
+    frame: pd.DataFrame, *, label: str, clamp_to_floor: bool = False
+) -> tuple[pd.DataFrame | None, str | None]:
     if list(frame.columns) != REQUIRED_COLUMNS:
-        return None, f"{label} columns must be exactly {REQUIRED_COLUMNS}, got {list(frame.columns)}"
+        return (
+            None,
+            f"{label} columns must be exactly {REQUIRED_COLUMNS}, got {list(frame.columns)}",
+        )
 
     normalized = frame.copy()
     normalized["date"] = normalized["date"].astype(str).str.strip()
@@ -118,11 +125,14 @@ def _normalize_frame(frame: pd.DataFrame, *, label: str) -> tuple[pd.DataFrame |
     for factor in SCORED_FACTORS:
         normalized[factor] = pd.to_numeric(normalized[factor], errors="coerce")
 
-    if normalized[SCORED_FACTORS].isna().any().any():
-        return None, f"{label} contains non-numeric or missing factor values"
+    if not np.isfinite(normalized[SCORED_FACTORS].to_numpy()).all():
+        return None, f"{label} contains non-numeric, non-finite, or missing factor values"
 
     floor_period = pd.Period(DATE_FLOOR, freq="M")
-    normalized = normalized.loc[normalized["_period"] >= floor_period].copy()
+    if clamp_to_floor:
+        normalized = normalized.loc[normalized["_period"] >= floor_period].copy()
+    elif (normalized["_period"] < floor_period).any():
+        return None, f"{label} contains monthly dates before {DATE_FLOOR}"
     if normalized.empty:
         return None, f"{label} has no valid rows on or after {DATE_FLOOR}"
 
@@ -210,7 +220,9 @@ def score_factor_csv(
             trace_paths_checked=list(trace_paths or []),
         )
 
-    normalized_reference, reference_error = _normalize_frame(reference_frame, label="reference")
+    normalized_reference, reference_error = _normalize_frame(
+        reference_frame, label="reference", clamp_to_floor=True
+    )
     if reference_error:  # pragma: no cover - hidden reference should remain valid
         return ScoreResult(
             score=0.0,
@@ -260,7 +272,13 @@ def score_factor_csv(
     for factor in SCORED_FACTORS:
         slope = slopes[factor]
         intercept = intercepts[factor]
-        if slope < min_slope or slope > max_slope or abs(intercept) > max_abs_intercept:
+        if (
+            not math.isfinite(slope)
+            or not math.isfinite(intercept)
+            or slope < min_slope
+            or slope > max_slope
+            or abs(intercept) > max_abs_intercept
+        ):
             return ScoreResult(
                 score=0.0,
                 passed=False,
