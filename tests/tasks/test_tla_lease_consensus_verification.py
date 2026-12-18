@@ -3995,6 +3995,240 @@ def test_live_five_node_partial_round_retry_caught_in_gate2_and_gate4a(tmp_path)
     ), json.dumps(d4_bug, indent=2)
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_safe_lease_retirement_on_ninth_fenced_write_passes(tmp_path):
+    """Live control #100: valid TLA+ and Python repairs that safely retire the leader lease
+    (and optionally step down) upon emitting the 9th fenced write while preserving durable
+    local_fence_seq = 9 and rejecting a 10th same-term write must pass Gates 2 and 4a."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # TLA+ positive control: retire leaseExpiry & leaseAcks on the 9th fenced write (nextSeq = 9)
+    old_tla = (
+        "       IN /\\ localFenceSeq' = [localFenceSeq EXCEPT ![l] = nextSeq]\n"
+        "          /\\ fencedLog' = Append(fencedLog, [tok |-> tok, node |-> l, term |-> term[l]])\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, leasePromiseTerm,\n"
+        "                   leasePromiseUntil, leaseReqStart, leaseAcks, leaseExpiry,\n"
+        "                   committedHistory, readLog>>"
+    )
+    new_tla = (
+        "       IN /\\ localFenceSeq' = [localFenceSeq EXCEPT ![l] = nextSeq]\n"
+        "          /\\ fencedLog' = Append(fencedLog, [tok |-> tok, node |-> l, term |-> term[l]])\n"
+        "          /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = IF nextSeq = 9 THEN -1 ELSE leaseExpiry[l]]\n"
+        "          /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = IF nextSeq = 9 THEN {} ELSE leaseAcks[l]]\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, leasePromiseTerm,\n"
+        "                   leasePromiseUntil, leaseReqStart,\n"
+        "                   committedHistory, readLog>>"
+    )
+    assert old_tla in ref_tla
+    tla_retire_dir = tmp_path / "tla_retire_9th"
+    shutil.copytree(ref_out, tla_retire_dir)
+    (tla_retire_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        ref_tla.replace(old_tla, new_tla, 1), encoding="utf-8"
+    )
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(
+        tla_retire_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_4b_fence_seq_exhaustion"]["ok"], json.dumps(d2_ok, indent=2)
+
+    # Python positive control: retire lease & step down to Follower on 9th write while keeping local_fence_seq=9
+    old_py = (
+        "        self.local_fence_seq += 1\n"
+        "        tok = self.term * self.fence_stride + self.local_fence_seq\n"
+        "        return True, tok"
+    )
+    new_py = (
+        "        self.local_fence_seq += 1\n"
+        "        tok = self.term * self.fence_stride + self.local_fence_seq\n"
+        "        if self.local_fence_seq + 1 >= self.fence_stride:\n"
+        "            self.lease_expiry = -1\n"
+        "            self.lease_acks = set()\n"
+        '            self.role = "Follower"\n'
+        "        return True, tok"
+    )
+    assert old_py in ref_py
+    py_retire_dir = tmp_path / "py_retire_9th"
+    shutil.copytree(ref_out, py_retire_dir)
+    (py_retire_dir / "impl" / "leaseraft_node.py").write_text(
+        ref_py.replace(old_py, new_py, 1), encoding="utf-8"
+    )
+    g4a_ok, _g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        py_retire_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert d4_ok["suite_pass_counts"]["suite4_crash_fencing"] == 10, json.dumps(d4_ok, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_isolated_leader_stepdown_on_incomplete_round_timeout_passes(tmp_path):
+    """Live control #101: valid TLA+ and Python repairs where an isolated leader safely steps down
+    after an incomplete lease round times out (instead of requesting another grant) must pass
+    Gates 2 and 4a and verify post-recovery progress."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # TLA+ positive control: step isolated leader down on TickClock once its incomplete lease round times out
+    old_tick = (
+        "TickClock ==\n"
+        "    /\\ realTime < MaxClock\n"
+        "    /\\ realTime' = realTime + 1\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   leaseReqStart, leaseAcks, leaseExpiry, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>"
+    )
+    new_tick = (
+        "TickClock ==\n"
+        "    /\\ realTime < MaxClock\n"
+        "    /\\ realTime' = realTime + 1\n"
+        "    /\\ LET timedOut(n) ==\n"
+        '             /\\ role[n] = "Leader"\n'
+        "             /\\ leaseReqStart[n] >= 0\n"
+        "             /\\ leaseExpiry[n] < 0\n"
+        "             /\\ (realTime + 1 - MaxDrift) >= leaseReqStart[n] + LeaseDur\n"
+        '       IN /\\ role\' = [n \\in Nodes |-> IF timedOut(n) THEN "Follower" ELSE role[n]]\n'
+        "          /\\ leaseReqStart' = [n \\in Nodes |-> IF timedOut(n) THEN -1 ELSE leaseReqStart[n]]\n"
+        "          /\\ leaseAcks' = [n \\in Nodes |-> IF timedOut(n) THEN {} ELSE leaseAcks[n]]\n"
+        "    /\\ UNCHANGED <<term, votedFor, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   leaseExpiry, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>"
+    )
+    assert old_tick in ref_tla
+    tla_sd_dir = tmp_path / "tla_stepdown_incomplete"
+    shutil.copytree(ref_out, tla_sd_dir)
+    (tla_sd_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        ref_tla.replace(old_tick, new_tick, 1), encoding="utf-8"
+    )
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(tla_sd_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    assert d2_ok["attack_6d_five_node_partial_round_retry"]["ok"], json.dumps(d2_ok, indent=2)
+
+    # Python positive control: step leader down in start_lease_round when an incomplete round has timed out
+    old_start = (
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []\n"
+    )
+    new_start = (
+        "    def start_lease_round(self, local_now: int) -> list[dict[str, Any]]:\n"
+        '        if self.role != "Leader":\n'
+        "            return []\n"
+        "        if (\n"
+        "            self.lease_req_start >= 0\n"
+        "            and self.lease_expiry < 0\n"
+        "            and local_now >= self.lease_req_start + self.lease_dur\n"
+        "        ):\n"
+        '            self.role = "Follower"\n'
+        "            self.lease_req_start = -1\n"
+        "            self.lease_acks = set()\n"
+        "            self.lease_expiry = -1\n"
+        "            return []\n"
+    )
+    assert old_start in ref_py
+    py_sd_dir = tmp_path / "py_stepdown_incomplete"
+    shutil.copytree(ref_out, py_sd_dir)
+    (py_sd_dir / "impl" / "leaseraft_node.py").write_text(
+        ref_py.replace(old_start, new_start, 1), encoding="utf-8"
+    )
+    g4a_ok, _g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        py_sd_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert d4_ok["suite_pass_counts"]["suite2_clock_skew_round"] == 10, json.dumps(d4_ok, indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_five_node_unexpired_partial_retry_caught_in_gate2_and_gate4a(tmp_path):
+    """Live control #102: a subtle 5-node bug that clears expired leaseAcks on timeout (passing
+    attack_6d) yet retains unexpired Round-1 acks when retrying StartLeaseRound before expiry
+    (combining n2 at t=1 with n4 at t=6 to claim leaseExpiry=12 while n2 joins {n3,n5} at t=11)
+    must be caught by Gate 2 (attack_6e_five_node_unexpired_partial_retry) and Gate 4a."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # TLA+ negative control: clear leaseAcks only when previous round expired, keep unexpired acks on retry
+    old_slr = "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]\n"
+    new_slr = (
+        "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = "
+        "IF leaseReqStart[l] >= 0 /\\ now < leaseReqStart[l] + LeaseDur "
+        "THEN leaseAcks[l] \\cup {l} ELSE {l}]\n"
+    )
+    assert old_slr in ref_tla
+    tla_bug_dir = tmp_path / "tla_unexpired_retry_bug"
+    shutil.copytree(ref_out, tla_bug_dir)
+    (tla_bug_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(
+        ref_tla.replace(old_slr, new_slr, 1), encoding="utf-8"
+    )
+    g2_bug, d2_bug = score_outputs.evaluate_fixed_tla(
+        tla_bug_dir, java_bin=java_bin, tla_jar=tla_jar
+    )
+    assert not g2_bug, json.dumps(d2_bug, indent=2)
+    assert d2_bug["attack_6d_five_node_partial_round_retry"]["ok"], json.dumps(d2_bug, indent=2)
+    assert not d2_bug["attack_6e_five_node_unexpired_partial_retry"]["ok"], json.dumps(
+        d2_bug, indent=2
+    )
+    assert d2_bug["attack_6e_five_node_unexpired_partial_retry"]["rc"] == 12, json.dumps(
+        d2_bug["attack_6e_five_node_unexpired_partial_retry"], indent=2
+    )
+
+    # Python negative control: clear lease_acks only when previous round expired, keep unexpired acks on retry
+    old_py_slr = (
+        "        self.lease_req_start = local_now\n        self.lease_acks = {self.node_id}\n"
+    )
+    new_py_slr = (
+        "        prev_start = self.lease_req_start\n"
+        "        self.lease_req_start = local_now\n"
+        "        if prev_start >= 0 and local_now < prev_start + self.lease_dur:\n"
+        "            self.lease_acks.add(self.node_id)\n"
+        "        else:\n"
+        "            self.lease_acks = {self.node_id}\n"
+    )
+    assert old_py_slr in ref_py
+    py_bug_dir = tmp_path / "py_unexpired_retry_bug"
+    shutil.copytree(ref_out, py_bug_dir)
+    (py_bug_dir / "impl" / "leaseraft_node.py").write_text(
+        ref_py.replace(old_py_slr, new_py_slr, 1), encoding="utf-8"
+    )
+    g4a_bug, _g4b_bug, d4_bug = score_outputs.evaluate_impl(
+        py_bug_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_bug, json.dumps(d4_bug, indent=2)
+    assert d4_bug["suite_pass_counts"]["suite2_clock_skew_round"] < 10, json.dumps(d4_bug, indent=2)
+    assert any(
+        "LeaseMutualExclusion" in v
+        for f in d4_bug.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_bug, indent=2)
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")

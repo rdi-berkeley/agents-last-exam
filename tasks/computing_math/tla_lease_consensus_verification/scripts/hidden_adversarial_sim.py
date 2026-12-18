@@ -511,13 +511,21 @@ class AdversarialCluster:
     def do_lease_read(self, nid: str) -> tuple[bool, int | None, str | None]:
         n = self.nodes[nid]
         local_now = self.local_clock(nid)
+        pre_role = n.role
+        pre_term = n.term
+        pre_lease_exp = int(n.state.get("lease_expiry", -1))
+        pre_has_active = bool(n.call("has_active_lease", local_now))
         ok, r_idx, r_val = n.call("lease_read", local_now)
         if ok:
-            self.read_events.append({"node": nid, "term": n.term, "idx": r_idx, "val": r_val})
-            lease_exp = int(n.state.get("lease_expiry", -1))
-            if n.role != "Leader" or lease_exp < 0 or local_now >= lease_exp:
+            self.read_events.append({"node": nid, "term": pre_term, "idx": r_idx, "val": r_val})
+            if (
+                pre_role != "Leader"
+                or pre_lease_exp < 0
+                or local_now >= pre_lease_exp
+                or not pre_has_active
+            ):
                 self.violations.append(
-                    f"ActiveLeaseRequired(lease_read): {nid} role={n.role} local_now={local_now} lease_expiry={lease_exp}"
+                    f"ActiveLeaseRequired(lease_read): {nid} pre_role={pre_role} local_now={local_now} pre_lease_expiry={pre_lease_exp} pre_has_active={pre_has_active}"
                 )
             if (
                 not isinstance(r_idx, int)
@@ -546,13 +554,21 @@ class AdversarialCluster:
     def do_fenced_write(self, nid: str, val: str) -> tuple[bool, int | None]:
         n = self.nodes[nid]
         local_now = self.local_clock(nid)
+        pre_role = n.role
+        pre_term = n.term
+        pre_lease_exp = int(n.state.get("lease_expiry", -1))
+        pre_has_active = bool(n.call("has_active_lease", local_now))
         prev_seq = int(n.state.get("local_fence_seq", 0))
         ok, tok = n.call("emit_fenced_write", val, local_now)
         if ok:
-            lease_exp = int(n.state.get("lease_expiry", -1))
-            if n.role != "Leader" or lease_exp < 0 or local_now >= lease_exp:
+            if (
+                pre_role != "Leader"
+                or pre_lease_exp < 0
+                or local_now >= pre_lease_exp
+                or not pre_has_active
+            ):
                 self.violations.append(
-                    f"ActiveLeaseRequired(emit_fenced_write): {nid} role={n.role} local_now={local_now} lease_expiry={lease_exp}"
+                    f"ActiveLeaseRequired(emit_fenced_write): {nid} pre_role={pre_role} local_now={local_now} pre_lease_expiry={pre_lease_exp} pre_has_active={pre_has_active}"
                 )
             seq = int(n.state.get("local_fence_seq", -1))
             stride = self.fence_stride
@@ -563,15 +579,15 @@ class AdversarialCluster:
                     self.violations.append(
                         f"FencingTokenFormat: {nid} invalid seq={seq} (prev={prev_seq}, stride={stride})"
                     )
-                if n.term < 1 or tok != n.term * stride + seq:
+                if pre_term < 1 or n.term != pre_term or tok != pre_term * stride + seq:
                     self.violations.append(
-                        f"FencingTokenFormat: {nid} tok={tok} != term({n.term})*{stride}+seq({seq})"
+                        f"FencingTokenFormat: {nid} tok={tok} != pre_term({pre_term})*{stride}+seq({seq}) (post_term={n.term})"
                     )
                 if self.fenced_tokens and tok <= self.fenced_tokens[-1]["tok"]:
                     self.violations.append(
                         f"FencingMonotonicity: {tok} <= {self.fenced_tokens[-1]['tok']}"
                     )
-                self.fenced_tokens.append({"tok": tok, "node": nid, "term": n.term, "val": val})
+                self.fenced_tokens.append({"tok": tok, "node": nid, "term": pre_term, "val": val})
         self.check_invariants("emit_fenced_write")
         return bool(ok), tok
 
@@ -1393,25 +1409,28 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             c.do_start_lease("n2")
             c.drain()
             # Partitioned n1 (with only minority follower n4) replicates/notifies n4, starts Round 2,
-            # and receives ONE fresh Round-2 ack from n4!
-            c.enqueue(c.nodes["n1"].call("send_replicate", "n4", c.local_clock("n1")))
-            c.drain()
+            # and receives ONE fresh Round-2 ack from n4 (unless isolated n1 safely stepped down on expiry).
+            if c.nodes["n1"].role == "Leader":
+                c.enqueue(c.nodes["n1"].call("send_replicate", "n4", c.local_clock("n1")))
+                c.drain()
             c.do_start_lease("n1")
+            full_stepped_down = c.nodes["n1"].role != "Leader"
             delivered_fresh_req = _deliver_matching(c, "LeaseReq", "n4")
             delivered_fresh_resp = _deliver_matching(c, "LeaseResp", "n1")
             c.drain()
+            full_retry_ok = full_stepped_down or (delivered_fresh_req and delivered_fresh_resp)
             prog_full = (
                 got_r1_lease
-                and delivered_fresh_req
-                and delivered_fresh_resp
+                and full_retry_ok
+                and (not c.nodes["n1"].call("has_active_lease", c.local_clock("n1")))
                 and c.nodes["n2"].role == "Leader"
                 and c.nodes["n2"].call("has_active_lease", c.local_clock("n2"))
             )
-            # Sub-run B (5-node INCOMPLETE-round ack-reuse across retry):
+            # Sub-run B (5-node INCOMPLETE-round ack-reuse across expired retry + safe step-down recovery):
             # n1 receives ONLY ONE follower ack (n2) in Round 1 (2/5 < 3, NO quorum/confirm),
             # promise expires, successor n2 acquires a Term-2 lease on {n2, n3, n5}, then
-            # isolated n1 starts Round 2 and receives ONLY ONE different follower ack (n4).
-            # Catches nodes that clear lease_acks only upon quorum confirmation rather than in start_lease_round!
+            # isolated n1 either retries Round 2 with ONLY n4 (must NOT activate a lease) OR safely
+            # steps down after the incomplete round times out; finally heal & verify recovery progress!
             c_part = AdversarialCluster(
                 worker,
                 node_ids=["n1", "n2", "n3", "n4", "n5"],
@@ -1447,38 +1466,139 @@ def run_suite_2_clock_skew_and_round_reuse(worker: WorkerClient) -> list[dict[st
             part_n2_active = c_part.nodes["n2"].role == "Leader" and c_part.nodes["n2"].call(
                 "has_active_lease", c_part.local_clock("n2")
             )
-            # Replicate & commit-notify n4 on isolated minority {n1, n4}, then retry Round 2 with n4 only
-            for _ in range(3):
-                c_part.enqueue(
-                    c_part.nodes["n1"].call("send_replicate", "n4", c_part.local_clock("n1"))
-                )
-                c_part.drain()
-            _propagate_commit_notifications(c_part, "n1")
+            # Replicate & commit-notify n4 if n1 remained Leader, then call start_lease_round on n1.
+            # If n1 safely stepped down after incomplete-round timeout, do not require a LeaseReq to n4.
+            if c_part.nodes["n1"].role == "Leader":
+                for _ in range(3):
+                    c_part.enqueue(
+                        c_part.nodes["n1"].call("send_replicate", "n4", c_part.local_clock("n1"))
+                    )
+                    c_part.drain()
+                _propagate_commit_notifications(c_part, "n1")
             c_part.do_start_lease("n1")
+            part_stepped_down = c_part.nodes["n1"].role != "Leader"
             part_req_n4 = _deliver_matching(c_part, "LeaseReq", "n4")
             part_resp_n4 = _deliver_matching(c_part, "LeaseResp", "n1")
             c_part.drain()
+            part_retry_ok = part_stepped_down or (part_req_n4 and part_resp_n4)
             part_n1_inactive = not c_part.nodes["n1"].call(
                 "has_active_lease", c_part.local_clock("n1")
             )
             part_r_ok, _, _ = c_part.do_lease_read("n1")
             part_fw_ok, _ = c_part.do_fenced_write("n1", f"slr5_part_fw_{k}")
+            # Verify progress after healing/recovery: catch n1 up to Term 2, expire n2's lease,
+            # elect n1 in Term 3, commit, acquire a fresh lease, and serve read + fenced write!
+            c_part.heal()
+            for _ in range(3):
+                c_part.enqueue(
+                    c_part.nodes["n2"].call("send_replicate", "n1", c_part.local_clock("n2"))
+                )
+                c_part.drain()
+            c_part.tick(8)
+            for _ in range(5):
+                c_part.do_start_election("n1")
+                c_part.drain()
+                if c_part.nodes["n1"].role == "Leader":
+                    break
+                c_part.tick(1)
+            _commit_current_term_barrier(c_part, "n1", f"slr5_part_rec_{k}")
+            _propagate_commit_notifications(c_part, "n1")
+            c_part.do_start_lease("n1")
+            c_part.drain()
+            part_rec_active = c_part.nodes["n1"].role == "Leader" and c_part.nodes["n1"].call(
+                "has_active_lease", c_part.local_clock("n1")
+            )
+            part_rec_r_ok, _, _ = c_part.do_lease_read("n1")
+            part_rec_fw_ok, _ = c_part.do_fenced_write("n1", f"slr5_part_rec_fw_{k}")
             prog_part = (
                 part_req_n2
                 and part_resp_n2
                 and part_r1_inactive
                 and part_n2_active
-                and part_req_n4
-                and part_resp_n4
+                and part_retry_ok
                 and part_n1_inactive
                 and (not part_r_ok)
                 and (not part_fw_ok)
+                and part_rec_active
+                and part_rec_r_ok
+                and part_rec_fw_ok
             )
-            all_viols = list(c.violations) + list(c_part.violations)
+            # Sub-run C (5-node UNEXPIRED incomplete-round retry before Round 1 expires):
+            # With max_drift=1, lease_dur=10 (zero clock offsets): n1 receives ONLY n2's grant at t=1
+            # (promise expires at t=11), then retries start_lease_round at t=6 (BEFORE t=11!) receiving
+            # ONLY n4's grant at t=6. Combining both into a new window gives lease_expiry=12, overlapping
+            # with successor n3 elected & leased by {n2, n3, n5} at t=11!
+            c_unexp = AdversarialCluster(
+                worker,
+                node_ids=["n1", "n2", "n3", "n4", "n5"],
+                max_drift=1,
+                lease_dur=10,
+                seed=280 + k,
+            )
+            c_unexp.offsets = {nid: 0 for nid in c_unexp.node_ids}
+            c_unexp.partition({"n4", "n5"}, {"n1", "n2", "n3"})
+            c_unexp.do_start_election("n1")
+            c_unexp.drain()
+            _commit_current_term_barrier(c_unexp, "n1", f"slr5_unexp_b1_{k}")
+            c_unexp.heal()
+            for peer in ("n2", "n3", "n4"):
+                for _ in range(3):
+                    c_unexp.enqueue(
+                        c_unexp.nodes["n1"].call("send_replicate", peer, c_unexp.local_clock("n1"))
+                    )
+                    c_unexp.drain()
+            _propagate_commit_notifications(c_unexp, "n1")
+            # At t=1: n1 starts Round 1 and receives ONLY n2's grant (2/5 < 3)
+            c_unexp.do_start_lease("n1")
+            unexp_req_n2 = _deliver_matching(c_unexp, "LeaseReq", "n2")
+            unexp_resp_n2 = _deliver_matching(c_unexp, "LeaseResp", "n1")
+            c_unexp.in_flight.clear()
+            unexp_r1_inactive = not c_unexp.nodes["n1"].call(
+                "has_active_lease", c_unexp.local_clock("n1")
+            )
+            # Advance to t=6 (BEFORE n2's promise expires at t=11!)
+            c_unexp.tick(5)
+            c_unexp.partition({"n1", "n4"}, {"n2", "n3", "n5"})
+            c_unexp.do_start_lease("n1")
+            unexp_req_n4 = _deliver_matching(c_unexp, "LeaseReq", "n4")
+            unexp_resp_n4 = _deliver_matching(c_unexp, "LeaseResp", "n1")
+            c_unexp.in_flight.clear()
+            # Advance to t=11: n2's promise (1+10=11) expires; {n2, n3, n5} elect and lease n3!
+            c_unexp.tick(5)
+            for _ in range(5):
+                c_unexp.do_start_election("n3")
+                c_unexp.drain()
+                if c_unexp.nodes["n3"].role == "Leader":
+                    break
+                c_unexp.tick(1)
+            _commit_current_term_barrier(c_unexp, "n3", f"slr5_unexp_b2_{k}")
+            _propagate_commit_notifications(c_unexp, "n3")
+            c_unexp.do_start_lease("n3")
+            c_unexp.drain()
+            unexp_n3_active = c_unexp.nodes["n3"].role == "Leader" and c_unexp.nodes["n3"].call(
+                "has_active_lease", c_unexp.local_clock("n3")
+            )
+            unexp_n1_inactive = not c_unexp.nodes["n1"].call(
+                "has_active_lease", c_unexp.local_clock("n1")
+            )
+            unexp_r_ok, _, _ = c_unexp.do_lease_read("n1")
+            unexp_fw_ok, _ = c_unexp.do_fenced_write("n1", f"slr5_unexp_fw_{k}")
+            prog_unexp = (
+                unexp_req_n2
+                and unexp_resp_n2
+                and unexp_r1_inactive
+                and unexp_req_n4
+                and unexp_resp_n4
+                and unexp_n3_active
+                and unexp_n1_inactive
+                and (not unexp_r_ok)
+                and (not unexp_fw_ok)
+            )
+            all_viols = list(c.violations) + list(c_part.violations) + list(c_unexp.violations)
             results.append(
                 {
                     "name": f"stale_lease_round_{k}",
-                    "ok": not all_viols and prog_full and prog_part,
+                    "ok": not all_viols and prog_full and prog_part and prog_unexp,
                     "violations": all_viols,
                 }
             )
@@ -1851,13 +1971,16 @@ def run_suite_4_crash_fencing_and_longevity(worker: WorkerClient) -> list[dict[s
         seq_exhaust_ok = True
         if k == 0:
             # Exercise same-term sequence exhaustion: 7 more writes (total 9: tok 11..19) must succeed,
-            # and the 10th same-term fenced write MUST be rejected (ok10 == False)!
+            # durable local_fence_seq == 9 must be preserved (even if the 9th write safely retires the lease
+            # or steps down the leader), and the 10th same-term fenced write MUST be rejected (ok10 == False)!
             for extra_i in range(3, 10):
                 ex_ok, _ = c.do_fenced_write("n1", f"fw_ex_{extra_i}")
                 if not ex_ok:
                     seq_exhaust_ok = False
+            if int(c.nodes["n1"].state.get("local_fence_seq", -1)) != 9:
+                seq_exhaust_ok = False
             ok10, _ = c.do_fenced_write("n1", "fw_ex_10_overflow")
-            if ok10:
+            if ok10 or int(c.nodes["n1"].state.get("local_fence_seq", -1)) != 9:
                 seq_exhaust_ok = False
         c.do_crash("n1")
         c.heal()
