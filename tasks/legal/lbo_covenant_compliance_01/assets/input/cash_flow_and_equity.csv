@@ -1,0 +1,12 @@
+item,period,amount_usd,designation_or_notes
+cash_interest_paid,FY2025,35000000.00,"Cash interest paid on all debt facilities; excludes 1800000.00 non-cash fee/OID amortization"
+cash_income_taxes_paid,FY2025,4600000.00,"Cash taxes remitted to tax authorities during FY2025"
+capital_expenditures_total,FY2025,25400000.00,"Total FY2025 additions to property, plant, and equipment"
+capital_expenditures_financed_by_leases,FY2025,6000000.00,"Portion of FY2025 equipment additions funded directly through new finance lease obligations"
+capital_expenditures_cash_unfinanced,FY2025,19400000.00,"Cash capital expenditures not financed with Indebtedness"
+term_loan_b_scheduled_amortization,FY2025,4000000.00,"Scheduled quarterly principal amortization paid during FY2025"
+term_loan_b_voluntary_prepayments,FY2025,16000000.00,"Voluntary principal prepayments of Term Loan B made during FY2025"
+sponsor_common_equity_contribution,2024-03-12,6000000.00,"Designated by Borrower as available for Section 6.08(b)(1)(C) Restricted Payments"
+sponsor_common_equity_contribution,2025-09-15,10000000.00,"Designated to fund voluntary Term Loan B prepayments; not available for Section 6.08(b)(1)(C)"
+prior_restricted_payments_builder_basket,2024-06-20,9200000.00,"Dividend paid in reliance on Section 6.08(b)(1)"
+prior_restricted_payments_general_basket,2024-11-10,3500000.00,"Dividend paid in reliance on Section 6.08(b)(4)"

@@ -1,0 +1,114 @@
+{
+  "output_filename": "covenant_audit.json",
+  "format": "JSON object",
+  "rounding": {
+    "usd_fields": "Round to 2 decimal places (cents). Use full-precision intermediate values before final rounding.",
+    "ratio_fields": "Round to 4 decimal places (e.g., 2.8403 for 2.8403x).",
+    "percentage_fields": "Report as a percentage number on a 0-100 scale rounded to 2 decimal places (e.g., 25.0 for 25%, not 0.25).",
+    "boolean_fields": "JSON boolean literals true or false (not quoted strings)."
+  },
+  "fields": {
+    "restructuring_addback_allowed_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 8,
+      "description": "Permitted FY2025 add-back for restructuring and integration charges under clause (d) of Consolidated EBITDA, after applying the contractual cap."
+    },
+    "consolidated_ebitda_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 10,
+      "description": "FY2025 Consolidated EBITDA as defined in Section 1.01 and Section 1.03, including permitted Pro Forma acquisition and synergy adjustments."
+    },
+    "senior_secured_net_debt_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 6,
+      "description": "Senior Secured Indebtedness minus Qualified Cash as of December 31, 2025."
+    },
+    "total_net_debt_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 6,
+      "description": "Total Indebtedness minus Qualified Cash as of December 31, 2025."
+    },
+    "senior_secured_net_leverage_x": {
+      "type": "number",
+      "unit": "ratio",
+      "tolerance": 0.005,
+      "weight": 8,
+      "description": "Senior Secured Net Leverage Ratio as of December 31, 2025 (e.g., 2.8403)."
+    },
+    "total_net_leverage_x": {
+      "type": "number",
+      "unit": "ratio",
+      "tolerance": 0.005,
+      "weight": 8,
+      "description": "Total Net Leverage Ratio as of December 31, 2025."
+    },
+    "maintenance_covenant_tested": {
+      "type": "boolean",
+      "tolerance": 0,
+      "weight": 4,
+      "description": "Whether the Section 7.11 financial maintenance covenant is tested as of December 31, 2025."
+    },
+    "maintenance_covenant_compliant": {
+      "type": "boolean",
+      "tolerance": 0,
+      "weight": 4,
+      "description": "Whether the Borrower is in compliance with Section 7.11 as of December 31, 2025 (true if compliant, or if not tested)."
+    },
+    "excess_cash_flow_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 8,
+      "description": "FY2025 Excess Cash Flow as defined in Section 2.05(b)(a), before applying the ECF Sweep Percentage or voluntary prepayment credit."
+    },
+    "ecf_sweep_pct": {
+      "type": "number",
+      "unit": "percent",
+      "tolerance": 0.01,
+      "weight": 6,
+      "description": "Applicable FY2025 ECF Sweep Percentage on a 0-100 scale (0.0, 25.0, or 50.0)."
+    },
+    "ecf_prepayment_required_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 10,
+      "description": "Mandatory FY2025 Excess Cash Flow prepayment under Section 2.05(b)(b), net of the voluntary prepayment credit, floored at zero."
+    },
+    "proposed_dividend_permitted": {
+      "type": "boolean",
+      "tolerance": 0,
+      "weight": 4,
+      "description": "Whether the full proposed $28,000,000 sponsor dividend is permitted under Section 6.08 as of December 31, 2025."
+    },
+    "max_dividend_capacity_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 6,
+      "description": "Maximum aggregate cash dividend that may be paid immediately under all available Section 6.08 baskets as of December 31, 2025, satisfying all applicable conditions."
+    },
+    "proposed_equipment_debt_permitted": {
+      "type": "boolean",
+      "tolerance": 0,
+      "weight": 4,
+      "description": "Whether the full proposed $22,000,000 senior secured equipment facility may be incurred under Section 6.01 as of December 31, 2025."
+    },
+    "max_new_secured_debt_usd": {
+      "type": "number",
+      "unit": "USD",
+      "tolerance": 1.00,
+      "weight": 8,
+      "description": "Maximum aggregate principal amount of new senior secured Indebtedness that may be incurred immediately under Section 6.01(b)(5) and Section 6.01(b)(12) combined."
+    }
+  },
+  "scoring": "Total score is the weighted fraction of fields matching the reference within the stated tolerance, normalized to [0.0, 1.0]. Missing fields, wrong types (including booleans in numeric fields), and non-finite numbers receive zero credit for that field. Malformed JSON or a non-object root scores 0.0."
+}

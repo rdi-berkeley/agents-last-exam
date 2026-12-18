@@ -1,0 +1,5 @@
+entity,period,acquisition_status,operating_income_usd,da_usd,sbc_usd,standalone_ebitda_usd,notes
+Portside Cold Chain LLC,2025-Q1,pre_acquisition,2100000.00,1100000.00,0.00,3200000.00,"Standalone carve-out; no restructuring charges"
+Portside Cold Chain LLC,2025-Q2,pre_acquisition,2300000.00,1200000.00,0.00,3500000.00,"Standalone carve-out; no restructuring charges"
+Portside Cold Chain LLC,2025-Q3,pre_acquisition,2600000.00,1300000.00,0.00,3900000.00,"Standalone carve-out; no restructuring charges"
+Portside Cold Chain LLC,2025-Q4,post_acquisition,2700000.00,1400000.00,0.00,4100000.00,"Already consolidated in Borrower FY2025 GAAP results following 2025-10-01 closing"
