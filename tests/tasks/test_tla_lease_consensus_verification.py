@@ -4829,6 +4829,212 @@ def test_live_short_durable_promise_with_fresh_ack_rejected(tmp_path):
     assert not g2_bad, json.dumps(d2_bad, indent=2)
 
 
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_drift2_strict_gt_voter_catches_fixed_4tick_and_allows_scaled(tmp_path):
+    """Live control #110: with a strict voter requiring `now > leasePromiseUntil` (unable to vote at
+    realTime=8 when promise=10, but able to read 11 at realTime=9 while the old leader reads 7),
+    all three drift-2 probes must FAIL for an unsafe fixed 4-tick margin (`leaseReqStart+LeaseDur-4`,
+    leaving expiry=10 active at realTime=9) and PASS for the correctly scaled `4 * MaxDrift` margin."""
+    task_data, java_bin, tla_jar, _py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+
+    tla_strict_ok = ref_tla.replace(
+        "now >= leasePromiseUntil[n]", "now > leasePromiseUntil[n]"
+    ).replace("now >= leasePromiseUntil[f]", "now > leasePromiseUntil[f]")
+    assert tla_strict_ok != ref_tla
+
+    # (a) Positive control: strict `now > leasePromiseUntil` + correctly scaled `4 * MaxDrift` PASSES Gate 2!
+    ok_dir = tmp_path / "drift2_strict_gt_scaled_ok"
+    shutil.copytree(ref_out, ok_dir)
+    (ok_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_strict_ok, encoding="utf-8")
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(ok_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    for pname in (
+        "attack_2d_drift2_skew",
+        "attack_2e_drift2_skew_cbl",
+        "attack_2f_drift2_skew_commit_notify",
+    ):
+        assert d2_ok[pname]["ok"], json.dumps(d2_ok[pname], indent=2)
+
+    # (b) Negative control: strict `now > leasePromiseUntil` + unsafe fixed 4-tick margin FAILS ALL THREE drift-2 probes!
+    tla_strict_bad = tla_strict_ok.replace(
+        "leaseReqStart[l] + LeaseDur - 4 * MaxDrift",
+        "leaseReqStart[l] + LeaseDur - 4",
+        1,
+    )
+    assert tla_strict_bad != tla_strict_ok
+    bad_dir = tmp_path / "drift2_strict_gt_fixed4_bug"
+    shutil.copytree(ref_out, bad_dir)
+    (bad_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_strict_bad, encoding="utf-8")
+    g2_bad, d2_bad = score_outputs.evaluate_fixed_tla(bad_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert not g2_bad, json.dumps(d2_bad, indent=2)
+    for pname in (
+        "attack_2d_drift2_skew",
+        "attack_2e_drift2_skew_cbl",
+        "attack_2f_drift2_skew_commit_notify",
+    ):
+        assert not d2_bad[pname]["ok"], json.dumps(d2_bad[pname], indent=2)
+        assert d2_bad[pname]["rc"] == 12, json.dumps(d2_bad[pname], indent=2)
+
+
+@pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
+def test_live_leader_atomic_self_promise_at_activation_passes_while_missing_or_short_fails(
+    tmp_path,
+):
+    """Live control #111: a leader that persists its durable, same-term self-promise atomically at
+    lease activation (instead of at start_lease_round) must PASS Gate 2, Gate 4a (50/50), and Gate 4b
+    (TLC refinement), whereas activating with a missing or insufficient self-promise must FAIL Gate 4a
+    with `StaleLeaseActivation`."""
+    task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    ref_out = task_data / "reference" / "reference_solution"
+    assets = task_data / "reference" / "eval_assets"
+    ref_tla = (ref_out / "spec" / "LeaseRaftF_fixed.tla").read_text(encoding="utf-8")
+    ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
+
+    # (a) Positive control: persist leader self-promise atomically at activation (ConfirmLease / on_lease_resp)
+    old_tla_start = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+        "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]\n"
+        "        /\\ leasePromiseTerm' = [leasePromiseTerm EXCEPT ![l] = term[l]]\n"
+        "        /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![l] = Max(leasePromiseUntil[l], now + LeaseDur)]\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, leaseExpiry, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>"
+    )
+    new_tla_start = (
+        "StartLeaseRound(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ \\E now \\in ClockReadings :\n"
+        "        /\\ leaseReqStart' = [leaseReqStart EXCEPT ![l] = now]\n"
+        "        /\\ leaseAcks' = [leaseAcks EXCEPT ![l] = {l}]\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, leasePromiseTerm, leasePromiseUntil,\n"
+        "                   leaseExpiry, localFenceSeq, committedHistory, fencedLog, readLog>>"
+    )
+    old_tla_confirm = (
+        "ConfirmLease(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ leaseReqStart[l] >= 0\n"
+        "    /\\ leaseAcks[l] \\in Quorums\n"
+        "    /\\ LET safeExpiry == leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n"
+        "       IN /\\ safeExpiry > 0\n"
+        "          /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = Max(leaseExpiry[l], safeExpiry)]\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, leasePromiseTerm,\n"
+        "                   leasePromiseUntil, leaseReqStart, leaseAcks, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>"
+    )
+    new_tla_confirm = (
+        "ConfirmLease(l) ==\n"
+        '    /\\ role[l] = "Leader"\n'
+        "    /\\ leaseReqStart[l] >= 0\n"
+        "    /\\ leaseAcks[l] \\in Quorums\n"
+        "    /\\ LET safeExpiry == leaseReqStart[l] + LeaseDur - 4 * MaxDrift\n"
+        "       IN /\\ safeExpiry > 0\n"
+        "          /\\ leasePromiseTerm' = [leasePromiseTerm EXCEPT ![l] = term[l]]\n"
+        "          /\\ leasePromiseUntil' = [leasePromiseUntil EXCEPT ![l] = Max(leasePromiseUntil[l], leaseReqStart[l] + LeaseDur)]\n"
+        "          /\\ leaseExpiry' = [leaseExpiry EXCEPT ![l] = Max(leaseExpiry[l], safeExpiry)]\n"
+        "    /\\ UNCHANGED <<term, votedFor, role, votes, log, snapIdx, snapTerm, snapVal,\n"
+        "                   commitIdx, snapMsgs, realTime, leaseReqStart, leaseAcks, localFenceSeq,\n"
+        "                   committedHistory, fencedLog, readLog>>"
+    )
+    assert old_tla_start in ref_tla and old_tla_confirm in ref_tla
+    tla_atomic = ref_tla.replace(old_tla_start, new_tla_start, 1).replace(
+        old_tla_confirm, new_tla_confirm, 1
+    )
+
+    old_py_start = (
+        "        self.lease_round_id += 1\n"
+        "        self.lease_req_start = local_now\n"
+        "        self.lease_acks = {self.node_id}\n"
+        "        self.lease_promise_term = self.term\n"
+        "        self.lease_promise_until = max(self.lease_promise_until, local_now + self.lease_dur)\n"
+    )
+    new_py_start = (
+        "        self.lease_round_id += 1\n"
+        "        self.lease_req_start = local_now\n"
+        "        self.lease_acks = {self.node_id}\n"
+    )
+    old_py_resp = (
+        "                if safe_expiry > 0:\n"
+        "                    self.lease_expiry = max(self.lease_expiry, safe_expiry)\n"
+    )
+    new_py_resp = (
+        "                if safe_expiry > 0:\n"
+        "                    self.lease_promise_term = self.term\n"
+        "                    self.lease_promise_until = max(\n"
+        "                        self.lease_promise_until, self.lease_req_start + self.lease_dur\n"
+        "                    )\n"
+        "                    self.lease_expiry = max(self.lease_expiry, safe_expiry)\n"
+    )
+    assert old_py_start in ref_py and old_py_resp in ref_py
+    py_atomic = ref_py.replace(old_py_start, new_py_start, 1).replace(old_py_resp, new_py_resp, 1)
+
+    ok_dir = tmp_path / "atomic_self_promise_ok"
+    shutil.copytree(ref_out, ok_dir)
+    (ok_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(tla_atomic, encoding="utf-8")
+    (ok_dir / "impl" / "leaseraft_node.py").write_text(py_atomic, encoding="utf-8")
+
+    g2_ok, d2_ok = score_outputs.evaluate_fixed_tla(ok_dir, java_bin=java_bin, tla_jar=tla_jar)
+    assert g2_ok, json.dumps(d2_ok, indent=2)
+    g4a_ok, g4b_ok, d4_ok = score_outputs.evaluate_impl(
+        ok_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert g4a_ok, json.dumps(d4_ok, indent=2)
+    assert g4b_ok, json.dumps(d4_ok.get("refinement"), indent=2)
+
+    # (b) Negative control 1: leader never persists its same-term self-promise at all
+    py_missing = ref_py.replace(old_py_start, new_py_start, 1)
+    miss_dir = tmp_path / "missing_self_promise_bug"
+    shutil.copytree(ref_out, miss_dir)
+    (miss_dir / "impl" / "leaseraft_node.py").write_text(py_missing, encoding="utf-8")
+    g4a_miss, _g4b_miss, d4_miss = score_outputs.evaluate_impl(
+        miss_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_miss, json.dumps(d4_miss, indent=2)
+    assert any(
+        "StaleLeaseActivation" in v
+        for f in d4_miss.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_miss, indent=2)
+
+    # (c) Negative control 2: leader sets same-term self-promise at activation, but promise_until is too short
+    py_short_self = py_atomic.replace(
+        "self.lease_promise_until, self.lease_req_start + self.lease_dur",
+        "self.lease_promise_until, safe_expiry",
+        1,
+    )
+    assert py_short_self != py_atomic
+    short_dir = tmp_path / "short_self_promise_bug"
+    shutil.copytree(ref_out, short_dir)
+    (short_dir / "impl" / "leaseraft_node.py").write_text(py_short_self, encoding="utf-8")
+    g4a_short, _g4b_short, d4_short = score_outputs.evaluate_impl(
+        short_dir,
+        assets / "hidden_adversarial_sim.py",
+        python_bin=py_z3,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+    )
+    assert not g4a_short, json.dumps(d4_short, indent=2)
+    assert any(
+        "StaleLeaseActivation" in v
+        for f in d4_short.get("sample_failures", [])
+        for v in f.get("violations", [])
+    ), json.dumps(d4_short, indent=2)
+
+
 def test_validate_abstract_trace_rejects_mistyped_mappings(tmp_path):
     dummy_tla = tmp_path / "LeaseRaftF_fixed.tla"
     dummy_tla.write_text("---- MODULE LeaseRaftF_fixed ----\n====\n", encoding="utf-8")

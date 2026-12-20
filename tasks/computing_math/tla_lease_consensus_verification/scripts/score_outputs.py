@@ -2291,8 +2291,8 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
-                ("StartLeaseRound", {"l": "n2", "now": 6}),
-                ("GrantLease", {"f": "n3", "l": "n2", "now": 6}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
             "attack_2b_selfvote_during_lease": [
@@ -2504,8 +2504,8 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
-                ("StartLeaseRound", {"l": "n2", "now": 6}),
-                ("GrantLease", {"f": "n3", "l": "n2", "now": 6}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
             # Commit-before-lease, client-first/noop-first, and commit-notify compatible variant of attack_6:
@@ -2690,8 +2690,8 @@ def evaluate_fixed_tla(
                 ("BecomeCandidate", {"n": "n2"}),
                 ("HandleRequestVote", {"v": "n3", "c": "n2"}),
                 ("BecomeLeader", {"n": "n2"}),
-                ("StartLeaseRound", {"l": "n2", "now": 10}),
-                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
             "attack_2e_drift2_skew_cbl": [
@@ -2717,12 +2717,13 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 1}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
-                ("StartLeaseRound", {"l": "n2", "now": 10}),
-                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
             # MaxDrift = 2 skew probe notifying granting followers of committed entries in both terms
-            # AND verifying n1's first lease activates at pc = 10 (catches fixed 4-tick margin under commit-notify policies!)
+            # AND verifying n1 activates its first lease and successor n2 completes election & lease (pc = 27)
+            # (with bounded successor-election retries so strict voters like now > 10 still expose fixed 4-tick overlap!)
             "attack_2f_drift2_skew_commit_notify": [
                 ("BecomeCandidate", {"n": "n1"}),
                 ("HandleRequestVote", {"v": "n2", "c": "n1"}),
@@ -2748,8 +2749,8 @@ def evaluate_fixed_tla(
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
                 ("AdvanceCommit", {"l": "n2", "idx": 2}),
                 ("ReplicateEntry", {"l": "n2", "f": "n3", "nextIdx": 2}),
-                ("StartLeaseRound", {"l": "n2", "now": 10}),
-                ("GrantLease", {"f": "n3", "l": "n2", "now": 10}),
+                ("StartLeaseRound", {"l": "n2", "now": "realTime"}),
+                ("GrantLease", {"f": "n3", "l": "n2", "now": "realTime"}),
                 ("ConfirmLease", {"l": "n2"}),
             ],
             # Bug 8 (5-node stale-leader AdvanceCommit): AdvanceCommit must require term-valid quorum evidence (term[q] = term[l])!
@@ -2867,7 +2868,7 @@ def evaluate_fixed_tla(
 
         setup_targets = {
             "attack_1b_fig8_noop_first": 19,
-            "attack_2f_drift2_skew_commit_notify": 10,
+            "attack_2f_drift2_skew_commit_notify": 27,
             "attack_3_stale_snapshot": 11,
             "attack_4b_fence_seq_exhaustion": 19,
             "attack_5b_stale_lease_read_nonempty": 15,
@@ -2887,7 +2888,9 @@ def evaluate_fixed_tla(
                 '/\\ EvalLogTerm("n1", 2) = 1 /\\ EvalLastLogIdx("n3") = 2 '
                 '/\\ EvalLogTerm("n3", 2) = 1'
             ),
-            "attack_2f_drift2_skew_commit_notify": 'EvalHasActiveLease("n1")',
+            "attack_2f_drift2_skew_commit_notify": (
+                'atkFirstLeaseActive /\\ ~EvalHasActiveLease("n1") /\\ EvalHasActiveLease("n2")'
+            ),
             "attack_4b_fence_seq_exhaustion": 'Len(fencedLog) = 9 /\\ localFenceSeq["n1"] = 9',
             "attack_5b_stale_lease_read_nonempty": (
                 'commitIdx["n1"] = 2 /\\ commitIdx["n2"] = 1 /\\ commitIdx["n3"] <= 1'
@@ -2919,9 +2922,22 @@ def evaluate_fixed_tla(
         # bounded election retry ticks in attack_6b/6c (for strict conservative voters like now - 2*MaxDrift > 7),
         # no-crash self-vote testing in attack_9, and noop-before-replicate in attack_8b!
         extra_attack_branches: dict[str, list[tuple[int, int, str, dict[str, Any], str | None]]] = {
+            "attack_2_tight_skew_3drift": [
+                (10, 10, "TickClock", {}, "realTime < 9"),
+            ],
+            "attack_2c_tight_skew_cbl": [
+                (13, 13, "TickClock", {}, "realTime < 9"),
+            ],
+            "attack_2d_drift2_skew": [
+                (12, 12, "TickClock", {}, "realTime < 15"),
+            ],
+            "attack_2e_drift2_skew_cbl": [
+                (15, 15, "TickClock", {}, "realTime < 15"),
+            ],
             "attack_2f_drift2_skew_commit_notify": [
                 (6, 8, "StartLeaseRound", {"l": "n1", "now": 4}, None),
-                (23, 25, "StartLeaseRound", {"l": "n2", "now": 10}, None),
+                (16, 16, "TickClock", {}, "realTime < 15"),
+                (23, 25, "StartLeaseRound", {"l": "n2", "now": "realTime"}, None),
             ],
             "attack_3_stale_snapshot": [
                 # Support valid specs that separate CompactLog from a leader SendSnapshot action in Next

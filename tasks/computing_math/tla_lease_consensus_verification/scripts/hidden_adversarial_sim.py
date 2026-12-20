@@ -419,7 +419,12 @@ class AdversarialCluster:
                         f"{len(grants)}/{self._quorum_size} current-round grants {sorted(grants)}"
                     )
                 else:
-                    grant_promises = self._round_grant_promises.get(nid, {})
+                    grant_promises = dict(self._round_grant_promises.get(nid, {}))
+                    if nid in grants:
+                        if int(n.state.get("lease_promise_term", 0)) == cur_t:
+                            grant_promises[nid] = int(n.state.get("lease_promise_until", 0))
+                        else:
+                            grant_promises.pop(nid, None)
                     backed = sorted(
                         (grant_promises[g] for g in grants if g in grant_promises),
                         reverse=True,
@@ -463,12 +468,9 @@ class AdversarialCluster:
         n = self.nodes[src_nid]
         self._parent_lease_round[src_nid] = self._parent_lease_round.get(src_nid, 0) + 1
         self._round_grants[src_nid] = {src_nid} if n.role == "Leader" else set()
-        if n.role == "Leader" and int(n.state.get("lease_promise_term", 0)) == n.term:
-            self._round_grant_promises[src_nid] = {
-                src_nid: int(n.state.get("lease_promise_until", 0))
-            }
-        else:
-            self._round_grant_promises[src_nid] = {}
+        # Remote voter durable promises are recorded at grant time; the leader's own
+        # durable same-term self-promise is checked directly at activation in check_invariants.
+        self._round_grant_promises[src_nid] = {}
         self._round_term[src_nid] = n.term
         self._round_req_start[src_nid] = cur_req_start
         self._round_cand_id[src_nid] = cur_rid
@@ -508,14 +510,7 @@ class AdversarialCluster:
                 and cur_rid is not None
                 and cur_rid == self._round_cand_id.get(src_nid)
             )
-            if is_retransmission:
-                if int(n.state.get("lease_promise_term", 0)) == n.term:
-                    cur_pu = int(n.state.get("lease_promise_until", 0))
-                    prev_pu = self._round_grant_promises.setdefault(src_nid, {}).get(src_nid)
-                    self._round_grant_promises[src_nid][src_nid] = (
-                        cur_pu if prev_pu is None else max(prev_pu, cur_pu)
-                    )
-            else:
+            if not is_retransmission:
                 self._begin_parent_lease_round(src_nid, cur_req_start, cur_rid)
         cur_round = self._parent_lease_round.get(src_nid, 0)
         for m in raw_list:
