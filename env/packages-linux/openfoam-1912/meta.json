@@ -1,0 +1,6 @@
+{
+  "description": "OpenFOAM 1912 (apt openfoam + libopenfoam 1912.200626-1), binaries wrapped under /usr/local/bin",
+  "os": "linux",
+  "apt": "openfoam libopenfoam",
+  "verify": "dpkg-query -W -f='${Version}' openfoam | grep -q '^1912\\.200626-1' && test -x /usr/local/bin/simpleFoam && test -x /usr/local/bin/pimpleFoam && timeout 120 /usr/local/bin/simpleFoam -help >/dev/null 2>&1"
+}

@@ -1,0 +1,6 @@
+{
+  "description": "Gmsh 4.8.4 mesh generator (apt gmsh)",
+  "os": "linux",
+  "apt": "gmsh",
+  "verify": "dpkg-query -W -f='${Version}' gmsh | grep -q '^4\\.8\\.4' && (gmsh --version 2>&1 | grep -q '^4\\.8\\.4')"
+}
