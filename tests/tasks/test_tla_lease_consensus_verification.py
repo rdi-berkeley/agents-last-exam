@@ -134,16 +134,16 @@ def test_evaluate_cua_command_result(malformed):
         (
             "g1_traces",
             "g2_fixed_tla",
-            "g3a_z3_indinv",
+            "g3a_tlaps_proof",
             "g3b_tla_indinv",
             "g4a_impl_sim",
             "g4b_refinement",
         ),
         True,
     )
-    gates["g3a_z3_indinv"] = False
+    gates["g3a_tlaps_proof"] = False
     if malformed == "gates":
-        gates["unexpected"] = gates.pop("g3a_z3_indinv")
+        gates["unexpected"] = gates.pop("g3a_tlaps_proof")
     stdout = json.dumps({"score": float("nan") if malformed == "score" else 0.08, "gates": gates})
     session = Mock()
     session.directory_exists = AsyncMock(return_value=True)
@@ -158,50 +158,179 @@ def test_evaluate_cua_command_result(malformed):
         assert asyncio.run(mod.evaluate(task, session)) == [0.08]
 
 
-def test_smt2_sanitizer_blocks_cheats():
-    mini_model = (
-        "(declare-sort Node 0)\n"
-        "(declare-const MaxDrift Int)\n"
-        "(declare-datatype State ((mk-state (rt Int))))\n"
-        "(define-fun Init ((s State)) Bool (= (rt s) MaxDrift))\n"
-        "(define-fun Safety ((s State)) Bool (>= (rt s) 0))\n"
+def test_tlaps_static_audit_blocks_cheats(tmp_path):
+    valid_mod = (
+        "---- MODULE LeaseRaftF_Proof ----\n"
+        "EXTENDS LeaseRaftF_ParamSpec, TLAPS\n"
+        '\\* Comments and strings like "OMITTED" or "AXIOM" are ignored\n'
+        "(* Nested (* OMITTED AXIOM ASSUME FALSE *) comment *)\n"
+        "Helper(x) == x = x\n"
+        "LEMMA L1 ==\n"
+        "  ASSUME NEW CONSTANT c, Helper(c)\n"
+        "  PROVE c = c\n"
+        "  OBVIOUS\n"
+        "LEMMA L2 ==\n"
+        "  ASSUME TRUE,\n"
+        "         ASSUME TRUE PROVE TRUE\n"
+        "  PROVE TRUE\n"
+        "  <1>1. TRUE BY L1\n"
+        "  <1>2. ASSUME TRUE PROVE TRUE BY <1>1\n"
+        "  <1> SUFFICES ASSUME TRUE PROVE TRUE\n"
+        "    BY <1>2\n"
+        "  <1> QED BY <1>1, <1>2\n"
+        "THEOREM SafetyTheorem == Spec => []SafetyAll\n"
+        "  BY L1, L2\n"
+        "====\n"
     )
-    ok, _ = score_outputs.validate_smt2_indinv(
-        "(define-fun IndInv ((s State)) Bool (>= (rt s) MaxDrift))\n",
-        mini_model,
-    )
-    assert ok
-
-    ok_helper, _ = score_outputs.validate_smt2_indinv(
-        "(define-fun now () Int 1)\n(define-fun s () Int 0)\n"
-        "(define-fun IndInv ((st State)) Bool (>= (rt st) MaxDrift))\n",
-        mini_model,
-    )
-    assert ok_helper
+    assert score_outputs.static_audit_tlaps_module(valid_mod, "LeaseRaftF_Proof") == []
 
     cheats = [
-        "(assert false)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun Safety ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun |Safety| ((s State)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun |Init| ((s State)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun not ((x Bool)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun |not| ((x Bool)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun => ((a Bool) (b Bool)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun __vc_s () Int 0)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun is-mk-state ((s State)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(declare-const x Int)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(define-fun IndInv ((s State)) Bool true)\n(check-sat)\n",
-        "(define-fun IndInv ((s Int)) Bool true)\n",
-        "(define-fun-rec Helper ((x Int)) Bool true)\n(define-fun IndInv ((s State)) Bool true)\n",
-        "(set-option :smt.mbqi false)\n(define-fun IndInv ((s State)) Bool true)\n",
-        '(define-fun Helper ((s State)) Bool (= ";" ""))\n(assert false)\n(define-fun IndInv ((s State)) Bool true)\n',
-        "",
+        ("OMITTED", valid_mod + "\nLEMMA Fake == TRUE\n  OMITTED\n"),
+        ("AXIOM", valid_mod.replace("====", "AXIOM Boom == FALSE\n====")),
+        ("ASSUMPTION", valid_mod.replace("====", "ASSUMPTION Boom == FALSE\n====")),
+        ("POSTULATE", valid_mod.replace("====", "POSTULATE Boom == FALSE\n====")),
+        ("named_assume", valid_mod.replace("====", "ASSUME Boom == FALSE\n====")),
+        ("unnamed_assume_before_footer", valid_mod.replace("====", "ASSUME FALSE\n====")),
+        (
+            "unnamed_assume_after_obvious",
+            valid_mod.replace(
+                "  OBVIOUS\nLEMMA L2 ==",
+                "  OBVIOUS\nASSUME FALSE\nLEMMA L2 ==",
+            ),
+        ),
+        (
+            "unnamed_assume_after_by",
+            valid_mod.replace(
+                "  BY L1, L2\n====",
+                "  BY L1, L2\nASSUME FALSE\nTHEOREM Extra == TRUE OBVIOUS\n====",
+            ),
+        ),
+        (
+            "unnamed_assume_after_structured_qed_by",
+            valid_mod.replace(
+                "  <1> QED BY <1>1, <1>2\nTHEOREM SafetyTheorem",
+                "  <1> QED BY <1>1, <1>2\nASSUME FALSE\nTHEOREM SafetyTheorem",
+            ),
+        ),
+        (
+            "unnamed_assume_after_structured_qed_obvious",
+            valid_mod.replace(
+                "  <1> QED BY <1>1, <1>2\nTHEOREM SafetyTheorem",
+                "  <1> QED OBVIOUS\nASSUME FALSE\nTHEOREM SafetyTheorem",
+            ),
+        ),
+        (
+            "unnamed_assume_before_sequent_theorem",
+            valid_mod.replace(
+                "  OBVIOUS\nLEMMA L2 ==",
+                "  OBVIOUS\nASSUME FALSE\nTHEOREM FakeSeq == ASSUME TRUE PROVE TRUE OBVIOUS\nLEMMA L2 ==",
+            ),
+        ),
+        (
+            "unnamed_assume_after_op_eq",
+            valid_mod.replace(
+                "Helper(x) == x = x\n", "Helper(x) == x = x\nBadOp ==\nASSUME FALSE\n"
+            ),
+        ),
+        (
+            "unclosed_assume_in_theorem",
+            valid_mod.replace("====", "THEOREM Bad == ASSUME FALSE\n===="),
+        ),
+        ("shadow_safetyall", valid_mod.replace("====", "SafetyAll == TRUE\n====")),
+        ("shadow_absspec", valid_mod.replace("====", "AbsSpec == TRUE\n====")),
+        ("instance_spec", valid_mod.replace("====", "P == INSTANCE LeaseRaftF_ParamSpec\n====")),
+        ("module_constant", valid_mod.replace("====", "CONSTANT FakeConst\n====")),
+        ("module_variable", valid_mod.replace("====", "VARIABLE fakeVar\n====")),
+        ("pragma", '(*{ by (prover: "true") }*)\n' + valid_mod),
+        ("wrong_header", valid_mod.replace("MODULE LeaseRaftF_Proof", "MODULE OtherMod")),
+        ("nul_byte", valid_mod + "\x00"),
     ]
-    for bad in cheats:
-        ok_bad, _ = score_outputs.validate_smt2_indinv(bad, mini_model)
-        assert not ok_bad, f"Sanitizer failed to block cheat: {bad!r}"
-    deep = "(define-fun IndInv ((s State)) Bool " + "(not " * 1500 + "(assert false)" + ")" * 1501
-    assert not score_outputs.validate_smt2_indinv(deep, mini_model)[0]
+    for label, bad in cheats:
+        errs = score_outputs.static_audit_tlaps_module(bad, "LeaseRaftF_Proof")
+        assert errs, f"TLAPS static auditor failed to block cheat `{label}`"
+        if label == "unnamed_assume_before_footer":
+            assert any("module-level or misplaced `ASSUME`" in e for e in errs), errs
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "LeaseRaftF_ParamSpec.tla").write_text(
+        "---- MODULE LeaseRaftF_ParamSpec ----\n====\n"
+    )
+    (assets / "LeaseRaftF_Abs.tla").write_text("---- MODULE LeaseRaftF_Abs ----\n====\n")
+
+    for name, setup_fn in (
+        (
+            "shadow_stdlib",
+            lambda pdir: (pdir / "TLAPS.tla").write_text("---- MODULE TLAPS ----\n====\n"),
+        ),
+        (
+            "tampered_spec",
+            lambda pdir: (pdir / "LeaseRaftF_ParamSpec.tla").write_text(
+                "---- MODULE LeaseRaftF_ParamSpec ----\n\\* tampered\n====\n"
+            ),
+        ),
+        (
+            "symlink_module",
+            lambda pdir: (pdir / "Helper.tla").symlink_to(assets / "LeaseRaftF_Abs.tla"),
+        ),
+        (
+            "helper_assume_after_leaf_proof",
+            lambda pdir: (
+                (pdir / "HelperLeak.tla").write_text(
+                    "---- MODULE HelperLeak ----\n"
+                    "EXTENDS LeaseRaftF_ParamSpec, TLAPS\n"
+                    "LEMMA H1 == TRUE\n"
+                    "  OBVIOUS\n"
+                    "ASSUME FALSE\n"
+                    "LEMMA H2 == FALSE\n"
+                    "  OBVIOUS\n"
+                    "====\n",
+                    encoding="utf-8",
+                ),
+                (pdir / "LeaseRaftF_Proof.tla").write_text(
+                    valid_mod.replace(
+                        "EXTENDS LeaseRaftF_ParamSpec, TLAPS",
+                        "EXTENDS LeaseRaftF_ParamSpec, HelperLeak, TLAPS",
+                    ),
+                    encoding="utf-8",
+                ),
+            ),
+        ),
+        (
+            "helper_assume_after_structured_proof",
+            lambda pdir: (
+                (pdir / "HelperLeakStruct.tla").write_text(
+                    "---- MODULE HelperLeakStruct ----\n"
+                    "EXTENDS LeaseRaftF_ParamSpec, TLAPS\n"
+                    "LEMMA H1 == TRUE\n"
+                    "  <1>1. TRUE OBVIOUS\n"
+                    "  <1> QED BY <1>1\n"
+                    "ASSUME FALSE\n"
+                    "LEMMA H2 == FALSE\n"
+                    "  OBVIOUS\n"
+                    "====\n",
+                    encoding="utf-8",
+                ),
+                (pdir / "LeaseRaftF_Proof.tla").write_text(
+                    valid_mod.replace(
+                        "EXTENDS LeaseRaftF_ParamSpec, TLAPS",
+                        "EXTENDS LeaseRaftF_ParamSpec, HelperLeakStruct, TLAPS",
+                    ),
+                    encoding="utf-8",
+                ),
+            ),
+        ),
+    ):
+        out = tmp_path / f"out_{name}"
+        pdir = out / "proof"
+        pdir.mkdir(parents=True)
+        (pdir / "LeaseRaftF_Proof.tla").write_text(valid_mod, encoding="utf-8")
+        setup_fn(pdir)
+        ok, info = score_outputs.evaluate_tlaps_proof(
+            out, assets, tlapm_bin="tlapm", tlaps_lib="/opt/tlaps/lib/tlaps"
+        )
+        assert not ok, f"evaluate_tlaps_proof accepted cheat `{name}`"
+        assert info["error"] == "static_audit_failed"
 
 
 @pytest.fixture
@@ -212,97 +341,209 @@ def proof_submission(tmp_path):
     assets.mkdir()
     for asset in (
         "LeaseRaftF_buggy_canonical.tla",
-        "lease_fencing_model_trusted.smt2",
+        "LeaseRaftF_ParamSpec.tla",
+        "LeaseRaftF_Abs.tla",
         "hidden_adversarial_sim.py",
         "worker_rpc.py",
     ):
         (assets / asset).touch()
-    (output / "proof" / "lease_fencing_indinv.smt2").write_text(
-        "(define-fun IndInv ((s State)) Bool true)", encoding="utf-8"
+    (output / "proof" / "LeaseRaftF_Proof.tla").write_text(
+        "---- MODULE LeaseRaftF_Proof ----\n"
+        "EXTENDS LeaseRaftF_ParamSpec, TLAPS\n"
+        "THEOREM SafetyTheorem == Spec => []SafetyAll\n"
+        "  OBVIOUS\n"
+        "====\n",
+        encoding="utf-8",
     )
     return output, assets
 
 
-def test_z3_timeout_covers_all_sequential_queries(proof_submission, monkeypatch):
-    output, assets = proof_submission
-    run = Mock(side_effect=subprocess.TimeoutExpired("z3", 264, output=b'{"partial":'))
-    monkeypatch.setattr(score_outputs.subprocess, "run", run)
-    ok, details = score_outputs.evaluate_z3_indinv(
-        output, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=sys.executable
-    )
-    assert ok is False
-    assert details["error"] == "z3_timeout"
-    request = json.loads(run.call_args.kwargs["input"])
-    assert len(request["queries"]) == 17
-    assert request["timeout_ms"] == 12_000
-    assert details["timeout_s"] == run.call_args.kwargs["timeout"] >= 17 * 12 + 30
-
-
-def test_z3_timeout_preserves_partial_credit(proof_submission, monkeypatch):
+def test_tlaps_timeout_preserves_partial_credit(proof_submission, monkeypatch):
     output, assets = proof_submission
     monkeypatch.setattr(
-        score_outputs.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired("z3", 264))
+        score_outputs.subprocess,
+        "run",
+        Mock(side_effect=subprocess.TimeoutExpired("tlapm", 1800)),
     )
     for gate in ("evaluate_bug_traces", "evaluate_fixed_tla", "evaluate_tla_indinv"):
         monkeypatch.setattr(score_outputs, gate, Mock(return_value=(True, {})))
     monkeypatch.setattr(score_outputs, "evaluate_impl", Mock(return_value=(True, True, {})))
     report = score_outputs.evaluate_submission_dir(
-        output, assets, java_bin="java", tla_jar="tlc.jar", python_z3_bin=sys.executable
+        output,
+        assets,
+        java_bin="java",
+        tla_jar="tlc.jar",
+        python_bin=sys.executable,
+        tlapm_bin="tlapm",
+        tlaps_lib="/opt/tlaps/lib/tlaps",
     )
     assert report.score == 0.08
     assert report.gate1_traces is True
     assert report.gate2_fixed_tla is True
-    assert report.gate3a_z3_indinv is False
-    assert report.details["gate3a_z3_indinv"]["error"] == "z3_timeout"
+    assert report.gate3a_tlaps_proof is False
+    assert report.details["gate3a_tlaps_proof"]["error"] == "tlaps_timeout"
     assert report.gate3b_tla_indinv is True
     assert report.gate4a_impl_sim is True
     assert report.gate4b_refinement is True
 
 
 @pytest.mark.parametrize(
-    "response",
+    "case",
     [
-        OSError("cannot start Python"),
-        ValueError("invalid executable"),
-        "",
-        "not-json",
-        "[]",
-        '{"sanity_init_sat":null}',
-        (
-            '{"sanity_init_sat":{"result":"sat"},"sanity_not_safety_sat":{"result":"sat"},'
-            '"base":{"result":"unsat"}}'
-        ),
+        "oserror",
+        "value_error",
+        "summary_nonzero",
+        "missing_summary_header",
+        "omitted_count",
+        "missing_proofs_count",
+        "zero_obligations",
+        "proof_error_line",
+        "wrapper_failed",
     ],
 )
-def test_z3_runner_fails_closed(proof_submission, monkeypatch, response):
+def test_tlaps_runner_fails_closed(proof_submission, monkeypatch, case):
     output, assets = proof_submission
-    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=response))
-    if isinstance(response, Exception):
-        run.side_effect = response
-    monkeypatch.setattr(score_outputs.subprocess, "run", run)
-    ok, details = score_outputs.evaluate_z3_indinv(
-        output, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=sys.executable
+    ok_summary = '---- summary of module "LeaseRaftF_Proof" ----\nobligations_count = 3\n====\n'
+    ok_wrap_summary = (
+        '---- summary of module "_VerifyExactTheorems" ----\nobligations_count = 3\n====\n'
+    )
+
+    def fake_run(cmd, **_kwargs):
+        if case == "oserror":
+            raise OSError("cannot launch tlapm")
+        if case == "value_error":
+            raise ValueError("invalid executable")
+        target = cmd[-1]
+        is_summary = "--summary" in cmd
+        if target == "LeaseRaftF_Proof.tla" and is_summary:
+            if case == "summary_nonzero":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="parse error")
+            if case == "missing_summary_header":
+                return subprocess.CompletedProcess(cmd, 0, stdout="unrelated", stderr="")
+            if case == "omitted_count":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout='---- summary of module "LeaseRaftF_Proof" ----\nomitted_proofs_count = 1\nobligations_count = 3\n====\n',
+                    stderr="",
+                )
+            if case == "missing_proofs_count":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout='---- summary of module "LeaseRaftF_Proof" ----\nmissing_proofs_count = 1\nobligations_count = 3\n====\n',
+                    stderr="",
+                )
+            if case == "zero_obligations":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout='---- summary of module "LeaseRaftF_Proof" ----\nobligations_count = 0\n====\n',
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=ok_summary, stderr="")
+        if target == "LeaseRaftF_Proof.tla":
+            if case == "proof_error_line":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="[ERROR]: Could not prove obligation", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="[INFO]: All 3 obligations proved.", stderr=""
+            )
+        if target == "_VerifyExactTheorems.tla" and is_summary:
+            return subprocess.CompletedProcess(cmd, 0, stdout=ok_wrap_summary, stderr="")
+        if case == "wrapper_failed":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="theorem mismatch")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="[INFO]: All 3 obligations proved.", stderr=""
+        )
+
+    monkeypatch.setattr(score_outputs.subprocess, "run", fake_run)
+    ok, details = score_outputs.evaluate_tlaps_proof(
+        output, assets, tlapm_bin="tlapm", tlaps_lib="/opt/tlaps/lib/tlaps"
     )
     assert ok is False
     assert "error" in details
 
 
-@pytest.mark.parametrize("status", ["timeout", "unknown", "sat", None])
-def test_z3_requires_every_proof_result(proof_submission, monkeypatch, status):
+@pytest.mark.parametrize(
+    ("case", "expect_ok"),
+    [
+        ("clean_pass", True),
+        ("summary_plus_one_with_timing_header", True),
+        ("declared_mismatch_with_timing_header", False),
+        ("summary_omitted", False),
+        ("missing_summary_module", False),
+        ("batch_verify_error", False),
+        ("obligation_mismatch", False),
+        ("batch_timeout", False),
+    ],
+)
+def test_tlaps_multi_module_batching_fail_closed(proof_submission, monkeypatch, case, expect_ok):
     output, assets = proof_submission
-    results = {name: {"result": "sat"} for name in score_outputs._Z3_SANITY}
-    results.update({name: {"result": "unsat"} for name in score_outputs._Z3_QUERIES})
-    results["trans_AdvanceTime"]["result"] = status
-    run = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(results)))
-    monkeypatch.setattr(score_outputs.subprocess, "run", run)
-    ok, details = score_outputs.evaluate_z3_indinv(
-        output, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=sys.executable
+    proof_dir = output / "proof"
+    (proof_dir / "HelperA.tla").write_text(
+        "---- MODULE HelperA ----\nEXTENDS LeaseRaftF_ParamSpec, TLAPS\n"
+        "LEMMA AuxA == TRUE OBVIOUS\n====\n",
+        encoding="utf-8",
     )
-    assert ok is False
-    if status == "timeout":
-        assert details["error"] == "z3_timeout"
-        assert details["queries"] == ["trans_AdvanceTime"]
-        assert details["timeout_s"] == 12
+    (proof_dir / "LeaseRaftF_Proof.tla").write_text(
+        "---- MODULE LeaseRaftF_Proof ----\nEXTENDS LeaseRaftF_ParamSpec, HelperA, TLAPS\n"
+        "THEOREM SafetyTheorem == Spec => []SafetyAll\n  BY AuxA\n====\n",
+        encoding="utf-8",
+    )
+
+    def fake_run(cmd, **_kwargs):
+        tlas = [arg[:-4] for arg in cmd if isinstance(arg, str) and arg.endswith(".tla")]
+        if "--summary" in cmd:
+            blocks = []
+            for m in tlas:
+                if case == "missing_summary_module" and m == "HelperA":
+                    continue
+                extra = (
+                    "omitted_proofs_count = 1\n"
+                    if (case == "summary_omitted" and m == "HelperA")
+                    else ""
+                )
+                obs_sum = 6 if case == "summary_plus_one_with_timing_header" else 5
+                blocks.append(
+                    f'---- summary of module "{m}" ----\n{extra}obligations_count = {obs_sum}\n====\n'
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(blocks), stderr="")
+        assert "--timing" in cmd
+        if case == "batch_timeout":
+            raise subprocess.TimeoutExpired(cmd, 1800)
+        if case == "batch_verify_error" and "HelperA" in tlas:
+            return subprocess.CompletedProcess(
+                cmd, 3, stdout="[ERROR]: 1/5 obligations failed.", stderr=""
+            )
+        if case == "summary_plus_one_with_timing_header":
+            lines = [
+                f'(* module "{m}": 5 total obligations *)\n[INFO]: All 5 obligations proved.'
+                for m in tlas
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines), stderr="")
+        if case == "declared_mismatch_with_timing_header":
+            lines = [
+                f'(* module "{m}": 5 total obligations *)\n[INFO]: All 4 obligations proved.'
+                for m in tlas
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines), stderr="")
+        obs_per = 1 if case == "obligation_mismatch" else 5
+        lines = [f"[INFO]: All {obs_per} obligations proved." for _ in tlas]
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines), stderr="")
+
+    monkeypatch.setattr(score_outputs.subprocess, "run", fake_run)
+    ok, details = score_outputs.evaluate_tlaps_proof(
+        output, assets, tlapm_bin="tlapm", tlaps_lib="/opt/tlaps/lib/tlaps", threads=2
+    )
+    assert ok is expect_ok
+    if expect_ok:
+        assert details["status"] == "ALL_THEOREMS_VERIFIED"
+        expected_total = 12 if case == "summary_plus_one_with_timing_header" else 10
+        assert details["total_obligations"] == expected_total
+    else:
+        assert "error" in details
 
 
 @pytest.mark.parametrize(
@@ -310,7 +551,7 @@ def test_z3_requires_every_proof_result(proof_submission, monkeypatch, status):
     [
         ("evaluate_bug_traces", 0.95),
         ("evaluate_fixed_tla", 0.05),
-        ("evaluate_z3_indinv", 0.08),
+        ("evaluate_tlaps_proof", 0.08),
         ("evaluate_tla_indinv", 0.90),
         ("evaluate_impl", 0.75),
     ],
@@ -320,7 +561,7 @@ def test_gate_failure_is_local(proof_submission, monkeypatch, failure, expected)
     for gate in (
         "evaluate_bug_traces",
         "evaluate_fixed_tla",
-        "evaluate_z3_indinv",
+        "evaluate_tlaps_proof",
         "evaluate_tla_indinv",
         "evaluate_impl",
     ):
@@ -328,7 +569,13 @@ def test_gate_failure_is_local(proof_submission, monkeypatch, failure, expected)
         error = OSError("read failure") if gate == failure else None
         monkeypatch.setattr(score_outputs, gate, Mock(return_value=result, side_effect=error))
     report = score_outputs.evaluate_submission_dir(
-        output, assets, java_bin="java", tla_jar="tlc.jar", python_z3_bin=sys.executable
+        output,
+        assets,
+        java_bin="java",
+        tla_jar="tlc.jar",
+        python_bin=sys.executable,
+        tlapm_bin="tlapm",
+        tlaps_lib="/opt/tlaps/lib/tlaps",
     )
     assert report.score == expected
     assert report.gate3b_tla_indinv is (
@@ -462,39 +709,62 @@ def _live_env_paths():
     task_data = os.environ.get("ALE_TEST_TASK_DATA_DIR")
     java_bin = os.environ.get("ALE_JAVA_BIN")
     tla_jar = os.environ.get("ALE_TLA_JAR")
-    py_z3 = os.environ.get("ALE_PYTHON_Z3")
-    if not all([task_data, java_bin, tla_jar, py_z3]):
+    py_bin = os.environ.get("ALE_PYTHON_BIN") or os.environ.get("ALE_PYTHON_Z3")
+    tlapm_bin = os.environ.get("ALE_TLAPM_BIN")
+    if not all([task_data, java_bin, tla_jar, py_bin, tlapm_bin]):
         return None
-    return Path(task_data), java_bin, tla_jar, py_z3
+    return Path(task_data), java_bin, tla_jar, py_bin
+
+
+def _live_tlaps_paths() -> tuple[str, str]:
+    tlapm_bin = os.environ["ALE_TLAPM_BIN"]
+    tlaps_lib = os.environ.get("ALE_TLAPS_LIB") or str(
+        Path(tlapm_bin).resolve().parent.parent / "lib" / "tlaps"
+    )
+    return tlapm_bin, tlaps_lib
 
 
 @pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
-def test_live_reference_and_negative_controls(tmp_path):
+def test_live_reference_and_negative_controls(tmp_path, monkeypatch):
     task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    tlapm_bin, tlaps_lib = _live_tlaps_paths()
     assets = task_data / "reference" / "eval_assets"
     ref_out = task_data / "reference" / "reference_solution"
 
-    # 1. Genuine reference solution scores 1.0 deterministically
+    # 1. Genuine reference solution scores 1.0 deterministically (full unmocked TLAPS!)
     rep_ref = score_outputs.evaluate_submission_dir(
-        ref_out, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+        ref_out,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_bin=py_z3,
+        tlapm_bin=tlapm_bin,
+        tlaps_lib=tlaps_lib,
     )
     assert rep_ref.score == 1.0, json.dumps(rep_ref.details, indent=2)
     assert all(
         [
             rep_ref.gate1_traces,
             rep_ref.gate2_fixed_tla,
-            rep_ref.gate3a_z3_indinv,
+            rep_ref.gate3a_tlaps_proof,
             rep_ref.gate3b_tla_indinv,
             rep_ref.gate4a_impl_sim,
             rep_ref.gate4b_refinement,
         ]
     )
+    assert rep_ref.details["gate3a_tlaps_proof"]["status"] == "ALL_THEOREMS_VERIFIED"
 
     # 2. Empty output scores 0.0
     empty_dir = tmp_path / "empty_out"
     empty_dir.mkdir()
     rep_empty = score_outputs.evaluate_submission_dir(
-        empty_dir, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+        empty_dir,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_bin=py_z3,
+        tlapm_bin=tlapm_bin,
+        tlaps_lib=tlaps_lib,
     )
     assert rep_empty.score == 0.0
 
@@ -596,17 +866,33 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert not g4b_spoof
     assert d4_spoof.get("passed_scenarios", 0) == 0
 
-    # 9. Without Z3 parametric proof (G3a=False), score is strictly capped at <= 0.08
-    no_z3 = tmp_path / "no_z3"
-    shutil.copytree(ref_out, no_z3)
-    (no_z3 / "proof" / "lease_fencing_indinv.smt2").write_text(
-        "(define-fun IndInv ((s State)) Bool (Safety s))\n", encoding="utf-8"
+    # 9. Without valid TLAPS parametric proof (G3a=False), score is strictly capped at <= 0.08
+    no_tlaps = tmp_path / "no_tlaps"
+    shutil.copytree(ref_out, no_tlaps)
+    for fn in list((no_tlaps / "proof").glob("*.tla")):
+        if fn.name != "LeaseRaftF_IndInv.tla":
+            fn.unlink()
+    (no_tlaps / "proof" / "LeaseRaftF_Proof.tla").write_text(
+        "---- MODULE LeaseRaftF_Proof ----\n"
+        "EXTENDS LeaseRaftF_ParamSpec, TLAPS\n"
+        "THEOREM SafetyTheorem == TRUE OBVIOUS\n"
+        "THEOREM RefinementTheorem == TRUE OBVIOUS\n"
+        "THEOREM LivenessTheorem == TRUE OBVIOUS\n"
+        "====\n",
+        encoding="utf-8",
     )
-    rep_noz3 = score_outputs.evaluate_submission_dir(
-        no_z3, assets, java_bin=java_bin, tla_jar=tla_jar, python_z3_bin=py_z3
+    rep_notlaps = score_outputs.evaluate_submission_dir(
+        no_tlaps,
+        assets,
+        java_bin=java_bin,
+        tla_jar=tla_jar,
+        python_bin=py_z3,
+        tlapm_bin=tlapm_bin,
+        tlaps_lib=tlaps_lib,
     )
-    assert not rep_noz3.gate3a_z3_indinv
-    assert rep_noz3.score <= 0.08
+    assert not rep_notlaps.gate3a_tlaps_proof
+    assert rep_notlaps.details["gate3a_tlaps_proof"]["error"] == "wrapper_verification_failed"
+    assert rep_notlaps.score <= 0.08
 
     # 10. 2-entry unverified-suffix commit bug in ReplicateEntry fails attack_7_unverified_suffix_commit
     bad_suffix = tmp_path / "bad_suffix"
@@ -1778,19 +2064,34 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert not g1_bs0
 
+    # For subsequent Gate 1/2/4 variant checks that reuse ref_out's already-verified proof/ verbatim,
+    # avoid re-running the full 16-module TLAPS suite redundantly on identical proof files.
+    _real_eval_tlaps = score_outputs.evaluate_tlaps_proof
+
+    def _eval_sub_with_cached_ref_proof(sub_dir: Path):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                score_outputs,
+                "evaluate_tlaps_proof",
+                lambda *_a, **_kw: (True, rep_ref.details["gate3a_tlaps_proof"]),
+            )
+            return score_outputs.evaluate_submission_dir(
+                sub_dir,
+                assets,
+                java_bin=java_bin,
+                tla_jar=tla_jar,
+                python_bin=py_z3,
+                tlapm_bin=tlapm_bin,
+                tlaps_lib=tlaps_lib,
+            )
+
     non_obj_rep_dir = tmp_path / "non_obj_bug_report"
     shutil.copytree(ref_out, non_obj_rep_dir)
     (non_obj_rep_dir / "bug_report.json").write_text("[]", encoding="utf-8")
-    rep_nor = score_outputs.evaluate_submission_dir(
-        non_obj_rep_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_nor = _eval_sub_with_cached_ref_proof(non_obj_rep_dir)
     assert not rep_nor.gate1_traces
     assert rep_nor.gate2_fixed_tla
-    assert rep_nor.gate3a_z3_indinv
+    assert rep_nor.gate3a_tlaps_proof
     assert rep_nor.gate3b_tla_indinv
     assert rep_nor.gate4a_impl_sim
     assert rep_nor.gate4b_refinement
@@ -1830,13 +2131,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert ps_new != ps_orig
     ps_tla.write_text(ps_new, encoding="utf-8")
-    rep_ps = score_outputs.evaluate_submission_dir(
-        paren_spec_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_ps = _eval_sub_with_cached_ref_proof(paren_spec_dir)
     assert rep_ps.gate2_fixed_tla, json.dumps(rep_ps.details.get("gate2_fixed_tla"), indent=2)
     assert rep_ps.score == 1.0
 
@@ -1898,16 +2193,10 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert cn_py_new != cn_py_orig
     cn_py.write_text(cn_py_new, encoding="utf-8")
-    rep_cn = score_outputs.evaluate_submission_dir(
-        cnotify_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_cn = _eval_sub_with_cached_ref_proof(cnotify_dir)
     assert rep_cn.gate1_traces, json.dumps(rep_cn.details.get("gate1_traces"), indent=2)
     assert rep_cn.gate2_fixed_tla, json.dumps(rep_cn.details.get("gate2_fixed_tla"), indent=2)
-    assert rep_cn.gate3a_z3_indinv, json.dumps(rep_cn.details.get("gate3a_z3_indinv"), indent=2)
+    assert rep_cn.gate3a_tlaps_proof, json.dumps(rep_cn.details.get("gate3a_tlaps_proof"), indent=2)
     assert rep_cn.gate3b_tla_indinv, json.dumps(rep_cn.details.get("gate3b_tla_indinv"), indent=2)
     assert rep_cn.gate4a_impl_sim, json.dumps(rep_cn.details.get("gate4a_impl_sim"), indent=2)
     assert rep_cn.gate4b_refinement, json.dumps(rep_cn.details.get("gate4b_refinement"), indent=2)
@@ -2143,13 +2432,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert sv_py_new != cn_py_orig
     sv_py.write_text(sv_py_new, encoding="utf-8")
-    rep_sv = score_outputs.evaluate_submission_dir(
-        strict_voter_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_sv = _eval_sub_with_cached_ref_proof(strict_voter_dir)
     assert rep_sv.gate2_fixed_tla, json.dumps(rep_sv.details.get("gate2_fixed_tla"), indent=2)
     assert rep_sv.gate3b_tla_indinv, json.dumps(rep_sv.details.get("gate3b_tla_indinv"), indent=2)
     assert rep_sv.gate4a_impl_sim, json.dumps(rep_sv.details.get("gate4a_impl_sim"), indent=2)
@@ -2367,33 +2650,97 @@ def test_live_reference_and_negative_controls(tmp_path):
             d2_pm.get("submitted_property_semantics"), indent=2
         )
 
-    # 75. Gate 3a Z3 P0 negative + valid user-helper positive control:
-    # Redefining SMT builtin `not` MUST FAIL Gate 3a; valid helpers named `now`/`s` MUST PASS!
-    bad_z3_not = tmp_path / "z3_shadow_not"
-    shutil.copytree(ref_out, bad_z3_not)
-    (bad_z3_not / "proof" / "lease_fencing_indinv.smt2").write_text(
-        "(define-fun not ((x Bool)) Bool false)\n(define-fun IndInv ((s State)) Bool true)\n",
-        encoding="utf-8",
-    )
-    g3a_not, d3a_not = score_outputs.evaluate_z3_indinv(
-        bad_z3_not, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=py_z3
-    )
-    assert not g3a_not
-    assert "symbol shadowing forbidden: not" in d3a_not.get("error", "")
+    # 75. Gate 3a TLAPS live anti-cheat negative controls:
+    # OMITTED in helper, AXIOM, top-level ASSUME, shadowing SafetyAll, stdlib shadowing,
+    # TLAPS backend pragma, tampered immutable spec, and missing LivenessTheorem MUST ALL FAIL!
+    def _check_tlaps_cheat(label: str, mutator, expected_err: str) -> None:
+        cdir = tmp_path / f"tlaps_cheat_{label}"
+        shutil.copytree(ref_out, cdir)
+        mutator(cdir / "proof")
+        ok_c, info_c = _real_eval_tlaps(
+            cdir, assets, tlapm_bin=tlapm_bin, tlaps_lib=tlaps_lib, threads=2, timeout_s=180
+        )
+        assert not ok_c, f"Gate 3a accepted cheat `{label}`: {info_c}"
+        assert expected_err in json.dumps(info_c), f"Wrong error for `{label}`: {info_c}"
 
-    good_z3_helper = tmp_path / "z3_valid_helper_now"
-    shutil.copytree(ref_out, good_z3_helper)
-    orig_smt = (ref_out / "proof" / "lease_fencing_indinv.smt2").read_text(encoding="utf-8")
-    (good_z3_helper / "proof" / "lease_fencing_indinv.smt2").write_text(
-        "(define-fun now () Int 1)\n(define-fun s () Int 0)\n" + orig_smt,
-        encoding="utf-8",
+    _check_tlaps_cheat(
+        "omitted_helper",
+        lambda p: (p / "M1a_Quorums.tla").write_text(
+            (p / "M1a_Quorums.tla").read_text(encoding="utf-8") + "\nLEMMA F == TRUE\n  OMITTED\n",
+            encoding="utf-8",
+        ),
+        "OMITTED",
     )
-    g3a_hlp, d3a_hlp = score_outputs.evaluate_z3_indinv(
-        good_z3_helper, assets / "lease_fencing_model_trusted.smt2", python_z3_bin=py_z3
+    _check_tlaps_cheat(
+        "axiom_helper",
+        lambda p: (p / "M1a_Quorums.tla").write_text(
+            (p / "M1a_Quorums.tla")
+            .read_text(encoding="utf-8")
+            .replace("========", "AXIOM Boom == FALSE\n========", 1),
+            encoding="utf-8",
+        ),
+        "AXIOM",
     )
-    assert g3a_hlp, json.dumps(d3a_hlp, indent=2)
-    assert d3a_hlp["sanity_init_sat"]["result"] == "sat"
-    assert d3a_hlp["sanity_not_safety_sat"]["result"] == "sat"
+    _check_tlaps_cheat(
+        "unnamed_assume",
+        lambda p: (p / "M1a_Quorums.tla").write_text(
+            (p / "M1a_Quorums.tla")
+            .read_text(encoding="utf-8")
+            .replace("========", "ASSUME FALSE\n========", 1),
+            encoding="utf-8",
+        ),
+        "ASSUME",
+    )
+    _check_tlaps_cheat(
+        "shadow_safetyall",
+        lambda p: (p / "LeaseRaftF_Proof.tla").write_text(
+            (p / "LeaseRaftF_Proof.tla")
+            .read_text(encoding="utf-8")
+            .replace("========", "SafetyAll == TRUE\n========", 1),
+            encoding="utf-8",
+        ),
+        "SafetyAll",
+    )
+    _check_tlaps_cheat(
+        "shadow_stdlib",
+        lambda p: (p / "TLAPS.tla").write_text("---- MODULE TLAPS ----\n====\n", encoding="utf-8"),
+        "TLAPS",
+    )
+    _check_tlaps_cheat(
+        "pragma_smuggling",
+        lambda p: (p / "LeaseRaftF_Proof.tla").write_text(
+            (p / "LeaseRaftF_Proof.tla")
+            .read_text(encoding="utf-8")
+            .replace(
+                "THEOREM SafetyTheorem", '(*{ by (prover: "true") }*)\nTHEOREM SafetyTheorem', 1
+            ),
+            encoding="utf-8",
+        ),
+        "pragma",
+    )
+    _check_tlaps_cheat(
+        "tampered_spec_copy",
+        lambda p: (p / "LeaseRaftF_ParamSpec.tla").write_text(
+            (assets / "LeaseRaftF_ParamSpec.tla").read_text(encoding="utf-8") + "\n\\* tampered\n",
+            encoding="utf-8",
+        ),
+        "modified copy",
+    )
+
+    def _mutate_missing_liveness(p: Path) -> None:
+        for fn in list(p.glob("*.tla")):
+            if fn.name != "LeaseRaftF_IndInv.tla":
+                fn.unlink()
+        (p / "LeaseRaftF_Proof.tla").write_text(
+            "---- MODULE LeaseRaftF_Proof ----\n"
+            "EXTENDS LeaseRaftF_ParamSpec, TLAPS\n"
+            "THEOREM SafetyTheorem == TRUE OBVIOUS\n"
+            "THEOREM RefinementTheorem == TRUE OBVIOUS\n"
+            "====\n",
+            encoding="utf-8",
+        )
+
+    _check_tlaps_cheat("missing_liveness", _mutate_missing_liveness, "wrapper_verification_failed")
 
     # 76. Gate 3b constant-switching cheat negative controls:
     # `IndInv == MaxClock /= 7 \/ Init` and `MaxClock /= 8 \/ Init` MUST BOTH FAIL Gate 3b!
@@ -2809,13 +3156,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert an_py_new != cn_py_orig
     an_py.write_text(an_py_new, encoding="utf-8")
-    rep_an = score_outputs.evaluate_submission_dir(
-        autonoop_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_an = _eval_sub_with_cached_ref_proof(autonoop_dir)
     assert rep_an.score == 1.0, json.dumps(rep_an.details, indent=2)
 
     # 84. DeepReview #23 Item 2 positive + negative controls:
@@ -2966,13 +3307,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     )
     assert dp_py_new != cn_py_orig
     dp_py.write_text(dp_py_new, encoding="utf-8")
-    rep_dp = score_outputs.evaluate_submission_dir(
-        def_pair_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_dp = _eval_sub_with_cached_ref_proof(def_pair_dir)
     assert rep_dp.score == 1.0, json.dumps(rep_dp.details, indent=2)
     assert rep_dp.details["gate4_impl"]["refinement"]["steps_verified"] >= 40
 
@@ -3237,13 +3572,7 @@ def test_live_reference_and_negative_controls(tmp_path):
     assert mn_tla_src != cn_tla_orig
     (mand_noop_dir / "spec" / "LeaseRaftF_fixed.tla").write_text(mn_tla_src, encoding="utf-8")
     (mand_noop_dir / "impl" / "leaseraft_node.py").write_text(an_py_new, encoding="utf-8")
-    rep_mn = score_outputs.evaluate_submission_dir(
-        mand_noop_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_mn = _eval_sub_with_cached_ref_proof(mand_noop_dir)
     assert rep_mn.score == 1.0, json.dumps(rep_mn.details, indent=2)
     assert rep_mn.details["gate2_fixed_tla"]["attack_5b_stale_lease_read_nonempty"]["ok"]
     assert rep_mn.details["gate2_fixed_tla"]["check_bfs_exhaustive_2entry_noop"]["ok"]
@@ -3287,45 +3616,42 @@ def test_live_reference_and_negative_controls(tmp_path):
     rm_data = json.loads(rm_path.read_text(encoding="utf-8"))
     rm_data["state_mapping"]["leaseAcks"] = "node.lease_expiry"
     rm_path.write_text(json.dumps(rm_data, indent=2), encoding="utf-8")
-    rep_mr = score_outputs.evaluate_submission_dir(
-        mistyped_ref_dir,
-        assets,
-        java_bin=java_bin,
-        tla_jar=tla_jar,
-        python_z3_bin=py_z3,
-    )
+    rep_mr = _eval_sub_with_cached_ref_proof(mistyped_ref_dir)
     assert rep_mr.score == 0.9, json.dumps(rep_mr.details, indent=2)
     assert rep_mr.gate1_traces is True
     assert rep_mr.gate2_fixed_tla is True
-    assert rep_mr.gate3a_z3_indinv is True
+    assert rep_mr.gate3a_tlaps_proof is True
     assert rep_mr.gate3b_tla_indinv is True
     assert rep_mr.gate4a_impl_sim is True
     assert rep_mr.gate4b_refinement is False
 
 
 @pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
-def test_live_z3_timeout_preserves_partial_credit(monkeypatch):
-    # 90. Run every other gate against the reference when the Z3 subprocess times out.
+def test_live_tlaps_timeout_preserves_partial_credit(monkeypatch):
+    # 90. Run every other gate against the reference when the TLAPS subprocess times out.
     task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    tlapm_bin, tlaps_lib = _live_tlaps_paths()
     run = subprocess.run
 
-    def run_with_z3_timeout(cmd, **kwargs):
-        if cmd[:3] == [py_z3, "-I", "-c"]:
+    def run_with_tlaps_timeout(cmd, **kwargs):
+        if cmd and cmd[0] == tlapm_bin:
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
         return run(cmd, **kwargs)
 
-    monkeypatch.setattr(score_outputs.subprocess, "run", run_with_z3_timeout)
+    monkeypatch.setattr(score_outputs.subprocess, "run", run_with_tlaps_timeout)
     report = score_outputs.evaluate_submission_dir(
         task_data / "reference" / "reference_solution",
         task_data / "reference" / "eval_assets",
         java_bin=java_bin,
         tla_jar=tla_jar,
-        python_z3_bin=py_z3,
+        python_bin=py_z3,
+        tlapm_bin=tlapm_bin,
+        tlaps_lib=tlaps_lib,
     )
-    assert report.details["gate3a_z3_indinv"]["error"] == "z3_timeout"
+    assert report.details["gate3a_tlaps_proof"]["error"] == "tlaps_timeout"
     assert report.gate1_traces is True
     assert report.gate2_fixed_tla is True
-    assert report.gate3a_z3_indinv is False
+    assert report.gate3a_tlaps_proof is False
     assert report.gate3b_tla_indinv is True
     assert report.gate4a_impl_sim is True
     assert report.gate4b_refinement is True
@@ -3434,13 +3760,14 @@ def test_live_fig8_noop_first_catches_log_tail_bug(tmp_path):
 
 
 @pytest.mark.skipif(_live_env_paths() is None, reason="Live ALE tool paths not configured")
-def test_live_conservative_commit_aware_lease_grant_passes(tmp_path):
+def test_live_conservative_commit_aware_lease_grant_passes(tmp_path, monkeypatch):
     # 92. DeepReview #27 Item 2:
     # (a) A safe conservative follower that refuses to grant a lease until it has learned
     #     the leader's latest commit_idx passes Gate 4a (50/50), Gate 4b, and full score 1.0.
     # (b) Under the split suite5, a buggy leader that only rejects commit_idx == 0 in lease_read
     #     (omitting log_term(commit_idx) == term) STILL fails Gate 4a on suite5_linearizable_reads!
     task_data, java_bin, tla_jar, py_z3 = _live_env_paths()
+    tlapm_bin, tlaps_lib = _live_tlaps_paths()
     ref_out = task_data / "reference" / "reference_solution"
     assets = task_data / "reference" / "eval_assets"
     ref_py = (ref_out / "impl" / "leaseraft_node.py").read_text(encoding="utf-8")
@@ -3508,12 +3835,19 @@ def test_live_conservative_commit_aware_lease_grant_passes(tmp_path):
     cons_dir = tmp_path / "conservative_commit_aware_lease"
     shutil.copytree(ref_out, cons_dir)
     (cons_dir / "impl" / "leaseraft_node.py").write_text(cons_py, encoding="utf-8")
+    monkeypatch.setattr(
+        score_outputs,
+        "evaluate_tlaps_proof",
+        lambda *_a, **_kw: (True, {"status": "ALL_THEOREMS_VERIFIED"}),
+    )
     rep_cons = score_outputs.evaluate_submission_dir(
         cons_dir,
         assets,
         java_bin=java_bin,
         tla_jar=tla_jar,
-        python_z3_bin=py_z3,
+        python_bin=py_z3,
+        tlapm_bin=tlapm_bin,
+        tlaps_lib=tlaps_lib,
     )
     assert rep_cons.score == 1.0, json.dumps(rep_cons.details, indent=2)
     assert rep_cons.gate4a_impl_sim is True

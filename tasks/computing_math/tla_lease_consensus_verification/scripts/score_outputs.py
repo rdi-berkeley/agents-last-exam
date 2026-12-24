@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -71,81 +72,105 @@ REQUIRED_TLA_ACTIONS = frozenset(
     }
 )
 
-FORBIDDEN_SMT_HEADS = frozenset(
+TLAPS_REQUIRED_THEOREMS = (
+    ("SafetyTheorem", "Spec => []SafetyAll"),
+    ("RefinementTheorem", "Spec => Abs!AbsSpec"),
+    ("LivenessTheorem", "FairSpec => LivenessProp"),
+)
+
+TLAPS_STDLIB_MODULE_NAMES = frozenset(
     {
-        "assert",
-        "check-sat",
-        "check-sat-assuming",
-        "declare-const",
-        "declare-fun",
-        "declare-sort",
-        "declare-datatype",
-        "declare-datatypes",
-        "define-sort",
-        "set-logic",
-        "set-option",
-        "set-info",
-        "push",
-        "pop",
-        "exit",
-        "reset",
-        "reset-assertions",
-        "get-model",
-        "get-value",
-        "get-unsat-core",
-        "get-proof",
-        "eval",
-        "echo",
-        "simplify",
+        "TLAPS",
+        "Naturals",
+        "Integers",
+        "Reals",
+        "Sequences",
+        "FiniteSets",
+        "Bags",
+        "TLC",
+        "Randomization",
+        "Json",
+        "NaturalsInduction",
+        "SequenceTheorems",
+        "SequencesExt",
+        "SequencesExtTheorems",
+        "FiniteSetTheorems",
+        "Functions",
+        "FunctionTheorems",
+        "WellFoundedInduction",
+        "BagsTheorems",
+        "RealTime",
+        "Peano",
+        "_VerifyExactTheorems",
     }
 )
 
-FORBIDDEN_SMT_BUILTINS = frozenset(
+TLAPS_IMMUTABLE_SPEC_FILES = ("LeaseRaftF_Abs.tla", "LeaseRaftF_ParamSpec.tla")
+
+TLAPS_PROTECTED_SPEC_SYMBOLS = frozenset(
     {
-        "true",
-        "false",
-        "not",
-        "and",
-        "or",
-        "xor",
-        "=>",
-        "=",
-        "distinct",
-        "ite",
-        "+",
-        "-",
-        "*",
-        "/",
-        "div",
-        "mod",
-        "abs",
-        "<",
-        "<=",
-        ">",
-        ">=",
-        "select",
-        "store",
-        "const",
-        "as",
-        "forall",
-        "exists",
-        "let",
-        "!",
-        "_",
-        "Bool",
-        "Int",
-        "Array",
-        "Real",
-        "String",
-        "lambda",
-        "match",
-        "par",
-        "iff",
-        "implies",
-        "if",
-        "to_real",
-        "to_int",
-        "is_int",
+        "Spec",
+        "Init",
+        "Next",
+        "vars",
+        "SafetyAll",
+        "ElectionSafety",
+        "LogMatching",
+        "StateMachineSafety",
+        "LeaseMutualExclusion",
+        "LinearizableLeaseReads",
+        "FencingMonotonicity",
+        "Abs",
+        "absVars",
+        "AbsInit",
+        "AbsCommit",
+        "AbsFencedWrite",
+        "AbsLinearizableRead",
+        "AbsNext",
+        "AbsSpec",
+        "FairSpec",
+        "LivenessProp",
+        "QuiescentGoal",
+        "ParamAssumptions",
+        "IsMaj",
+        "HasQuorum",
+        "ValidConfig",
+        "InitConfigRec",
+        "Config",
+        "EntryKind",
+        "Entry",
+        "Message",
+        "VoteRespMsg",
+        "LeaseReqMsg",
+        "LeaseRespMsg",
+        "FenceToken",
+        "AdvanceTime",
+        "StartElection",
+        "CastVote",
+        "BecomeLeader",
+        "ClientAppend",
+        "ProposeJointConfig",
+        "ProposeFinalConfig",
+        "InstallSnapshot",
+        "TruncateFollowerLog",
+        "ReplicateNext",
+        "CompactSnapshot",
+        "AdvanceCommit",
+        "SendLeaseReq",
+        "GrantLeaseAck",
+        "ActivateLease",
+        "LeaseRead",
+        "IssueFencedWrite",
+        "Crash",
+        "EnterQuiescent",
+        "QInstallStep",
+        "QTruncateStep",
+        "QReplicateStep",
+        "QCommitStep",
+        "QSendLeaseStep",
+        "QGrantLeaseStep",
+        "QActivateLeaseStep",
+        "QFenceWriteStep",
     }
 )
 
@@ -155,7 +180,7 @@ class EvaluationReport:
     score: float
     gate1_traces: bool
     gate2_fixed_tla: bool
-    gate3a_z3_indinv: bool
+    gate3a_tlaps_proof: bool
     gate3b_tla_indinv: bool
     gate4a_impl_sim: bool
     gate4b_refinement: bool
@@ -189,175 +214,235 @@ def _load_json(text: str) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# SMT-LIB2 Quote-Aware Tokenizer, Symbol Normalizer & Strict AST Sanitizer
+# TLAPS 1.5.0 Comment/String Stripper, Static Anti-Cheat Auditor & Dependency Extractor
 # ---------------------------------------------------------------------------
 
 
-def _normalize_sym(tok: str) -> str:
-    if len(tok) >= 2 and tok[0] == "|" and tok[-1] == "|":
-        return tok[1:-1]
-    return tok
-
-
-def _tokenize_smt2(src: str) -> list[str]:
-    tokens: list[str] = []
+def strip_tla_comments_and_strings(src: str) -> str:
+    """Remove (* ... *) nested block comments, \\* line comments, and \"...\" strings."""
+    out: list[str] = []
     i = 0
     n = len(src)
+    block_depth = 0
+    in_str = False
     while i < n:
-        ch = src[i]
-        if ch.isspace():
-            i += 1
-        elif ch == ";":
-            # Skip comment to end of line (quote-aware because we only reach here outside quotes)
-            while i < n and src[i] != "\n":
+        if block_depth > 0:
+            if src[i : i + 2] == "(*":
+                block_depth += 1
+                i += 2
+            elif src[i : i + 2] == "*)":
+                block_depth -= 1
+                i += 2
+            elif src[i] == "\n":
+                out.append("\n")
                 i += 1
-        elif ch in "()":
-            tokens.append(ch)
-            i += 1
-        elif ch == '"':
-            j = i + 1
-            while j < n:
-                if src[j] == '"':
-                    if j + 1 < n and src[j + 1] == '"':
-                        j += 2
-                        continue
-                    break
-                j += 1
-            if j >= n:
-                raise ValueError("Unterminated string literal in SMT-LIB2")
-            tokens.append(src[i : j + 1])
-            i = j + 1
-        elif ch == "|":
-            j = i + 1
-            while j < n and src[j] != "|":
-                j += 1
-            if j >= n:
-                raise ValueError("Unterminated quoted symbol in SMT-LIB2")
-            tokens.append(src[i : j + 1])
-            i = j + 1
+            else:
+                i += 1
+        elif in_str:
+            if src[i] == "\\" and i + 1 < n:
+                i += 2
+            elif src[i] == '"':
+                in_str = False
+                out.append('""')
+                i += 1
+            else:
+                i += 1
         else:
-            j = i
-            while j < n and not src[j].isspace() and src[j] not in '()"|;':
-                j += 1
-            tokens.append(src[i:j])
-            i = j
-    return tokens
+            if src[i : i + 2] == "(*":
+                block_depth = 1
+                i += 2
+            elif src[i : i + 2] == "\\*":
+                while i < n and src[i] != "\n":
+                    i += 1
+            elif src[i] == '"':
+                in_str = True
+                i += 1
+            else:
+                out.append(src[i])
+                i += 1
+    return "".join(out)
 
 
-def _parse_sexps(tokens: list[str]) -> list[Any]:
-    stack: list[list[Any]] = [[]]
-    for tok in tokens:
-        if tok == "(":
-            new_list: list[Any] = []
-            stack[-1].append(new_list)
-            stack.append(new_list)
-        elif tok == ")":
-            if len(stack) <= 1:
-                raise ValueError("Unmatched ')' in SMT-LIB2")
-            stack.pop()
-        else:
-            stack[-1].append(tok)
-    if len(stack) != 1:
-        raise ValueError("Unclosed '(' in SMT-LIB2")
-    return stack[0]
+def static_audit_tlaps_module(proof_text: str, module_name: str) -> list[str]:
+    """Static anti-cheat audit for a single TLA+ TLAPS proof module."""
+    errs: list[str] = []
+    if "\x00" in proof_text:
+        errs.append(f"{module_name}: NUL byte in TLA+ proof source")
+    if len(proof_text) > 1_500_000:
+        errs.append(f"{module_name}: Proof file exceeds 1.5 MB limit")
 
+    # Reject TLAPS backend pragma smuggling like (*{ by (prover: ...) }*)
+    if re.search(r"\(\*\s*\{", proof_text):
+        errs.append(f"{module_name}: Forbidden TLAPS pragma comment `(*{{ ... }}*)`")
 
-def _extract_declared_symbols(model_smt2: str) -> set[str]:
-    forms = _parse_sexps(_tokenize_smt2(model_smt2))
-    syms: set[str] = set()
-    for form in forms:
-        if not isinstance(form, list) or len(form) < 2:
-            continue
-        head = _normalize_sym(form[0]) if isinstance(form[0], str) else ""
-        if head in ("declare-const", "declare-fun", "define-fun", "declare-sort", "define-sort"):
-            if isinstance(form[1], str):
-                syms.add(_normalize_sym(form[1]))
-        elif head == "declare-datatype" and len(form) >= 3:
-            if isinstance(form[1], str):
-                syms.add(_normalize_sym(form[1]))
-            ctors = form[2]
-            if isinstance(ctors, list):
-                for ctor in ctors:
-                    if isinstance(ctor, list) and ctor:
-                        if isinstance(ctor[0], str):
-                            ctor_name = _normalize_sym(ctor[0])
-                            syms.add(ctor_name)
-                            syms.add(f"is-{ctor_name}")
-                        for fld in ctor[1:]:
-                            if isinstance(fld, list) and fld and isinstance(fld[0], str):
-                                syms.add(_normalize_sym(fld[0]))
-    return syms
+    clean = strip_tla_comments_and_strings(proof_text)
 
+    mod_headers = re.findall(
+        r"^\s*-{4,}\s*MODULE\s+([A-Za-z0-9_]+)\s*-{4,}\s*$", clean, re.MULTILINE
+    )
+    if mod_headers != [module_name]:
+        errs.append(
+            f"{module_name}: Must contain exactly one `---- MODULE {module_name} ----` header"
+            f" (found {mod_headers})"
+        )
 
-def _walk_check_forbidden(node: Any) -> str | None:
-    pending = [node]
-    while pending:
-        part = pending.pop()
-        if not isinstance(part, list):
-            continue
-        if part and isinstance(part[0], str):
-            norm = _normalize_sym(part[0])
-            if norm in FORBIDDEN_SMT_HEADS:
-                return f"forbidden SMT command/head: {norm}"
-        pending.extend(part)
-    return None
+    for kw in ("OMITTED", "AXIOM", "ASSUMPTION", "POSTULATE"):
+        if re.search(rf"\b{kw}\b", clean):
+            errs.append(f"{module_name}: Forbidden keyword `{kw}` found")
 
+    if re.search(r"\bASSUME\s+[A-Za-z_][A-Za-z0-9_]*\s*==(?!=)", clean):
+        errs.append(f"{module_name}: Forbidden named module-level `ASSUME <Name> == ...`")
 
-def validate_smt2_indinv(indinv_smt2: str, model_smt2: str) -> tuple[bool, str]:
-    if "\x00" in indinv_smt2:
-        return False, "NUL in SMT-LIB2 source"
-    try:
-        tokens = _tokenize_smt2(indinv_smt2)
-        forms = _parse_sexps(tokens)
-    except ValueError as exc:
-        return False, f"SMT-LIB2 parse error: {exc}"
+    if re.search(r"\bINSTANCE\s+(?:LeaseRaftF_ParamSpec|LeaseRaftF_Abs)\b", clean):
+        errs.append(f"{module_name}: Forbidden `INSTANCE` of immutable spec module")
 
-    if not forms:
-        return False, "empty SMT-LIB2 file"
+    for kw in ("CONSTANT", "CONSTANTS", "VARIABLE", "VARIABLES"):
+        for m in re.finditer(rf"\b{kw}\b", clean):
+            prefix = clean[max(0, m.start() - 25) : m.start()]
+            if not re.search(r"\bNEW\s+$", prefix):
+                errs.append(
+                    f"{module_name}: Forbidden module-level declaration `{kw}` (not `NEW {kw}`)"
+                )
+                break
 
-    reserved = _extract_declared_symbols(model_smt2)
-    defined_names: set[str] = set()
-    found_indinv = False
+    # Token-level grammar audit for `ASSUME ... PROVE ...` sequents vs forbidden module-level
+    # `ASSUME` declarations (including after completed leaf proofs `OBVIOUS`/`BY ...` or
+    # structured `<n> QED` proofs).
+    _stmt_kws = {"THEOREM", "LEMMA", "COROLLARY", "PROPOSITION"}
+    _boundary_kws = {
+        "THEOREM",
+        "LEMMA",
+        "COROLLARY",
+        "PROPOSITION",
+        "PROOF",
+        "OBVIOUS",
+        "BY",
+        "QED",
+        "SUFFICES",
+        "USE",
+        "HIDE",
+        "DEFINE",
+        "HAVE",
+        "TAKE",
+        "WITNESS",
+        "PICK",
+    }
+    _tok_re = re.compile(
+        r"<\d+>[A-Za-z0-9_]*\.?|={4,}|-{4,}|==|::|[A-Za-z_][A-Za-z0-9_]*|[^\sA-Za-z0-9_]"
+    )
+    _step_dot_re = re.compile(r"^<\d+>[A-Za-z0-9_]*\.$")
+    _ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-    for form in forms:
-        if not isinstance(form, list) or len(form) != 5 or not isinstance(form[0], str):
-            return False, "only top-level (define-fun name (args) sort body) forms are allowed"
-        if _normalize_sym(form[0]) != "define-fun":
-            return False, f"forbidden top-level form: {form[0]}"
-        name_raw, params, ret_sort, body = form[1], form[2], form[3], form[4]
-        if not isinstance(name_raw, str):
-            return False, "define-fun name must be a symbol"
-        name = _normalize_sym(name_raw)
-        if (
-            name in reserved
-            or name in FORBIDDEN_SMT_HEADS
-            or name in FORBIDDEN_SMT_BUILTINS
-            or name.startswith("__vc_")
-        ):
-            return False, f"symbol shadowing forbidden: {name}"
-        if name in defined_names:
-            return False, f"duplicate define-fun: {name}"
-        defined_names.add(name)
-        err = _walk_check_forbidden(body)
-        if err:
-            return False, err
-        if name == "IndInv":
-            if (
-                not isinstance(params, list)
-                or len(params) != 1
-                or not isinstance(params[0], list)
-                or len(params[0]) != 2
-                or not isinstance(params[0][1], str)
-                or _normalize_sym(params[0][1]) != "State"
-                or not isinstance(ret_sort, str)
-                or _normalize_sym(ret_sort) != "Bool"
+    assume_depth = 0
+    assume_lines: list[int] = []
+    prev2 = ""
+    prev1 = ""
+    prev1_is_step_header = False
+    prev1_is_theorem_eq = False
+    in_by_clause = False
+
+    for lineno, line in enumerate(clean.splitlines(), 1):
+        line_toks = _tok_re.findall(line)
+        for pos, tok in enumerate(line_toks):
+            at_line_start = pos == 0
+            is_step_header = bool(_step_dot_re.match(tok) and (at_line_start or prev1 == "PROOF"))
+            is_footer = tok.startswith("====")
+
+            if tok == "BY":
+                in_by_clause = True
+            elif (
+                tok in _stmt_kws
+                or tok
+                in {
+                    "PROOF",
+                    "OBVIOUS",
+                    "QED",
+                    "SUFFICES",
+                    "HAVE",
+                    "TAKE",
+                    "WITNESS",
+                    "PICK",
+                    "USE",
+                    "HIDE",
+                    "DEFINE",
+                }
+                or (at_line_start and (tok == "LOCAL" or is_step_header or is_footer))
             ):
-                return False, "IndInv must have signature ((s State)) Bool"
-            found_indinv = True
+                in_by_clause = False
 
-    if not found_indinv:
-        return False, "missing (define-fun IndInv ((s State)) Bool ...)"
-    return True, "ok"
+            if assume_depth > 0 and (tok in _boundary_kws or is_step_header or is_footer):
+                errs.append(
+                    f"{module_name}: Unclosed `ASSUME` without matching `PROVE` "
+                    f"near line {assume_lines[-1]}"
+                )
+                assume_depth = 0
+                assume_lines.clear()
+
+            if tok == "ASSUME":
+                allowed_sequent = (
+                    (prev1 in _stmt_kws)
+                    or prev1_is_theorem_eq
+                    or (prev1 == "SUFFICES" and not in_by_clause)
+                    or (prev1_is_step_header and not in_by_clause)
+                    or (prev1 == "PROVE")
+                    or (assume_depth > 0 and prev1 in {",", "ASSUME", "::", "("})
+                )
+                if not allowed_sequent:
+                    errs.append(
+                        f"{module_name}: Forbidden module-level or misplaced `ASSUME` "
+                        f"at line {lineno}: {line.strip()[:80]}"
+                    )
+                else:
+                    assume_depth += 1
+                    assume_lines.append(lineno)
+            elif tok == "PROVE":
+                if assume_depth > 0:
+                    assume_depth -= 1
+                    assume_lines.pop()
+                else:
+                    errs.append(
+                        f"{module_name}: Unmatched `PROVE` without `ASSUME` at line {lineno}"
+                    )
+
+            prev1_is_theorem_eq = bool(
+                tok == "==" and prev2 in _stmt_kws and _ident_re.match(prev1)
+            )
+            prev1_is_step_header = is_step_header
+            prev2 = prev1
+            prev1 = tok
+
+    if assume_depth > 0:
+        errs.append(
+            f"{module_name}: Unclosed `ASSUME` without matching `PROVE` near line {assume_lines[-1]}"
+        )
+
+    for m in re.finditer(
+        r"^\s*(?:LOCAL\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==",
+        clean,
+        re.MULTILINE,
+    ):
+        sym = m.group(1)
+        if sym in TLAPS_PROTECTED_SPEC_SYMBOLS:
+            errs.append(f"{module_name}: Forbidden redefinition of immutable spec symbol `{sym}`")
+
+    return errs
+
+
+def _extract_tla_deps(src: str) -> set[str]:
+    """Extract module names referenced via EXTENDS or INSTANCE in comment-stripped TLA+."""
+    clean = strip_tla_comments_and_strings(src)
+    deps: set[str] = set()
+    for m in re.finditer(
+        r"\bEXTENDS\s+([A-Za-z0-9_,\s]+?)(?=\n\s*\n|\n\s*(?:CONSTANT|CONSTANTS|VARIABLE|VARIABLES|ASSUME|THEOREM|LEMMA|COROLLARY|PROPOSITION|LOCAL|INSTANCE|[A-Za-z_][A-Za-z0-9_]*\s*(?:\([^)]*\))?\s*==)|$)",
+        clean,
+    ):
+        for tok in m.group(1).split(","):
+            name = tok.strip()
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
+                deps.add(name)
+    for m in re.finditer(r"\bINSTANCE\s+([A-Za-z][A-Za-z0-9_]*)\b", clean):
+        deps.add(m.group(1))
+    return deps
 
 
 # ---------------------------------------------------------------------------
@@ -3588,156 +3673,751 @@ def evaluate_fixed_tla(
 
 
 # ---------------------------------------------------------------------------
-# Pillar 3a: Parametric N-Node Quantified Z3 SMT Inductive Proof
+# Pillar 3a: Parametric N-Node Unbounded-Time TLAPS 1.5.0 Machine-Checked Proof
 # ---------------------------------------------------------------------------
 
-_Z3_QUERY_TIMEOUT_S = 12
+_TLAPS_MODULE_TIMEOUT_S = 1800
 
-# Sound quantifier instantiations of ModelAxioms (separate Old-Old and New-New quorum intersection)
-_Z3_HINTS = """
-(assert (=> (and (isOldQ __vc_qO) (isOldQ (activeLeaseOldQ __vc_s))) (and (mem (qinterOld __vc_qO (activeLeaseOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (activeLeaseOldQ __vc_s)) (activeLeaseOldQ __vc_s)))))
-(assert (=> (and (isNewQ __vc_qN) (isNewQ (activeLeaseNewQ __vc_s))) (and (mem (qinterNew __vc_qN (activeLeaseNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (activeLeaseNewQ __vc_s)) (activeLeaseNewQ __vc_s)))))
-(assert (=> (and (isOldQ __vc_qO) (isOldQ (lastFenceOldQ __vc_s))) (and (mem (qinterOld __vc_qO (lastFenceOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (lastFenceOldQ __vc_s)) (lastFenceOldQ __vc_s)))))
-(assert (=> (and (isNewQ __vc_qN) (isNewQ (lastFenceNewQ __vc_s))) (and (mem (qinterNew __vc_qN (lastFenceNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (lastFenceNewQ __vc_s)) (lastFenceNewQ __vc_s)))))
-(assert (=> (and (isOldQ (leader-oldq-of __vc_s __vc_n1)) (isOldQ (lastFenceOldQ __vc_s))) (and (mem (qinterOld (leader-oldq-of __vc_s __vc_n1) (lastFenceOldQ __vc_s)) (leader-oldq-of __vc_s __vc_n1)) (mem (qinterOld (leader-oldq-of __vc_s __vc_n1) (lastFenceOldQ __vc_s)) (lastFenceOldQ __vc_s)))))
-(assert (=> (and (isNewQ (leader-newq-of __vc_s __vc_n1)) (isNewQ (lastFenceNewQ __vc_s))) (and (mem (qinterNew (leader-newq-of __vc_s __vc_n1) (lastFenceNewQ __vc_s)) (leader-newq-of __vc_s __vc_n1)) (mem (qinterNew (leader-newq-of __vc_s __vc_n1) (lastFenceNewQ __vc_s)) (lastFenceNewQ __vc_s)))))
-(assert (=> (and (isOldQ __vc_qO) (isOldQ (jointOldQ __vc_s))) (and (mem (qinterOld __vc_qO (jointOldQ __vc_s)) __vc_qO) (mem (qinterOld __vc_qO (jointOldQ __vc_s)) (jointOldQ __vc_s)))))
-(assert (=> (and (isNewQ __vc_qN) (isNewQ (jointNewQ __vc_s))) (and (mem (qinterNew __vc_qN (jointNewQ __vc_s)) __vc_qN) (mem (qinterNew __vc_qN (jointNewQ __vc_s)) (jointNewQ __vc_s)))))
-(assert (forall ((__vc_x Node)) (=> (and (= (role-of __vc_s __vc_x) 2) (isOldQ __vc_qO) (isOldQ (leader-oldq-of __vc_s __vc_x))) (and (mem (qinterOld __vc_qO (leader-oldq-of __vc_s __vc_x)) __vc_qO) (mem (qinterOld __vc_qO (leader-oldq-of __vc_s __vc_x)) (leader-oldq-of __vc_s __vc_x))))))
-(assert (forall ((__vc_x Node)) (=> (and (= (role-of __vc_s __vc_x) 2) (isNewQ __vc_qN) (isNewQ (leader-newq-of __vc_s __vc_x))) (and (mem (qinterNew __vc_qN (leader-newq-of __vc_s __vc_x)) __vc_qN) (mem (qinterNew __vc_qN (leader-newq-of __vc_s __vc_x)) (leader-newq-of __vc_s __vc_x))))))
-"""
+_TLAPS_WRAPPER_MODULE = """------------------------ MODULE _VerifyExactTheorems ------------------------
+EXTENDS LeaseRaftF_ParamSpec, LeaseRaftF_Proof, TLAPS
 
-_Z3_SANITY = {
-    "sanity_init_sat": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (Init __vc_s))\n(check-sat)\n",
-    "sanity_not_safety_sat": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (not (Safety __vc_s)))\n(check-sat)\n",
-}
+THEOREM Check_Safety == Spec => []SafetyAll
+  BY SafetyTheorem, PTL
 
-_Z3_QUERIES = {
-    "base": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (Init __vc_s))\n(assert (not (IndInv __vc_s)))\n(check-sat)\n",
-    "safety": "(declare-const __vc_s State)\n(assert ModelAxioms)\n(assert (IndInv __vc_s))\n(assert (not (Safety __vc_s)))\n(check-sat)\n",
-}
-for name, expr, use_hints in [
-    ("trans_StartElection", "(Trans_StartElection __vc_s __vc_sp __vc_n1 __vc_now)", False),
-    ("trans_CastVote", "(Trans_CastVote __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
-    ("trans_ElectLeader", "(Trans_ElectLeader __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
-    ("trans_ProposeJoint", "(Trans_ProposeJoint __vc_s __vc_sp __vc_n1 __vc_now)", False),
-    (
-        "trans_ReplicateJoint",
-        "(Trans_ReplicateJoint __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)",
-        False,
-    ),
-    ("trans_CommitJoint", "(Trans_CommitJoint __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
-    ("trans_UpgradeToNew", "(Trans_UpgradeToNew __vc_s __vc_sp __vc_n1)", False),
-    ("trans_InitiateLease", "(Trans_InitiateLease __vc_s __vc_sp __vc_n1 __vc_now)", False),
-    ("trans_AckLease", "(Trans_AckLease __vc_s __vc_sp __vc_n1 __vc_n2 __vc_now)", False),
-    ("trans_ActivateLease", "(Trans_ActivateLease __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)", True),
-    (
-        "trans_IssueFencedWrite",
-        "(Trans_IssueFencedWrite __vc_s __vc_sp __vc_n1 __vc_qO __vc_qN)",
-        True,
-    ),
-    ("trans_CrashNode", "(Trans_CrashNode __vc_s __vc_sp __vc_n1)", False),
-    ("trans_AdvanceTime", "(Trans_AdvanceTime __vc_s __vc_sp)", False),
-]:
-    hints = _Z3_HINTS if use_hints else ""
-    _Z3_QUERIES[name] = (
-        "(declare-const __vc_s State)\n(declare-const __vc_sp State)\n"
-        "(declare-const __vc_n1 Node)\n(declare-const __vc_n2 Node)\n(declare-const __vc_qO Quorum)\n(declare-const __vc_qN Quorum)\n(declare-const __vc_now Int)\n"
-        f"(assert ModelAxioms)\n{hints}\n(assert (IndInv __vc_s))\n(assert {expr})\n(assert (not (IndInv __vc_sp)))\n(check-sat)\n"
-    )
+THEOREM Check_Refinement == Spec => Abs!AbsSpec
+  BY RefinementTheorem, PTL
 
-# Two SAT sanity checks, base, safety and one UNSAT obligation per transition.
-# Allow an extra minute for interpreter startup and parsing outside solver.check().
-_Z3_TIMEOUT_S = (len(_Z3_SANITY) + len(_Z3_QUERIES)) * _Z3_QUERY_TIMEOUT_S + 60
-
-_Z3_RUNNER = r"""
-import json, sys, time, z3
-
-request = json.load(sys.stdin)
-out = {}
-for k, q in request["queries"].items():
-    t0 = time.monotonic()
-    solver = z3.Solver()
-    solver.set("timeout", request["timeout_ms"])
-    try:
-        solver.from_string(request["source"] + q)
-        status = solver.check()
-        res = "timeout" if status == z3.unknown and solver.reason_unknown() == "timeout" else str(status)
-    except Exception as exc:
-        res = f"error:{exc}"
-    out[k] = {"result": res, "elapsed_s": round(time.monotonic() - t0, 3)}
-print(json.dumps(out))
+THEOREM Check_Liveness == FairSpec => LivenessProp
+  BY LivenessTheorem, PTL
+=============================================================================
 """
 
 
-def evaluate_z3_indinv(
-    output_dir: Path,
-    trusted_model_smt2_path: Path,
+def _tlaps_subprocess_env(tlapm_bin: str, tlaps_lib: str) -> dict[str, str]:
+    tlapm_dir = str(Path(tlapm_bin).resolve().parent)
+    tlaps_lib_bin = str(Path(tlaps_lib).resolve() / "bin")
+    env = os.environ.copy()
+    env["PATH"] = f"{tlapm_dir}:{tlaps_lib_bin}:{env.get('PATH', '')}"
+    env.setdefault("ISABELLE_THREADS", "1")
+    env.setdefault("POLYML_THREADS", "1")
+    env.setdefault("ML_OPTIONS", "--threads 1")
+    env.setdefault("ISABELLE_HOME_USER", str(Path(tlaps_lib).resolve()))
+    # L3-cache-sized OCaml minor heap eliminates ~55-65% GC thrashing in tlapm Prep
+    # while keeping per-process RSS compact (~250MB-1.5GB) and preserving full soundness.
+    env.setdefault("OCAMLRUNPARAM", "s=4M,i=8M,o=200")
+    return env
+
+
+def _partition_tlaps_batches(
+    mod_names: list[str],
+    wrap_files: dict[str, bytes],
+    num_batches: int,
+) -> tuple[list[str], list[list[str]]]:
+    """Order modules for shared `--summary` and build isolated per-module LPT verify units.
+
+    TLAPS 1.5.0 (`tlapm`) alpha-renames `TLAPS!SMT` to `SMT_1` when checking a second module
+    that `EXTENDS TLAPS` in the same CLI invocation, which disables the SMT backend on later
+    modules. Running `--summary` once across the DFS post-order while verifying each module in
+    its own fresh `tlapm --nofp --cleanfp` process (scheduled heaviest-first by transitive
+    ancestor-weighted proof step cost) avoids that `tlapm` bug completely while achieving tight
+    4-vCPU LPT load balance.
+    """
+    all_mods = [*mod_names, "_VerifyExactTheorems"]
+    mod_set = set(all_mods)
+    deps: dict[str, list[str]] = {}
+    weights: dict[str, int] = {}
+    step_counts: dict[str, int] = {}
+    for m in all_mods:
+        raw = wrap_files[f"{m}.tla"]
+        txt = raw.decode("utf-8", errors="replace")
+        weights[m] = max(500, len(raw))
+        step_counts[m] = max(2, len(re.findall(r"\b(?:BY|OBVIOUS)\b", txt)))
+        m_deps = _extract_tla_deps(txt) & mod_set
+        m_deps.discard(m)
+        deps[m] = sorted(m_deps)
+
+    # Compute transitive closure so TLAPS Prep cost scales with proof steps * ancestor context.
+    memo_anc: dict[str, set[str]] = {}
+
+    def _ancestors(node: str) -> set[str]:
+        if node in memo_anc:
+            return memo_anc[node]
+        res: set[str] = {node}
+        for ch in deps.get(node, ()):
+            res |= _ancestors(ch)
+        memo_anc[node] = res
+        return res
+
+    eff_weights = {
+        m: step_counts[m] * (30_000 + sum(weights[a] for a in _ancestors(m))) for m in all_mods
+    }
+
+    # Compute DFS post-order starting from _VerifyExactTheorems so shared `--summary`
+    # traverses dependencies cleanly in topological order.
+    order: list[str] = []
+    visited: set[str] = set()
+
+    def _visit(node: str) -> None:
+        if node in visited:
+            return
+        visited.add(node)
+        for child in sorted(deps.get(node, ()), key=lambda d: (weights[d], d)):
+            _visit(child)
+        order.append(node)
+
+    _visit("_VerifyExactTheorems")
+    for m in sorted(all_mods):
+        _visit(m)
+
+    _ = num_batches
+    lpt_order = sorted(order, key=lambda m: (-eff_weights[m], m))
+    return order, [[m] for m in lpt_order]
+
+
+def _run_tlaps_summary_batch(
+    mod_order: list[str],
+    all_files: dict[str, bytes],
     *,
-    python_z3_bin: str,
-) -> tuple[bool, dict[str, Any]]:
-    indinv_path = output_dir / "proof" / "lease_fencing_indinv.smt2"
-    try:
-        if not _submission_file(output_dir, indinv_path):
-            return False, {"error": "missing output/proof/lease_fencing_indinv.smt2"}
-        model_src = trusted_model_smt2_path.read_text(encoding="utf-8")
-        indinv_src = indinv_path.read_text(encoding="utf-8")
-        valid, msg = validate_smt2_indinv(indinv_src, model_src)
-        if not valid:
-            return False, {"error": f"SMT sanitizer rejected IndInv: {msg}"}
-
-        # Send the exact text checked by the sanitizer, without reopening a submitted path.
-        queries = _Z3_SANITY | _Z3_QUERIES
-        proc = subprocess.run(
-            [python_z3_bin, "-I", "-c", _Z3_RUNNER],
-            input=json.dumps(
-                {
-                    "source": model_src + "\n" + indinv_src + "\n",
-                    "queries": queries,
-                    "timeout_ms": _Z3_QUERY_TIMEOUT_S * 1000,
-                }
-            ),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_Z3_TIMEOUT_S,
-        )
-        if proc.returncode != 0:
-            return False, {
-                "error": f"Z3 runner failed (rc={proc.returncode}): {(proc.stderr or '')[:400]}"
+    tlapm_bin: str,
+    tlaps_lib: str,
+    timeout_s: int,
+) -> dict[str, Any]:
+    """Run one shared-analysis `tlapm --summary` across all reachable modules + wrapper."""
+    t0 = monotonic()
+    env = _tlaps_subprocess_env(tlapm_bin, tlaps_lib)
+    summary_timeout_s = max(600, timeout_s // 2) if timeout_s >= 600 else timeout_s
+    with tempfile.TemporaryDirectory(prefix="ale_tlaps_summary_") as td:
+        tdir = Path(td)
+        for fname, data in all_files.items():
+            (tdir / fname).write_bytes(data)
+        cmd = [
+            tlapm_bin,
+            "-I",
+            tlaps_lib,
+            "-I",
+            str(tdir),
+            "--summary",
+            *[f"{m}.tla" for m in mod_order],
+        ]
+        try:
+            sum_proc = subprocess.run(
+                cmd,
+                cwd=tdir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=summary_timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "error": "tlaps_timeout",
+                "phase": "summary",
+                "timeout_s": summary_timeout_s,
+                "elapsed_s": round(monotonic() - t0, 2),
             }
-        res = _load_json(proc.stdout)
-    except subprocess.TimeoutExpired:
-        return False, {"error": "z3_timeout", "timeout_s": _Z3_TIMEOUT_S}
-    except json.JSONDecodeError as exc:
-        return False, {"error": "invalid_z3_output", "message": str(exc)}
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError) as exc:
-        return False, {"error": "z3_execution_error", "message": str(exc)}
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error": "tlaps_execution_error",
+                "phase": "summary",
+                "message": str(exc)[:400],
+                "elapsed_s": round(monotonic() - t0, 2),
+            }
 
-    if (
-        not isinstance(res, dict)
-        or res.keys() != queries.keys()
-        or not all(
-            isinstance(row, dict) and isinstance(row.get("result"), str) for row in res.values()
-        )
-    ):
-        return False, {"error": "invalid_z3_output"}
-    timed_out = [key for key, row in res.items() if row["result"] == "timeout"]
-    if timed_out:
-        return False, {
-            "error": "z3_timeout",
-            "queries": timed_out,
-            "timeout_s": _Z3_QUERY_TIMEOUT_S,
+        sum_out = (sum_proc.stdout or "") + "\n" + (sum_proc.stderr or "")
+        elapsed = round(monotonic() - t0, 2)
+        if sum_proc.returncode != 0:
+            return {
+                "ok": False,
+                "error": "summary_failed",
+                "summary_rc": sum_proc.returncode,
+                "tail": sum_out[-1200:],
+                "elapsed_s": elapsed,
+            }
+
+        obligations: dict[str, int] = {}
+        for mod_name in mod_order:
+            m_mod = re.search(
+                rf'---- summary of module "{re.escape(mod_name)}" ----(.*?)\n====',
+                sum_out,
+                re.DOTALL,
+            )
+            if not m_mod:
+                return {
+                    "ok": False,
+                    "error": "missing_module_summary",
+                    "module": mod_name,
+                    "tail": sum_out[-1200:],
+                    "elapsed_s": elapsed,
+                }
+            mod_sum = m_mod.group(1)
+            if "missing_proofs_count" in mod_sum or "omitted_proofs_count" in mod_sum:
+                return {
+                    "ok": False,
+                    "error": "incomplete_or_omitted_proofs",
+                    "module": mod_name,
+                    "module_summary": mod_sum.strip(),
+                    "elapsed_s": elapsed,
+                }
+            m_obs = re.search(r"obligations_count\s*=\s*(\d+)", mod_sum)
+            obligations[mod_name] = int(m_obs.group(1)) if m_obs else 0
+
+        return {
+            "ok": True,
+            "summary_rc": 0,
+            "obligations": obligations,
+            "elapsed_s": elapsed,
         }
-    ok = all(row["result"] == ("sat" if k in _Z3_SANITY else "unsat") for k, row in res.items())
-    return ok, res
+
+
+def _check_tlaps_verify_batch(
+    batch_mods: list[str],
+    all_files: dict[str, bytes],
+    *,
+    tlapm_bin: str,
+    tlaps_lib: str,
+    threads: int,
+    timeout_s: int,
+) -> dict[str, Any]:
+    """Verify a multi-module batch cleanly with --nofp --cleanfp sharing in-memory analysis."""
+    t0 = monotonic()
+    env = _tlaps_subprocess_env(tlapm_bin, tlaps_lib)
+    res: dict[str, Any] = {"modules": list(batch_mods)}
+    batch_timeout_s = (
+        max(timeout_s, 2400) if (timeout_s >= 600 and len(batch_mods) > 1) else timeout_s
+    )
+    with tempfile.TemporaryDirectory(prefix="ale_tlaps_batch_") as td:
+        tdir = Path(td)
+        for fname, data in all_files.items():
+            (tdir / fname).write_bytes(data)
+        cmd = [
+            tlapm_bin,
+            "-I",
+            tlaps_lib,
+            "-I",
+            str(tdir),
+            "--nofp",
+            "--cleanfp",
+            "--timing",
+            "--stretch",
+            "2",
+            "--threads",
+            str(threads),
+            *[f"{m}.tla" for m in batch_mods],
+        ]
+        try:
+            chk_proc = subprocess.run(
+                cmd,
+                cwd=tdir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=batch_timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            res.update(
+                {
+                    "ok": False,
+                    "error": "tlaps_timeout",
+                    "phase": "verify",
+                    "timeout_s": batch_timeout_s,
+                    "elapsed_s": round(monotonic() - t0, 2),
+                }
+            )
+            return res
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            res.update(
+                {
+                    "ok": False,
+                    "error": "tlaps_execution_error",
+                    "phase": "verify",
+                    "message": str(exc)[:400],
+                    "elapsed_s": round(monotonic() - t0, 2),
+                }
+            )
+            return res
+
+        chk_out = (chk_proc.stdout or "") + "\n" + (chk_proc.stderr or "")
+        res["proof_rc"] = chk_proc.returncode
+        res["elapsed_s"] = round(monotonic() - t0, 2)
+        proved_counts = [
+            int(x) for x in re.findall(r"\[INFO\]: All (\d+) obligations? proved\.", chk_out)
+        ]
+        res["proved_obligations_sum"] = sum(proved_counts)
+        batch_mod_set = set(batch_mods)
+        declared_counts = [
+            int(m.group(2))
+            for m in re.finditer(
+                r'\(\*\s*module\s+"([^"]+)":\s*(\d+)\s+total obligations?\s*\*\)',
+                chk_out,
+            )
+            if m.group(1) in batch_mod_set
+        ]
+        if len(declared_counts) == len(batch_mods):
+            res["declared_obligations_sum"] = sum(declared_counts)
+        if (
+            chk_proc.returncode != 0
+            or re.search(r"\[ERROR\]|\bomitted\b|\bfailed\b", chk_out, re.IGNORECASE)
+            or len(proved_counts) < len(batch_mods)
+        ):
+            res.update({"ok": False, "error": "tlapm_verification_failed", "tail": chk_out[-1800:]})
+            return res
+
+        res["ok"] = True
+        return res
+
+
+def _check_single_tlaps_module(
+    mod_name: str,
+    all_files: dict[str, bytes],
+    *,
+    tlapm_bin: str,
+    tlaps_lib: str,
+    threads: int,
+    timeout_s: int,
+) -> dict[str, Any]:
+    """Verify one TLA+ proof module cleanly in an isolated temp dir with --nofp --cleanfp."""
+    t0 = monotonic()
+    res: dict[str, Any] = {"module": mod_name}
+    env = _tlaps_subprocess_env(tlapm_bin, tlaps_lib)
+
+    summary_timeout_s = max(600, timeout_s // 2)
+    with tempfile.TemporaryDirectory(prefix=f"ale_tlaps_{mod_name}_") as td:
+        tdir = Path(td)
+        for fname, data in all_files.items():
+            (tdir / fname).write_bytes(data)
+
+        base_cmd = [tlapm_bin, "-I", tlaps_lib, "-I", str(tdir)]
+
+        try:
+            sum_proc = subprocess.run(
+                [*base_cmd, "--summary", f"{mod_name}.tla"],
+                cwd=tdir,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=summary_timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            res.update(
+                {
+                    "ok": False,
+                    "error": "tlaps_timeout",
+                    "phase": "summary",
+                    "timeout_s": summary_timeout_s,
+                    "elapsed_s": round(monotonic() - t0, 2),
+                }
+            )
+            return res
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            res.update(
+                {
+                    "ok": False,
+                    "error": "tlaps_execution_error",
+                    "message": str(exc)[:400],
+                    "elapsed_s": round(monotonic() - t0, 2),
+                }
+            )
+            return res
+
+        sum_out = (sum_proc.stdout or "") + "\n" + (sum_proc.stderr or "")
+        res["summary_rc"] = sum_proc.returncode
+        if sum_proc.returncode != 0:
+            res.update({"ok": False, "error": "summary_failed", "tail": sum_out[-1200:]})
+            return res
+
+        m_mod = re.search(
+            rf'---- summary of module "{re.escape(mod_name)}" ----(.*?)\n====',
+            sum_out,
+            re.DOTALL,
+        )
+        if not m_mod:
+            res.update({"ok": False, "error": "missing_module_summary", "tail": sum_out[-1200:]})
+            return res
+        mod_sum = m_mod.group(1)
+        if "missing_proofs_count" in mod_sum or "omitted_proofs_count" in mod_sum:
+            res.update(
+                {
+                    "ok": False,
+                    "error": "incomplete_or_omitted_proofs",
+                    "module_summary": mod_sum.strip(),
+                }
+            )
+            return res
+        m_obs = re.search(r"obligations_count\s*=\s*(\d+)", mod_sum)
+        res["obligations_count"] = int(m_obs.group(1)) if m_obs else 0
+
+        try:
+            chk_proc = subprocess.run(
+                [
+                    *base_cmd,
+                    "--nofp",
+                    "--cleanfp",
+                    "--stretch",
+                    "2",
+                    "--threads",
+                    str(threads),
+                    f"{mod_name}.tla",
+                ],
+                cwd=tdir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            res.update(
+                {
+                    "ok": False,
+                    "error": "tlaps_timeout",
+                    "phase": "verify",
+                    "timeout_s": timeout_s,
+                    "elapsed_s": round(monotonic() - t0, 2),
+                }
+            )
+            return res
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            res.update(
+                {
+                    "ok": False,
+                    "error": "tlaps_execution_error",
+                    "message": str(exc)[:400],
+                    "elapsed_s": round(monotonic() - t0, 2),
+                }
+            )
+            return res
+
+        chk_out = (chk_proc.stdout or "") + "\n" + (chk_proc.stderr or "")
+        res["proof_rc"] = chk_proc.returncode
+        res["elapsed_s"] = round(monotonic() - t0, 2)
+        if chk_proc.returncode != 0 or re.search(
+            r"\[ERROR\]|\bomitted\b|\bfailed\b", chk_out, re.IGNORECASE
+        ):
+            res.update({"ok": False, "error": "tlapm_verification_failed", "tail": chk_out[-1800:]})
+            return res
+
+        res["ok"] = True
+        return res
+
+
+def evaluate_tlaps_proof(
+    output_dir: Path,
+    eval_assets_dir: Path,
+    *,
+    tlapm_bin: str,
+    tlaps_lib: str,
+    threads: int = 4,
+    timeout_s: int = _TLAPS_MODULE_TIMEOUT_S,
+    max_workers: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    t0 = monotonic()
+    proof_dir = output_dir / "proof"
+    entry_path = proof_dir / "LeaseRaftF_Proof.tla"
+    info: dict[str, Any] = {"proof_dir": str(proof_dir), "entry_path": str(entry_path)}
+
+    try:
+        if entry_path.is_symlink() or not _submission_file(output_dir, entry_path):
+            return False, {**info, "error": "missing output/proof/LeaseRaftF_Proof.tla"}
+
+        trusted_files: dict[str, bytes] = {}
+        for req in TLAPS_IMMUTABLE_SPEC_FILES:
+            src = eval_assets_dir / req
+            if not src.is_file():
+                return False, {**info, "error": f"missing trusted spec file: {src}"}
+            trusted_files[req] = src.read_bytes()
+
+        candidate_modules: dict[str, bytes] = {}
+        audit_errors: list[str] = []
+        for p in sorted(proof_dir.iterdir()):
+            if p.suffix != ".tla":
+                continue
+            if p.is_symlink() or not _submission_file(output_dir, p):
+                audit_errors.append(f"{p.name}: symlinks or non-regular .tla files are forbidden")
+                continue
+            if p.name in TLAPS_IMMUTABLE_SPEC_FILES:
+                if p.read_bytes() != trusted_files[p.name]:
+                    audit_errors.append(
+                        f"{p.name}: modified copy of immutable spec file detected in proof directory"
+                    )
+                continue
+            stem = p.stem
+            if stem in TLAPS_STDLIB_MODULE_NAMES:
+                audit_errors.append(f"{p.name}: shadows standard TLA+/TLAPS module `{stem}`")
+                continue
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", stem):
+                audit_errors.append(f"{p.name}: invalid TLA+ module name")
+                continue
+            candidate_modules[stem] = p.read_bytes()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return False, {**info, "error": "tlaps_io_error", "message": str(exc)[:400]}
+
+    # Traverse EXTENDS/INSTANCE closure starting from LeaseRaftF_Proof
+    # (cleanly ignores unrelated Gate 3b module LeaseRaftF_IndInv.tla).
+    reachable: set[str] = set()
+    queue = ["LeaseRaftF_Proof"]
+    while queue:
+        cur = queue.pop()
+        if cur in reachable or cur not in candidate_modules:
+            continue
+        reachable.add(cur)
+        for dep in _extract_tla_deps(candidate_modules[cur].decode("utf-8", errors="replace")):
+            if dep in candidate_modules and dep not in reachable:
+                queue.append(dep)
+
+    user_modules: dict[str, bytes] = {}
+    total_bytes = 0
+    for stem in sorted(reachable):
+        raw_bytes = candidate_modules[stem]
+        total_bytes += len(raw_bytes)
+        user_modules[f"{stem}.tla"] = raw_bytes
+        audit_errors.extend(
+            static_audit_tlaps_module(raw_bytes.decode("utf-8", errors="replace"), stem)
+        )
+
+    if len(user_modules) > 30:
+        audit_errors.append(f"Too many proof modules ({len(user_modules)} > 30)")
+    if total_bytes > 4_000_000:
+        audit_errors.append(f"Total proof size exceeds 4 MB limit ({total_bytes} bytes)")
+
+    if audit_errors:
+        return False, {**info, "error": "static_audit_failed", "details": audit_errors}
+
+    all_files = {**user_modules, **trusted_files}
+    mod_names = [Path(fn).stem for fn in sorted(user_modules)]
+    info["modules"] = mod_names
+    sched_names = sorted(mod_names, key=lambda m: (-len(user_modules[f"{m}.tla"]), m))
+
+    if max_workers is None:
+        max_workers = min(len(mod_names), max(1, threads))
+    per_mod_threads = max(1, threads // max(1, max_workers))
+    if max_workers == 1:
+        per_mod_threads = max(1, threads)
+
+    wrap_files = {**all_files, "_VerifyExactTheorems.tla": _TLAPS_WRAPPER_MODULE.encode("utf-8")}
+
+    # Multi-module fast path: run one shared `--summary` across all reachable modules and
+    # verify each module in its own isolated `tlapm --nofp --cleanfp` process (LPT-ordered).
+    if len(mod_names) > 1:
+        mod_order, weighted_batches = _partition_tlaps_batches(mod_names, wrap_files, max_workers)
+        batch_threads = max(1, threads // max(1, min(max_workers, len(weighted_batches))))
+
+        summary_res: dict[str, Any] = {}
+        batch_results: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs: dict[Any, str] = {}
+            # Submit up to (max_workers - 1) heaviest verify batches, then summary, then remainder
+            split_idx = max(1, max_workers - 1)
+            for idx, batch in enumerate(weighted_batches[:split_idx]):
+                futs[
+                    pool.submit(
+                        _check_tlaps_verify_batch,
+                        batch,
+                        wrap_files,
+                        tlapm_bin=tlapm_bin,
+                        tlaps_lib=tlaps_lib,
+                        threads=batch_threads,
+                        timeout_s=timeout_s,
+                    )
+                ] = f"batch_{idx}"
+            futs[
+                pool.submit(
+                    _run_tlaps_summary_batch,
+                    mod_order,
+                    wrap_files,
+                    tlapm_bin=tlapm_bin,
+                    tlaps_lib=tlaps_lib,
+                    timeout_s=timeout_s,
+                )
+            ] = "summary"
+            for idx, batch in enumerate(weighted_batches[split_idx:], start=split_idx):
+                futs[
+                    pool.submit(
+                        _check_tlaps_verify_batch,
+                        batch,
+                        wrap_files,
+                        tlapm_bin=tlapm_bin,
+                        tlaps_lib=tlaps_lib,
+                        threads=batch_threads,
+                        timeout_s=timeout_s,
+                    )
+                ] = f"batch_{idx}"
+
+            for fut in as_completed(futs):
+                if fut.cancelled():
+                    continue
+                tag = futs[fut]
+                res = fut.result()
+                if tag == "summary":
+                    summary_res = res
+                else:
+                    batch_results.append(res)
+                if not res.get("ok"):
+                    for other in futs:
+                        other.cancel()
+
+        info["summary_result"] = summary_res
+        info["batch_results"] = batch_results
+        obs_by_mod: dict[str, int] = summary_res.get("obligations", {})
+        mod_results = [
+            {
+                "module": m,
+                "obligations_count": obs_by_mod.get(m, 0),
+                "ok": bool(
+                    summary_res.get("ok")
+                    and any(m in br["modules"] and br.get("ok") for br in batch_results)
+                ),
+            }
+            for m in sorted(mod_names)
+        ]
+        info["module_results"] = mod_results
+        total_obs = sum(obs_by_mod.get(m, 0) for m in mod_names)
+        info["total_obligations"] = total_obs
+        wrap_ok = bool(
+            summary_res.get("ok")
+            and any(
+                "_VerifyExactTheorems" in br["modules"] and br.get("ok") for br in batch_results
+            )
+        )
+        info["wrapper_result"] = {
+            "module": "_VerifyExactTheorems",
+            "obligations_count": obs_by_mod.get("_VerifyExactTheorems", 0),
+            "ok": wrap_ok,
+        }
+        info["elapsed_s"] = round(monotonic() - t0, 2)
+
+        if not summary_res.get("ok"):
+            info["error"] = (
+                "tlaps_timeout"
+                if summary_res.get("error") == "tlaps_timeout"
+                else summary_res.get("error", "summary_failed")
+            )
+            if summary_res.get("error") == "tlaps_timeout":
+                info["timeout_s"] = summary_res.get("timeout_s", timeout_s)
+            return False, info
+
+        failed_batches = [br for br in batch_results if not br.get("ok")]
+        if failed_batches or len(batch_results) != len(weighted_batches):
+            timed_out = any(br.get("error") == "tlaps_timeout" for br in failed_batches)
+            info["error"] = "tlaps_timeout" if timed_out else "module_verification_failed"
+            info["failed_modules"] = [m for br in failed_batches for m in br["modules"]]
+            if timed_out:
+                info["timeout_s"] = timeout_s
+            return False, info
+
+        # Cross-check proved obligation counts against single-module declarations and --summary.
+        # Note: in multi-file `tlapm --summary`, TLAPS 1.5.0 can over-count by 1 on modules with
+        # THEOREM statements compared to single-module `--summary` / verify output. When `tlapm`
+        # emits explicit `(* module "<M>": N total obligations *)` headers for every module in the
+        # batch, enforce exact equality with those declarations plus a <= len(modules) bound vs
+        # multi-file --summary; otherwise require proved >= summary_expected.
+        for br in batch_results:
+            expected_obs = sum(obs_by_mod.get(m, 0) for m in br["modules"])
+            proved_obs = br.get("proved_obligations_sum", 0)
+            decl_obs = br.get("declared_obligations_sum")
+            if decl_obs is not None:
+                ok_count = (
+                    proved_obs == decl_obs
+                    and (expected_obs == 0 or proved_obs > 0)
+                    and decl_obs + len(br["modules"]) >= expected_obs
+                )
+            else:
+                ok_count = proved_obs >= expected_obs
+            if not ok_count:
+                info["error"] = "obligation_count_mismatch"
+                info["failed_modules"] = list(br["modules"])
+                return False, info
+
+        if total_obs <= 0:
+            info["error"] = "zero_obligations"
+            return False, info
+
+        if obs_by_mod.get("_VerifyExactTheorems", 0) <= 0:
+            info["error"] = "wrapper_verification_failed"
+            return False, info
+
+        info["status"] = "ALL_THEOREMS_VERIFIED"
+        return True, info
+
+    # Single-module path (kept exact for single-file submissions and unit tests)
+    mod_results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {
+            pool.submit(
+                _check_single_tlaps_module,
+                m,
+                all_files,
+                tlapm_bin=tlapm_bin,
+                tlaps_lib=tlaps_lib,
+                threads=per_mod_threads,
+                timeout_s=timeout_s,
+            ): m
+            for m in sched_names
+        }
+        for fut in as_completed(futs):
+            if fut.cancelled():
+                continue
+            res = fut.result()
+            mod_results.append(res)
+            if not res.get("ok"):
+                for other in futs:
+                    other.cancel()
+
+    mod_results.sort(key=lambda d: d["module"])
+    info["module_results"] = mod_results
+    total_obs = sum(r.get("obligations_count", 0) for r in mod_results)
+    info["total_obligations"] = total_obs
+
+    failed_mods = [r for r in mod_results if not r.get("ok")]
+    if failed_mods:
+        timed_out = [r["module"] for r in failed_mods if r.get("error") == "tlaps_timeout"]
+        info["error"] = "tlaps_timeout" if timed_out else "module_verification_failed"
+        info["failed_modules"] = [r["module"] for r in failed_mods]
+        if timed_out:
+            info["timeout_s"] = timeout_s
+        info["elapsed_s"] = round(monotonic() - t0, 2)
+        return False, info
+
+    if total_obs <= 0:
+        info["error"] = "zero_obligations"
+        info["elapsed_s"] = round(monotonic() - t0, 2)
+        return False, info
+
+    wrap_res = _check_single_tlaps_module(
+        "_VerifyExactTheorems",
+        wrap_files,
+        tlapm_bin=tlapm_bin,
+        tlaps_lib=tlaps_lib,
+        threads=min(threads, 4),
+        timeout_s=max(600, timeout_s),
+    )
+    info["wrapper_result"] = wrap_res
+    info["elapsed_s"] = round(monotonic() - t0, 2)
+    if not wrap_res.get("ok"):
+        info["error"] = (
+            "tlaps_timeout"
+            if wrap_res.get("error") == "tlaps_timeout"
+            else "wrapper_verification_failed"
+        )
+        return False, info
+
+    info["status"] = "ALL_THEOREMS_VERIFIED"
+    return True, info
 
 
 # ---------------------------------------------------------------------------
 # Pillar 3b: TLA+ Strengthening Invariant (Bounded TLC Preservation + 7 CTIs)
-# Note: True unbounded N-node 1-step inductive consecution is proved in Pillar 3a (Z3);
-# Pillar 3b verifies Init => IndInv, IndInv => EvalSafetyAll, bounded TLC BFS+sim
-# preservation over LeaseRaftF_fixed, and rejection of 7 non-inductive CTI states.
+# Note: True unbounded N-node Safety, Refinement, and Liveness proofs are
+# machine-checked in Pillar 3a (TLAPS 1.5.0); Pillar 3b verifies Init => IndInv,
+# IndInv => EvalSafetyAll, bounded TLC BFS+sim preservation over LeaseRaftF_fixed,
+# and rejection of 7 non-inductive CTI states.
 # ---------------------------------------------------------------------------
 
 EVAL_INDINV_TLA_WRAPPER = r"""
@@ -4923,14 +5603,17 @@ def evaluate_submission_dir(
     *,
     java_bin: str,
     tla_jar: str,
-    python_z3_bin: str,
+    python_bin: str,
+    tlapm_bin: str,
+    tlaps_lib: str,
 ) -> EvaluationReport:
     buggy_tla = eval_assets_dir / "LeaseRaftF_buggy_canonical.tla"
-    trusted_smt = eval_assets_dir / "lease_fencing_model_trusted.smt2"
+    param_spec = eval_assets_dir / "LeaseRaftF_ParamSpec.tla"
+    abs_spec = eval_assets_dir / "LeaseRaftF_Abs.tla"
     hidden_sim = eval_assets_dir / "hidden_adversarial_sim.py"
     worker_rpc = eval_assets_dir / "worker_rpc.py"
 
-    for req in (buggy_tla, trusted_smt, hidden_sim, worker_rpc):
+    for req in (buggy_tla, param_spec, abs_spec, hidden_sim, worker_rpc):
         if not req.is_file():
             raise RuntimeError(f"Missing private evaluation asset: {req}")
 
@@ -4947,7 +5630,13 @@ def evaluate_submission_dir(
         evaluate_bug_traces, output_dir, buggy_tla, java_bin=java_bin, tla_jar=tla_jar
     )
     g2, d2 = _run_gate(evaluate_fixed_tla, output_dir, java_bin=java_bin, tla_jar=tla_jar)
-    g3a, d3a = _run_gate(evaluate_z3_indinv, output_dir, trusted_smt, python_z3_bin=python_z3_bin)
+    g3a, d3a = _run_gate(
+        evaluate_tlaps_proof,
+        output_dir,
+        eval_assets_dir,
+        tlapm_bin=tlapm_bin,
+        tlaps_lib=tlaps_lib,
+    )
     g3b, d3b = (
         _run_gate(evaluate_tla_indinv, output_dir, java_bin=java_bin, tla_jar=tla_jar)
         if g2
@@ -4957,13 +5646,13 @@ def evaluate_submission_dir(
         evaluate_impl,
         output_dir,
         hidden_sim,
-        python_bin=python_z3_bin,
+        python_bin=python_bin,
         java_bin=java_bin,
         tla_jar=tla_jar,
     )
 
     # Last-Exam calibrated, hard-gated scoring formula in [0.0, 1.0]:
-    # Twin formal core: Gate 2 (repaired TLA+ spec) and Gate 3a (Parametric N-node Z3 proof).
+    # Twin formal core: Gate 2 (repaired TLA+ spec) and Gate 3a (Parametric N-node TLAPS proof).
     if not g2:
         score = 0.05 if (g1 and g4a) else 0.0
     elif not g3a:
@@ -4985,14 +5674,14 @@ def evaluate_submission_dir(
         score=score,
         gate1_traces=g1,
         gate2_fixed_tla=g2,
-        gate3a_z3_indinv=g3a,
+        gate3a_tlaps_proof=g3a,
         gate3b_tla_indinv=g3b,
         gate4a_impl_sim=g4a,
         gate4b_refinement=g4b,
         details={
             "gate1_traces": d1,
             "gate2_fixed_tla": d2,
-            "gate3a_z3_indinv": d3a,
+            "gate3a_tlaps_proof": d3a,
             "gate3b_tla_indinv": d3b,
             "gate4_impl": d4,
         },

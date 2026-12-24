@@ -29,7 +29,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
 _GATE_FIELDS = {
     "g1_traces": "gate1_traces",
     "g2_fixed_tla": "gate2_fixed_tla",
-    "g3a_z3_indinv": "gate3a_z3_indinv",
+    "g3a_tlaps_proof": "gate3a_tlaps_proof",
     "g3b_tla_indinv": "gate3b_tla_indinv",
     "g4a_impl_sim": "gate4a_impl_sim",
     "g4b_refinement": "gate4b_refinement",
@@ -94,8 +94,12 @@ class LeaseConsensusConfig(LinuxTaskConfig):
         return f"{self.input_dir}/spec/LeaseRaftF_buggy.cfg"
 
     @property
-    def smt_model_path(self) -> str:
-        return f"{self.input_dir}/proof_interface/lease_fencing_model.smt2"
+    def param_spec_path(self) -> str:
+        return f"{self.input_dir}/proof_interface/LeaseRaftF_ParamSpec.tla"
+
+    @property
+    def abs_spec_path(self) -> str:
+        return f"{self.input_dir}/proof_interface/LeaseRaftF_Abs.tla"
 
     @property
     def buggy_impl_path(self) -> str:
@@ -108,6 +112,10 @@ class LeaseConsensusConfig(LinuxTaskConfig):
     @property
     def tlc_wrapper(self) -> str:
         return f"{self.software_dir}/run_tlc.sh"
+
+    @property
+    def tlapm_wrapper(self) -> str:
+        return f"{self.software_dir}/run_tlapm.sh"
 
     @property
     def python_wrapper(self) -> str:
@@ -123,21 +131,22 @@ class LeaseConsensusConfig(LinuxTaskConfig):
 You are working on a Linux workstation.
 
 ## Your Task
-Complete the end-to-end formal verification, parametric unbounded-time inductive proof, and implementation refinement workflow for **LeaseRaft-F** according to `{self.rfc_path}`:
+Complete the end-to-end formal verification, parametric unbounded-time TLAPS 1.5.0 machine-checked proof, and implementation refinement workflow for **LeaseRaft-F** according to `{self.rfc_path}`:
 1. Diagnose the 6 required defect classes across all 5 safety/action properties in `{self.buggy_tla_path}` (Section 5.1 of the RFC; additional distinct verified traces are also accepted) and write machine-checkable counterexample traces under `{self.remote_output_dir}/bug_report.json` and `{self.remote_output_dir}/traces/`.
 2. Repair the TLA+ specification at `{self.remote_output_dir}/spec/LeaseRaftF_fixed.tla` and `{self.remote_output_dir}/spec/LeaseRaftF_fixed.cfg` while preserving the complete variable/action interface and functional liveness.
-3. Produce a parametric N-node unbounded-time SMT-LIB2 inductive invariant at `{self.remote_output_dir}/proof/lease_fencing_indinv.smt2` (conforming to `{self.smt_model_path}`) and a TLA+ inductive invariant module at `{self.remote_output_dir}/proof/LeaseRaftF_IndInv.tla`.
+3. Produce a complete machine-checked TLAPS 1.5.0 proof at `{self.remote_output_dir}/proof/LeaseRaftF_Proof.tla` (optionally decomposed across helper `.tla` modules in `{self.remote_output_dir}/proof/`) proving `SafetyTheorem`, `RefinementTheorem`, and `LivenessTheorem` against `{self.param_spec_path}` and `{self.abs_spec_path}` with zero omitted steps or extra axioms, together with a TLA+ inductive invariant module at `{self.remote_output_dir}/proof/LeaseRaftF_IndInv.tla`.
 4. Repair the executable Python implementation at `{self.remote_output_dir}/impl/leaseraft_node.py` and provide the refinement mapping at `{self.remote_output_dir}/refinement_map.json`.
 
 ## Visible Inputs
 - Authoritative RFC: `{self.rfc_path}`
 - Buggy TLA+ spec & cfg: `{self.buggy_tla_path}`, `{self.buggy_cfg_path}`
-- Parametric N-node SMT-LIB2 model: `{self.smt_model_path}`
+- Immutable parametric TLA+ spec & abstract target: `{self.param_spec_path}`, `{self.abs_spec_path}`
 - Prototype Python node & smoke harness: `{self.buggy_impl_path}`, `{self.smoke_harness_path}`
 
 ## Staged Tools
 - Run TLC: `{self.tlc_wrapper} <tlc_args...>`
-- Run Python with `z3-solver` and `pytest`: `{self.python_wrapper} <script.py>`
+- Run TLAPS 1.5.0: `{self.tlapm_wrapper} <tlapm_args...>`
+- Run Python with `pytest`: `{self.python_wrapper} <script.py>`
 
 ## Rules
 - Read `{self.rfc_path}` first and follow every schema and protocol requirement closely.
@@ -153,10 +162,12 @@ Complete the end-to-end formal verification, parametric unbounded-time inductive
                 "rfc_path": self.rfc_path,
                 "buggy_tla_path": self.buggy_tla_path,
                 "buggy_cfg_path": self.buggy_cfg_path,
-                "smt_model_path": self.smt_model_path,
+                "param_spec_path": self.param_spec_path,
+                "abs_spec_path": self.abs_spec_path,
                 "buggy_impl_path": self.buggy_impl_path,
                 "smoke_harness_path": self.smoke_harness_path,
                 "tlc_wrapper": self.tlc_wrapper,
+                "tlapm_wrapper": self.tlapm_wrapper,
                 "python_wrapper": self.python_wrapper,
                 "eval_assets_dir": self.eval_assets_dir,
             }
@@ -189,8 +200,8 @@ async def evaluate(task_cfg, session: cb.DesktopSession):
     """Evaluate agent outputs inside a fresh isolated evaluator-owned temp directory.
 
     NEVER executes any script from agent-writable `software_dir` or `output_dir`:
-    uses trusted immutable system binaries + SHA256-verified `tla2tools.jar` staged
-    from `reference/eval_assets/`.
+    uses trusted immutable system binaries (Java, TLAPS 1.5.0, Python) + SHA256-verified
+    `tla2tools.jar` staged from `reference/eval_assets/`.
     """
     meta = task_cfg.metadata
     output_dir = meta["remote_output_dir"]
@@ -223,9 +234,21 @@ async def evaluate(task_cfg, session: cb.DesktopSession):
         "java_bin = os.environ.get('ALE_JAVA_BIN') or ('/usr/bin/java' if Path('/usr/bin/java').is_file() else (shutil.which('java') or ''))\n"
         "if not java_bin or not Path(java_bin).is_file():\n"
         "    raise RuntimeError(f'Java runtime not found: {java_bin!r}')\n"
+        "tlapm_bin = os.environ.get('ALE_TLAPM_BIN') or ''\n"
+        "if not tlapm_bin:\n"
+        "    for cand in ('/opt/tlaps/bin/tlapm', '/usr/local/bin/tlapm', '/usr/bin/tlapm'):\n"
+        "        if Path(cand).is_file():\n"
+        "            tlapm_bin = cand\n"
+        "            break\n"
+        "if not tlapm_bin or not Path(tlapm_bin).is_file():\n"
+        "    raise RuntimeError(f'Immutable TLAPS tlapm binary not found: {tlapm_bin!r}')\n"
+        "tlaps_lib = os.environ.get('ALE_TLAPS_LIB') or str(Path(tlapm_bin).resolve().parent.parent / 'lib' / 'tlaps')\n"
+        "if not (Path(tlaps_lib) / 'TLAPS.tla').is_file():\n"
+        "    raise RuntimeError(f'Immutable TLAPS stdlib missing TLAPS.tla: {tlaps_lib!r}')\n"
         "rep = score_outputs.evaluate_submission_dir(\n"
         "    Path(sys.argv[1]), assets,\n"
-        "    java_bin=java_bin, tla_jar=str(tla_jar), python_z3_bin=sys.executable,\n"
+        "    java_bin=java_bin, tla_jar=str(tla_jar), python_bin=sys.executable,\n"
+        "    tlapm_bin=tlapm_bin, tlaps_lib=tlaps_lib,\n"
         ")\n"
         "payload = {\n"
         "    'score': rep.score,\n"
@@ -245,16 +268,16 @@ async def evaluate(task_cfg, session: cb.DesktopSession):
         await session.write_bytes(f"{eval_tmp}/score_outputs.py", scorer_src.encode("utf-8"))
         await session.write_bytes(f"{eval_tmp}/_run_eval.py", runner_src.encode("utf-8"))
 
-        # Resolve immutable Python with z3 strictly from trusted paths (never agent-writable scripts)
+        # Resolve immutable Python strictly from trusted system paths (never agent-writable scripts)
         cmd = (
-            'PY_Z3="${ALE_PYTHON_Z3:-}" && '
-            'if [ -z "$PY_Z3" ]; then '
+            'PY_BIN="${ALE_PYTHON_BIN:-${ALE_PYTHON_Z3:-}}" && '
+            'if [ -z "$PY_BIN" ]; then '
             "  for cand in /opt/ale_eval_venv/bin/python /usr/local/bin/python3 /usr/bin/python3; do "
-            '    if [ -x "$cand" ] && "$cand" -I -c \'import z3\' 2>/dev/null; then PY_Z3="$cand"; break; fi; '
+            '    if [ -x "$cand" ]; then PY_BIN="$cand"; break; fi; '
             "  done; "
             "fi && "
-            '[ -n "$PY_Z3" ] && '
-            f'"$PY_Z3" -I {shlex.quote(eval_tmp + "/_run_eval.py")} '
+            '[ -n "$PY_BIN" ] && '
+            f'"$PY_BIN" -I {shlex.quote(eval_tmp + "/_run_eval.py")} '
             f"{shlex.quote(output_dir)} {shlex.quote(eval_assets_dir)}"
         )
         res = await session.run_command(cmd, check=False)
