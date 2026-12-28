@@ -86,7 +86,11 @@ def check_claims(
                 if (
                     not isinstance(item["decision"], str)
                     or item["decision"] not in {"ship", "hold"}
-                    or not re.search(r"\b(?:ship|hold)\b", evidence, re.IGNORECASE)
+                    or not re.search(
+                        r"\b(?:ship|ships|shipped|shipping|hold|holds|held|holding)\b",
+                        evidence,
+                        re.IGNORECASE,
+                    )
                 ):
                     raise ValueError("Invalid recommendation claim")
                 continue
@@ -94,7 +98,9 @@ def check_claims(
             if (
                 not isinstance(number, str)
                 or not NUMBER_RE.fullmatch(number)
-                or not re.search(rf"(?<![\w.,+-]){re.escape(number)}(?![\w,]|\.\d)", evidence)
+                # A trailing comma is punctuation unless another digit follows it.
+                # Keep signs (including the Unicode minus) attached to the number.
+                or not re.search(rf"(?<![\w.,+−-]){re.escape(number)}(?!\w|[.,]\d)", evidence)
             ):
                 raise ValueError("Judge number lacks exact report evidence")
             if not math.isfinite(float(number.replace(",", ""))):
