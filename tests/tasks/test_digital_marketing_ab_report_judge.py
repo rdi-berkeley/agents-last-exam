@@ -360,6 +360,79 @@ def test_accepts_extracted_decision_for_negated_recommendation(
     assert check_claims(report, claims, expected_recommendation=opposite) is False
 
 
+@pytest.mark.parametrize(
+    ("number", "evidence"),
+    [
+        ("3.40", "Lift 3.40, in points."),
+        ("3.40", "Lift 3.40,\nexpressed in points."),
+        ("+3.40", "Lift +3.40, in points."),
+        ("3.40e0", "Lift 3.40e0, in points."),
+    ],
+)
+def test_accepts_literal_number_before_comma_punctuation(check_claims, claims, number, evidence):
+    claims["primary_lift"][0].update(number=number, evidence=evidence)
+    assert check_claims(report_for(claims), claims) is True
+
+
+def test_accepts_grouped_sample_size_before_comma_punctuation(check_claims, claims):
+    claims["sample_size"][0]["evidence"] = "Required sample size: 3,122, per arm."
+    assert check_claims(report_for(claims), claims) is True
+
+
+@pytest.mark.parametrize(
+    "actual",
+    [
+        "13.40", "3.400", "3.40,500", "3.40.5", "+3.40", "-3.40", "−3.40",
+        "3.40e2", "3.40e-2", "x3.40", "3.40x",
+    ],
+)
+def test_numeric_boundary_still_rejects_partial_lexemes(check_claims, claims, actual):
+    claims["primary_lift"][0]["evidence"] = f"Primary lift: {actual} in points."
+    with pytest.raises(ValueError, match="exact report evidence"):
+        check_claims(report_for(claims), claims)
+
+
+def test_grouped_number_cannot_match_prefix_of_larger_number(check_claims, claims):
+    claims["sample_size"][0]["evidence"] = "Required sample size: 3,122,000 per arm."
+    with pytest.raises(ValueError, match="exact report evidence"):
+        check_claims(report_for(claims), claims)
+
+
+@pytest.mark.parametrize(
+    ("evidence", "decision"),
+    [
+        ("We recommend shipping the treatment.", "ship"),
+        ("The recommendation is that the team ships the treatment.", "ship"),
+        ("Our final recommendation is that it be shipped.", "ship"),
+        ("We recommend HOLDING the treatment.", "hold"),
+        ("The recommendation is that the team holds the treatment.", "hold"),
+        ("Our final recommendation is that it be held.", "hold"),
+        ("We do not recommend shipping the treatment.", "hold"),
+    ],
+)
+def test_accepts_inflected_decision_evidence(check_claims, claims, evidence, decision):
+    claims["recommendation"][0].update(decision=decision, evidence=evidence)
+    report = report_for(claims)
+    assert check_claims(report, claims, expected_recommendation=decision) is True
+    opposite = "hold" if decision == "ship" else "ship"
+    assert check_claims(report, claims, expected_recommendation=opposite) is False
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "Membership is unchanged.",
+        "Thresholds are unchanged.",
+        "Shipment data is available.",
+        "The shipper delivered the parcel.",
+    ],
+)
+def test_inflected_decision_evidence_cannot_match_substrings(check_claims, claims, evidence):
+    claims["recommendation"][0]["evidence"] = evidence
+    with pytest.raises(ValueError, match="Invalid recommendation claim"):
+        check_claims(report_for(claims), claims)
+
+
 @pytest.mark.parametrize("category", ["sample_size", "primary_lift", "recommendation"])
 @pytest.mark.parametrize("bad_evidence", ["Invented quotation.", "", "   ", None, 42, True])
 def test_invalid_evidence_raises_value_error(check_claims, claims, category, bad_evidence):
