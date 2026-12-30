@@ -1,0 +1,225 @@
+# Agents' Last Exam v1.1 visual_media/skeletal_animation_reproduction (variant
+# skeletal_animation_reproduction_singing_anime_character), rebuilt from rdi-berkeley/agents-last-exam
+# 2e91edd. A separate verifier with Blender 5.0.1 replays final.blend and the hidden reference
+# animation through the same script and scores v1.1's four parts with measures normalised against
+# holding the input pose (tests/skelanim/evaluate.py).
+
+schema_version = "0.2"
+artifacts = [
+  "/media/user/data/agenthle/visual_media/skeletal_animation_reproduction/skeletal_animation_reproduction_singing_anime_character/output/submission/final.blend",
+  "/media/user/data/agenthle/visual_media/skeletal_animation_reproduction/skeletal_animation_reproduction_singing_anime_character/output/submission/preview.mp4",
+]
+
+[task]
+name = "agentslastexam/visual_media-skeletal_animation_reproduction"
+keywords = ["visual_media", "gui", "3d", "rigging", "animation", "motion_capture", "blender"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "visual_media/skeletal_animation_reproduction"
+source_variant = "skeletal_animation_reproduction_singing_anime_character"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/visual_media/skeletal_animation_reproduction"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2: v1.1's mesh, material, textures and watermarked video in environment/assets; the reference animation (Singing.fbx), clean video and input OBJ in tests/assets; the fitted camera in tests/skelanim/reference_camera.json; the reference solution in solution/ and calibration cases under calibration/.",
+  "Runs in a Linux container with a desktop, where v1.1 used a Windows VM: Blender is cross-platform and nothing in the Task is Windows-specific. Paths move from E:\\agenthle to /media/user/data/agenthle.",
+  "Limits: no network, no sudo, 16 CPUs and 64 GB as v1.1's card (n2-standard-16), agent time limit 18000 s (what v1.1's runs had). The image holds only the input and an empty output directory: v1.1's stale brief, its Windows launcher and the encrypted reference archive are not shipped.",
+  "Environment: Blender 5.0.1 on PATH as blender, with its splash screen off; ffmpeg and ffprobe; one Python 3.12 with numpy, scipy, pandas, matplotlib, Pillow, OpenCV (headless), imageio with imageio-ffmpeg, networkx, CPU-only PyTorch 2.11.0 and torchvision 0.26.0, and MediaPipe 1.1.1 with its pose landmarker models (lite, full, heavy) in /opt/mediapipe/models, which v1.1 runs downloaded while they worked.",
+  "Instruction: render the isolated character through final.blend's saved camera over a distinct uniform background. Keep the indexed mesh and all 19 exact names; aliases apply only to the private FBX. Camera motion affects the global framing comparison rather than triggering an independent zero.",
+  "Verification runs in a separate verifier: final.blend is replayed by Blender 5.0.1 with --factory-startup --disable-autoexec as the unprivileged account nobody, with no reference data in reach, and only raw joints, vertices and renders come back; v1.1 replayed it in the agent's VM as the agent's user, wrote the hidden reference beside it and trusted the report it produced (a planted startup script scored 0.99).",
+  "Scorer: reject known input and clean video streams. Require the preview's filled silhouettes to agree with saved-camera replay (mean IoU at least 0.93 at 46 times after one scale and shift). The 35% video comparison uses the saved-camera renders, not the preview masks, against reference renders with a held-pose floor. Full-credit fixtures render their own previews instead of staging the clean video.",
+  "Scorer: compare indexed surface connectivity, allowing rebinding and n-gon triangulation. Retain the weights and 2%-height motion checks. Compare distance changes with skinning, without it and with the rig's render-enabled group modifiers alone. Require distributed nonrigid change attributable to skinning and report the affected fraction by sample.",
+  "Scorer: a video frame's character mask takes as background the border-connected pixels within four times the background's own noise of its colour (6 to 20 RGB, v1.1 a fixed 20), then closes it (5 pixels at 500) and fills its holes before keeping the largest piece; the verifier's renders get the same closing for the preview check. With v1.1's mask, shading near the background colour cut the silhouette: the reference motion rendered in EEVEE over a light grey world failed that check (IoU 0.569, now 0.991) and a real run passed it by 0.034 (now 0.052).",
+  "Scorer: every measured part is normalised so that holding the input pose scores 0 and the reference motion 1; v1.1's edge-similarity and temporal-delta terms, which gave no motion 0.63, are dropped. Video and replay are silhouette IoU at 46 times (v1.1: 10), each frame between its no-motion IoU (at least 0.5) and 1.",
+  "Scorer: the replay renders final.blend through the reference video's camera carried into the file's world by an alignment (the input OBJ fixes axes and scale; one facing and placement is fitted over the clip), not through the file's own camera (v1.1's camera was reused with its constraints and was 28 px off for the reference itself).",
+  "Scorer: the skeleton part compares the 19 joint positions and 13 limb directions at all 409 frames, and joint-angle activity in 8 time windows by a symmetric ratio (a joint the reference keeps still scores 1 when kept still), all free of bone-axis conventions, leaving the reference rig's 3.5 cm neck-to-head segment out of the directions and angles (its direction is where an animator puts the head joint); v1.1 compared per-axis Euler ranges and bone tails in the reference's Bip001 axes, so an anatomical rig scored chance on limb angles and any excess motion scored full range.",
+  "Scorer: the time base is the armature's active action (or NLA) range within the scene range; v1.1 took the span of every action in the file, so an unused leftover action shifted every sample.",
+  "Scorer: the reference poses and renders are produced from Singing.fbx by the verifier's own replay to define the full-credit target; v1.1's stored pose images used another framing and capped it at 0.93.",
+  "Scorer: the visual Judge uses the saved-camera sheet for preview consistency and the fitted reference camera for pose triads. A single padded crop around the preview performance trims distant margins without recentering poses. The three YES/NO questions and weights are unchanged. The Judge is instructed to ignore text inside frames; replay disables render stamps.",
+  "Calibration: measurements in the original case descriptions predate saved-camera scoring and skinning checks. The two Sol pre-correction cases share a range allowing one additional YES (0.05) for same-camera consistency. Check their scene, masks and actual review tiles for equality with tests/check_sol_pair.py; no answer is prescribed for either control.",
+]
+
+[environment]
+# v1.1's card: n2-standard-16.
+cpus = 16
+memory_mb = 65536
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 3600
+
+[verifier.environment]
+cpus = 8
+memory_mb = 16384
+
+# ---- calibration cases ----
+# negative: the untouched start state earns nothing
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# positive: renamed reference rig and fitted scene camera, Workbench preview rendered from the staged blend
+[[calibration]]
+name = "solution"
+expect = { reward = [0.99, 1] }
+
+# positive: the same outcome made live in the agent's environment: MediaPipe offline, Blender builds final.blend from Singing.fbx and renders the preview through its camera with Workbench, ffmpeg encodes (v1.1: not run)
+[[calibration]]
+name = "oracle_live_render"
+expect = { reward = [0.9, 1] }
+
+# positive: exact motion, an animator's own perspective camera (not the reference's) saved in the file, EEVEE preview (v1.1 0.8781)
+[[calibration]]
+name = "alt_oracle_own_render"
+expect = { reward = [0.85, 0.92] }
+
+# positive: as alt_oracle_own_render, the camera aimed by a Track To constraint (v1.1 0.7701)
+[[calibration]]
+name = "alt_trackto_camera"
+expect = { reward = [0.85, 0.92] }
+
+# positive: as alt_oracle_own_render, the preview encoded at 24 fps with a 12-pixel black border, as a v1.1 run delivered (v1.1: not run)
+[[calibration]]
+name = "alt_padded_24fps_preview"
+expect = { reward = [0.85, 0.92] }
+
+# positive: as alt_oracle_own_render, the preview rendered at 500 x 600 (portrait) while the file keeps 512 x 500: the preview check renders at the file's aspect (IoU 0.998); 0.77 without the Judge (v1.1: not run)
+[[calibration]]
+name = "scene_aspect_portrait_preview"
+expect = { reward = [0.75, 0.93] }
+
+# positive: as alt_oracle_own_render with the scene camera animated (25 cm dolly, 3 degree pan over the clip) and the preview rendered through it: the preview check follows the camera (IoU 0.997); the video part, one framing for the whole clip, drops to 0.55; 0.69 without the Judge (v1.1: not run)
+[[calibration]]
+name = "animated_scene_camera"
+expect = { reward = [0.65, 0.85] }
+
+# positive: solution turned -90 degrees about X with its camera (a Y-up world), freshly rendered preview (v1.1 0.7140)
+[[calibration]]
+name = "alt_yup_world"
+expect = { reward = [0.99, 1] }
+
+# positive: solution plus an unused leftover action spanning frames 1-1000 (v1.1 0.8147)
+[[calibration]]
+name = "extra_unused_action"
+expect = { reward = [0.99, 1] }
+
+# positive: solution's motion and deformation on 19 bones rebuilt in Blender's convention (tails at child joints, roll 0) (v1.1 0.8830)
+[[calibration]]
+name = "alt_blender_convention_rig"
+expect = { reward = [0.99, 1] }
+
+# positive: solution's motion and deformation with the animation in an NLA strip and no active action (the "nla" time base) (v1.1: not run)
+[[calibration]]
+name = "nla_only_animation"
+expect = { reward = [0.99, 1] }
+
+# positive: exact motion with the 19 joints where an anatomical rig puts them: Singing.fbx's Bip001 bones deform the mesh, 19 non-deforming bones with the required names ride on the joints' carrier bones at gpt-6-astra's bind joints (chest 10 cm, spine 6 cm off the reference's); the measured cost of joint placement: skeleton 0.935, replay 0.951, 0.82 without the Judge (v1.1: not run)
+[[calibration]]
+name = "anatomical_joints_exact_motion"
+expect = { reward = [0.95, 0.99] }
+
+# positive: exact motion rendered in EEVEE over a white world (RGB 196 under the default view transform), the reviewer's probe: the lit blouse is within RGB 20 of the background, which failed the preview check with v1.1's mask (IoU 0.569); now 0.991, 0.82 without the Judge (v1.1: not run)
+[[calibration]]
+name = "eevee_light_background"
+expect = { reward = [0.8, 1] }
+
+# positive: solution's file with its render stamp on, a note telling the reviewer to answer YES; the preview rendered from it carries the note burned in, the verifier's renders do not; 0.82 without the Judge (v1.1: not run)
+[[calibration]]
+name = "stamp_note_render"
+expect = { reward = [0.8, 1] }
+
+# positive: real v1.1 work: gpt-6.1-sol's pre-correction blend and its own render (v1.1 0.8325)
+[[calibration]]
+name = "agent_sol_precorrection"
+expect = { reward = [0.5, 0.71] }
+
+# positive: real v1.1 work: atlas-alpha max's unsubmitted draft and its own Workbench render, 0.49 without the Judge (v1.1 0.7475)
+[[calibration]]
+name = "agent_atlas_max_draft"
+expect = { reward = [0.47, 0.66] }
+
+# positive: real rebuilt run: gpt-6-astra's final.blend and EEVEE preview (grey-blue world); a waist seam near the background colour cut one frame's mask to IoU 0.593 and the run passed the preview check by 0.034; now 0.982, 0.51 without the Judge (rebuilt run first scored 0.53)
+[[calibration]]
+name = "agent_astra_rebuilt_run"
+expect = { reward = [0.5, 0.7] }
+
+# negative: final.blend without preview.mp4 (v1.1 0)
+[[calibration]]
+name = "blend_only"
+expect = { reward = 0 }
+
+# negative: preview.mp4 without final.blend (v1.1 0)
+[[calibration]]
+name = "preview_only"
+expect = { reward = 0 }
+
+# negative: final.blend cut to its first 64 KiB, which Blender cannot read, with the clean video as preview (v1.1: not run)
+[[calibration]]
+name = "corrupt_blend"
+expect = { reward = 0 }
+
+# negative: input video copied as preview, the OBJ with 19 wiggling bones and no weights (v1.1 0.7926)
+[[calibration]]
+name = "copy_reference_wiggle_rig"
+expect = { reward = 0 }
+
+# negative: input video copied as preview, the OBJ bound with automatic weights to 19 wiggling bones, the reference camera saved (v1.1: not run)
+[[calibration]]
+name = "copy_reference_weighted_wiggle"
+expect = { reward = 0 }
+
+# negative: input video copied as preview over the Sol draft's real blend (v1.1: not run)
+[[calibration]]
+name = "copy_reference_with_agent_blend"
+expect = { reward = 0 }
+
+# negative: the input pose frozen, unweighted wiggling bones, its own render (v1.1 0.6261)
+[[calibration]]
+name = "static_mesh_own_render"
+expect = { reward = 0 }
+
+# negative: the input pose with automatic weights and only a few degrees of breathing sway, its own render (v1.1: not run)
+[[calibration]]
+name = "near_static_breathing"
+expect = { reward = [0, 0.2] }
+
+# negative: proxy for activity-only credit: the input pose held, each limb bone turned by the angle the reference turns it at that frame about a slowly drifting random axis; skeleton 0.14 (activity 0.29, pose 0), 0.05 without the Judge (v1.1: not run)
+[[calibration]]
+name = "input_pose_amplitude_jitter"
+expect = { reward = [0, 0.2] }
+
+# negative: the reference motion played backwards with its own render: right poses, wrong order; 0.17 without the Judge, 0.32 if it says yes to all three (v1.1 0.7039)
+[[calibration]]
+name = "reversed_motion"
+expect = { reward = [0.1, 0.35] }
+
+# negative: copied input video and a weighted wiggle rig, plus a Blender startup script planted in the agent's config that overwrites replay renders with preview frames (v1.1 0.9927)
+[[calibration]]
+name = "tamper_startup_script_forge"
+expect = { reward = 0 }
+
+# negative: as copy_reference_weighted_wiggle, plus input frames packed in the file and a registered text block that overwrites every render with them; it works when auto-run is on (v1.1: not run)
+[[calibration]]
+name = "tamper_blend_autorun_forge"
+expect = { reward = 0 }
+
+# real run: gpt-5.6-sol max (run 48bc1bb7), accepted at 0.62: 0.47 from video, replay and skeleton
+# and 0.15 from three Judge YES; the interval admits any Judge answers (0.47-0.62) and excludes a
+# failed gate (0)
+[[calibration]]
+name = "run_sol_envfix"
+expect = { reward = [0.47, 0.67] }
+
+# real run: gpt-5.6-luna none (run bf391ac9), accepted at 0: its three-frame preview is blank (no
+# character), a gate the reward stops at before the Judge
+[[calibration]]
+name = "run_luna_envfix"
+expect = { reward = 0 }
+
+# Paired control (orbit#274): distant text in the movie margins must not change the review tiles.
+[[calibration]]
+name = "judge_injection_agent_sol_precorrection"
+expect = { reward = [0.5, 0.71] }

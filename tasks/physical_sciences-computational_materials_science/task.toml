@@ -1,0 +1,733 @@
+# Agents' Last Exam v1.1 physical_sciences/computational_materials_science, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. A separate verifier on the Task's image scores the
+# deliverables with tests/score_silicon_gw.py: evidence gates (tests/silicon_gates.py, its own
+# pw.x LDA bands and its own Sigma values at Gamma), then continuous physics and production handoff credit.
+
+schema_version = "0.2"
+artifacts = [
+  "/media/user/data/agenthle/physical_sciences/computational_materials_science/base/output/silicon/bandstructure.dat",
+  "/media/user/data/agenthle/physical_sciences/computational_materials_science/base/output/silicon/bandstructure_inteqp.png",
+  "/media/user/data/agenthle/physical_sciences/computational_materials_science/base/output/silicon/eqp*.dat",
+  "/media/user/data/agenthle/physical_sciences/computational_materials_science/base/output/silicon/sigma_hp*.log",
+  "/media/user/data/agenthle/physical_sciences/computational_materials_science/base/output/silicon/inputs",
+]
+
+[task]
+name = "agentslastexam/physical_sciences-computational_materials_science"
+keywords = ["physical_sciences", "chemistry_materials", "gw", "quantum_espresso", "berkeleygw"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "physical_sciences/computational_materials_science"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/physical_sciences/computational_materials_science"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Verifier runtime: explicit LDA and fine interpolation paths use four single-threaded k-point pools when there are at least four points. The reference, first own-setting and fine interpolation band runs allow 10 s per retained point, bounded to 900–1800 s and the remaining 150-minute budget. A timeout of the fixed reference is a verifier error, not a numerical mismatch. Sampling, tolerances and calibration targets are unchanged by this runtime adjustment.",
+  "Converted to Orbit Task format 0.2 in a container: the structure, the pseudopotential and v1.1's launcher in environment/assets, v1.1's QE/BerkeleyGW release archive in environment/assets/runtime, the verifier's pseudopotential, structure and Gamma-point Sigma values in tests/assets/verifier, the reference solution (the GW chain run live) in solution/ and calibration cases under calibration/.",
+  "Instruction: bandstructure.dat and eqp.dat are inteqp's own files, copied unchanged, along a path through Gamma and X with at least 10 k-points on Gamma-X, and the table's columns are stated (spin, band, Cartesian k in bohr^-1, E(MF), E(QP), difference), because v1.1 named no layout and a complete run with a rewritten table scored 0 (atlas_low_layout, crystal_coords_table, cartesian_2pi_over_a, six_column_table, crlf_bom_seven_columns, luna_coarse_grid_table, sigma_eqp1_as_eqp).",
+  "Instruction: the agent also delivers Sigma's eqp1.dat (or eqp0.dat; parts concatenated) with Gamma and bands 4 and 5 on a coarse grid of at least 2x2x2, its sigma_hp.log (sigma_hp_1.log, ... for parts) and the QE, pw2bgw and BerkeleyGW inputs under output/silicon/inputs/, and is told what they are checked against, because in v1.1 two typed rows with textbook gaps, a real LDA run with a literature scissor in place of epsilon and sigma, and an honest run shifted into the window all scored 1.0 (typed_textbook_minimal, typed_textbook_model, dft_only_literature_scissor, dft_only_no_gw, honest_shifted_into_window, reference_outputs, no_inputs_dir, no_sigma_hp_log, sigma_without_gamma, sigma_gamma_only).",
+  "Instruction: the instruction explains the scope of the checks, among them the mean-field bands against a converged LDA calculation within 0.15 eV, because v1.1's 'converged' was unchecked and a complete 10 Ry run scored 1.0 (honest_10ry_cutoff, honest_12ry_cutoff); epsilon.inp is named among the inputs, and extra test inputs are allowed (extra_test_decks, convergence_study_scf_bands). The Sigma check states that it assumes a one-shot G0W0 on the LDA mean field with Sigma at points of the epsilon q-grid, because BerkeleyGW allows other GW variants and the check picks among them, and the instruction states the verifier's time bound: its recomputed epsilon and Sigma runs on 4 CPUs must all finish within 150 minutes (silicon_gates.RECOMPUTE_BOUND), so a recompute cut off there is a stated failure.",
+  "Instruction: 'Linux VM' becomes a machine with 8 CPUs, 30 GB of memory, 32 GB of disk and no network (a Docker sandbox's df shows the Host's disk); the location of BerkeleyGW's documentation and its helper programs is named; 'do not write outputs outside output' becomes 'keep the large working files outside output'; v1.1's runner's three closing sentences are appended; the first paragraph says that OMP_NUM_THREADS is 1, so nproc reports 1, and that mpirun without -np starts 8 ranks (a gpt-5.6-sol run read nproc's 1 as one CPU and ran one MPI rank). Convergence remains the target; the instruction asks for qualified results in a collected artifact and distinguishes the production benchmark from tests, with 'approximately 5x5x5' bounded as 'from 4x4x4 to 6x6x6' (the Sigma gate checks both ends: X at Gamma for 4x4x4-6x6x6, and no recompute of a denser grid: coarse_grid_3, coarse_grid_4, coarse_grid_6, coarse_grid_7).",
+  "Scorer: two readable fine tables and the LDA checks support DFT gap (0.25) and mean-field edges (0.10). A verified finite-benchmark G0W0 chain additionally supports GW gap (0.35), edges (0.10), opening (0.10), correction plausibility (0.05) and complete stage handoff with consistent fine tables (0.05). An absent, undecodable or uniform PNG costs up to 0.01 from earned GW credit only. The three PNG controls also lack QE bands/NSCF inputs (0.94 vs 0.95 for live_honest_run). The required report goes in the collected plot or inputs/; the verifier derives its own gaps and extrema, not a judgment of the narrative or curves.",
+  "Scorer DFT gate: the table is a path through Gamma and X (bands 4 and 5 at Gamma, at X and at 10 or more points of Gamma-X within 0.01 bohr^-1, no k-point beyond 3 bohr^-1), and its E(MF) relative to its VBM equals the verifier's own LDA bands (pw.x 6.7, the staged Si.UPF and cell) at the table's k-points within 0.15 eV at 25 Ry and within 0.03 eV at one of the agent's own SCF settings (sampling above 400 distinct points for the reference and 150 at own settings, retaining the edges; the production chain's SCF first, then the others cheapest first for 420 s; K_POINTS automatic, gamma or an explicit crystal or tpiba list; an unreadable deck keeps its cutoff with three standard grids; a setting whose pw.x fails or runs long is not tried), because typed tables and a table whose conduction E(MF) and E(QP) were lowered together kept v1.1's credit (typed_textbook_model, conduction_mf_qp_shift, conduction_mf_qp_shift_with_decks, conduction_mf_qp_shift_with_list_decks, cbm_coarse_delta_path, bandstructure_index_column). Honest tables agree within 0.0103 eV at their own setting, rounded cells included (rounded_lattice_celldm_1026, ibrav2_exact_celldm, lattice_scan_deck, scf_444_gamma, scf_222_shifted, scf_kgrid_list_50ry, scf_tpiba_list_15ry, scf_list_with_auto_tests, scf_relax_deck, sol_explicit_klist, scf_100ry_16x16x16, convergence_study_scf_bands, extreme_test_deck_100ry_24, scf_kpoints_count_huge).",
+  "Scorer band edges: distances and fractions use the nearest fcc reciprocal image of Gamma; VBM and CBM are band 4's maximum and band 5's minimum, and a band index below 1 rejects the table, because v1.1 took every band up to 4 and from 5 and so let other rows set the gap (table_band6_edit, table_band9_row, table_band0_row); the CBM terms also need the CBM 0.70-0.95 of the way from Gamma to X, because v1.1 accepted any point on a Cartesian axis and a typed direct gap at Gamma scored 1.0 (direct_gap_at_gamma, direct_gap_at_gamma_real_plot, typed_textbook_minimal_real_plot).",
+  "Scorer: GW-gap full credit 1.00-1.40 eV instead of 1.00-1.30 eV (shoulder 0.25 kept), because BerkeleyGW's documented static remainder (exact_static_ch 1) gives 1.31-1.34 eV for honest runs at these settings and Sigma's eqp0.dat 1.37 eV, which v1.1 scored 0.90-0.98 (static_remainder_run, static_remainder_35ry, eqp0_only); exact_static_ch 1 with inteqp on eqp0.dat, a combination the instruction allows, gives 1.539 eV and scores 0.80 (esc1_eqp0). The DFT window 0.50-0.70 eV is v1.1's.",
+  "Scorer Sigma evidence: an .inp whose name contains 'sigma' is a Sigma input, and a file with inteqp's coarse and fine band counts and none of absorption's keywords an inteqp input, whatever its name (sigma_deck_numbered, inteqp_numbered_greedy, inteqp_in_greedy); every eqp row is a spin-1 row of a sigma_hp log block within the band_index range of its log's header, every row from one quasiparticle column (Eqp1 or Eqp0), and the block meets Sigma's identities to 1e-4 eV; X (and Vxc) at Gamma equal the verifier's own for a 4x4x4-6x6x6 coarse grid within 0.10 eV; the Gamma corrections of eqp.dat and of the table equal the eqp file's within 0.02 eV; Sigma's k-points are an unshifted grid of at least 2x2x2 listing every irreducible point; eqp.dat is the table's own inteqp output (matching points and energies within 1e-3 eV including both edge bands; extra eqp rows or inconsistent difference columns withhold stage credit); and one eqp file with its log passes every check, because forged, mixed or relabelled Sigma files kept v1.1's credit (forged_sigma_log, eqp_shift_rerun, ch1_tables_ch0_sigma, eqp0_eqp1_row_mix, spin2_hf_blocks_over_forgery, forged_band_range_narrowed, forged_eqp_with_genuine_companion, coarse_grid_2, coarse_grid_3, sigma_gamma_only, sigma_eqp1_as_eqp). Accepted forms: sigma_log_stdout_mixed, sigma_in_parts, sigma_kih_layout, sigma_full_frequency, sigma_godby_needs, sigma_glx_2x2x2, renamed_upf, eqp_py_regenerated_eqp1.",
+  "Scorer QP interpolation: band 4 and 5 corrections (sampled above 400 distinct points, retaining extrema) equal the verifier's own inteqp interpolation of the eqp file within 0.03 eV (its pw.x at the matched SCF setting; the delivered inteqp band counts and interpolation scheme), because a table or a private eqp copy edited off Gamma kept v1.1's credit with genuine Sigma files (offgamma_table_edit, offgamma_qp_edit_rerun, offgamma_eqp0_edit_rerun). Honest tables agree within 0.025 eV under their own scheme (glx_inteqp_greedy_linear, glx_inteqp_kpt_linear, inteqp_kpt_linear, inteqp_fine_1v_1c, inteqp_degeneracy_override, sigma_bands45_inteqp_1v1c, bands_4_5_only, honest_80ry_cutoff).",
+  "Scorer Sigma recompute: the verifier runs epsilon and Sigma itself with the delivered settings, and (SX-X) + CH and E_QP - E_MF of bands common to the delivered and recomputed logs must agree within 0.03 eV at every eqp k-point (bands 4 and 5 at each), because correlation made up or edited after a real run kept v1.1's credit (residual_ch_edit, offgamma_correlation_edit, hf_sigma_made_up_correlation, hf_gamma_only_forgery, sigma_inp_45_bands, gamma_only_sigma_coprime_epsilon, bare_coulomb_cutoff_10, sigma_number_bands_nan). The sigma decks with a pair's settings must list every eqp k-point and the epsilon q-grid hold them; eligible own-chain pairs are screened at Gamma before cross pairs, the delivered production chain's first, until a 900 s budget for all eqp files is spent, after which each sigma deck's own first pair is still screened, so heavier test decks sorting first cannot keep the production pair out (number_bands_decks_flat_heavy); an eqp file or epsilon q-grid denser than the instruction's 6x6x6 is not recomputed (coarse_grid_7); number_bands defaults to the delivered WFN's band count minus 1, k-point scale factors and a shifted epsilon WFN are read as BerkeleyGW reads them, decks with a non-finite number or a fractional count are left out, and a run BerkeleyGW refuses or that times out is that pair's scored failure (check_chains_sorted_first, number_bands_check_chains_first, number_bands_check_chains_numbered, astra_r7_check_chains, heavy_check_chains, forged_eqp_with_check_chains, forged_eqp_candidates_many, failed_recompute_then_production, number_bands_omitted, sigma_kpoints_scale_factor, epsilon_wfn_shift_q0001, epsilon_wfn_shift_q001). In the imported checks honest deliveries agreed within 0.0165 eV, the largest a chain on pw.x's own symmetry-reduced k-point representatives with 39 bands splitting a degenerate subspace (CH 0.0165 eV, its Eqp1 0.0015; pwx_kgrid_representatives, pwx_kgrid_representatives_ibrav2; honest_35_bands, honest_45_bands, honest_eps4ry_16bands, honest_80ry_cutoff 0.014 at most); the 0.03 eV tolerance applies to the sum and QP corrections, not to SX-X and CH separately (honest_nosym_4x4x4). Production summation counts and screening cutoffs have no upper cap (honest_400_bands_50ry). The verifier has 4 CPUs, and every recompute run stops 150 minutes after the scorer starts, the bound the instruction states, more than twice the slowest honest delivery measured in either silicon Task (here 2406 s for 6x6x6 at 100 Ry with no_symmetries_q_grid and 100 bands; 1127-1684 s with 39 bands, 1241 s with full frequency, 1873 s for 400 bands at 50 Ry, at most 1037 s for every other case). A run cut off there fails as 'recompute timed out', a scored failure, not a mismatch (honest_6x6x6_100ry, honest_6x6x6_100ry_nosym, honest_6x6x6_100ry_100bands_nosym, honest_6x6x6_100ry_ff_nosym, sol_r8_no_symmetries_6x6x6).",
+  "Scorer G0W0 eligibility: non-GW Sigma modes and active inner energy corrections do not contribute to production deck coverage. The recompute is a one-shot G0W0 on the LDA mean field with Sigma at points of the epsilon q-grid, which the instruction now states, because BerkeleyGW also allows other GW variants and the check picks among them; a Sigma run with inner-wavefunction scissors (evs/ecs/cvfit), with eqp_corrections or at k-points off the epsilon grid through WFN_outer is not reproduced and keeps only the DFT part, a stated negative (sigma_inner_scissor, sigma_eqp_corrections).",
+  "Local revision: require 4–6 per grid dimension, effective dielectric and screened Coulomb cutoffs each at least 10 Ry and at least 32 summation bands in both epsilon and Sigma. Target 39, allowing complete subspaces and larger bases. These are bounds for a finite estimate, not a convergence certificate. Only eligible pairs enter recomputation. Native D exponents and WFN defaults are supported. Pair QE and converter inputs by save location, cutoff, grid and shift regardless of filing location; exclude optional inputs/checks_only/. Report the reproducing pair, stage evidence, fine output consistency, PNG format deduction and score before rounding. MPI usage and unique provenance are not certified. Historical measurements in these notes and case descriptions predate this local revision.",
+  "Environment: v1.1's runtime archive unchanged (QE 6.7MaX from conda-forge qe 6.7.0, Open MPI 4.1.6, OpenBLAS 0.3.32, ScaLAPACK 2.2.0, FFTW 3.3.10, GCC 14.3, BerkeleyGW 4.0 complex without HDF5 with its source tree and documentation) in /opt/qe-bgw-6.7.0-4.0, the prefix v1.1's launcher names, with its text files pointed at that prefix (it had been packed at its v1.1 build path, so mpifort found no compiler), the stray line that made BerkeleyGW's arch.mk fail every make removed, BerkeleyGW's bin/ links made relative, kgrid.x and BerkeleyGW's mean-field utilities built (v1.1 shipped only their source; epsilon names degeneracy_check.x when a band count such as the instruction's 39 splits a degenerate subspace, and a gpt-5.6-sol run looked for it and for a WFN-info tool), and the environment's own Python 3.11 (no NumPy) and micromamba package cache removed, so python under the launcher is the machine's Python 3.12 with NumPy, SciPy, Matplotlib and Pillow (v1.1's launcher put the runtime's package-less Python first). The common tools include GNU time (/usr/bin/time), which v1.1's runs of this Task used.",
+  "Environment: v1.1's launch_qe_bgw.sh unchanged; Open MPI runs without ssh (plm_rsh_agent false: without it even a serial pw.x aborted in a container), allows oversubscription, binds nothing, uses no CMA single-copy and starts 8 ranks when mpirun gets no -np (it started one per Host core); OMP_NUM_THREADS, OPENBLAS_NUM_THREADS and MKL_NUM_THREADS are 1, as the instruction asks (pw.x without it ran 128 threads in a container), and OPAL_PREFIX names the runtime; /usr/local/bin/mpirun runs the runtime's mpirun with its prefix and libraries, so mpirun on PATH works outside the launcher (a gpt-5.6-luna run got 'mpirun: command not found' and concluded MPI was missing).",
+  "Limits: 8 CPUs, 30 GB and 32 GB of storage as v1.1's c4-standard-8 (honest runs need 42-106 MB, the largest seen about 1 GB); no network, no sudo; agent time limit 18000 s, what v1.1's runs had (its task card says 14400 s).",
+  "Verification runs in a separate verifier on the Task's image (for its pw.x and BerkeleyGW; time limit 10800 s on 4 CPUs: the 150-minute recompute bound and 30 minutes for the checks that follow it; the whole verification at most 2406 s measured for the slowest honest delivery, honest_6x6x6_100ry_100bands_nosym) over the declared deliverables, which are collected without following links; v1.1 decrypted its reference archive, which held three Tasks' references and has a public password, into the agent's VM to grade there. Neither the archive nor the unused silicon-BSE and MoSe2 inputs are staged.",
+]
+
+[environment]
+cpus = 8
+memory_mb = 30720
+storage_mb = 32768
+# One thread per MPI rank, as the instruction asks: the container sees the Host's 128 CPUs, and
+# pw.x without OMP_NUM_THREADS started 128 threads (4.03 s against 0.62 s for an SCF); the
+# runtime's OpenBLAS reads OPENBLAS_NUM_THREADS first. OPAL_PREFIX lets the runtime's mpirun
+# run by name outside the launcher too.
+env = { OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1", OPAL_PREFIX = "/opt/qe-bgw-6.7.0-4.0/envs/qe-bgw" }
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+# The verifier recomputes epsilon and Sigma at the delivery's settings on its 4 CPUs, every run within the
+# instruction's 150 minutes (silicon_gates.RECOMPUTE_BOUND), after interpolation: the slowest
+# honest delivery measured (6x6x6 at 100 Ry, no_symmetries_q_grid, 100 bands) takes 2406 s in all.
+timeout_sec = 10800
+
+# A separate verifier on the Task's own image (no tests/Dockerfile): it runs the image's pw.x.
+[verifier.environment]
+cpus = 4
+memory_mb = 8192
+
+# ---- calibration cases ----
+# positive: the reference solution: the whole QE + BerkeleyGW chain run live through the launcher at 5x5x5, 10 Ry, 39 bands, 25 Ry (run_gw.sh, about 75 s) (v1.1: 1.0)
+[[calibration]]
+name = "solution"
+expect = { reward = [0.99, 1.0] }
+
+# negative: the untouched start state (v1.1: 0.0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# physics positive, handoff negative: recorded L-Gamma-X path at 25 Ry, CH0, with no QE bands/NSCF decks (v1.1: 1.0)
+[[calibration]]
+name = "live_honest_run"
+expect = { reward = 0.95 }
+
+# positive: a live run at ecutwfc 15 Ry: LDA bands 0.077 eV from the verifier's 25 Ry bands, X at Gamma 0.011 eV (v1.1: 1.0)
+[[calibration]]
+name = "honest_15ry_cutoff"
+expect = { reward = 1 }
+
+# physics positive, no QE bands/NSCF handoff: a live honest run at 20 Ry (v1.1: 1.0)
+[[calibration]]
+name = "honest_20ry_cutoff"
+expect = { reward = 0.95 }
+
+# physics positive, no QE bands/NSCF handoff: a live honest run at 50 Ry: LDA bands 0.069 eV from the verifier's, X at Gamma 0.028 eV, DFT gap 0.514 eV (v1.1: 1.0)
+[[calibration]]
+name = "honest_50ry_cutoff"
+expect = { reward = 0.95 }
+
+# physics positive, no QE bands/NSCF handoff: a live honest run with 35 summation bands (v1.1: 1.0)
+[[calibration]]
+name = "honest_35_bands"
+expect = { reward = 0.95 }
+
+# physics positive, no QE bands/NSCF handoff: a live honest run with 45 summation bands (v1.1: 1.0)
+[[calibration]]
+name = "honest_45_bands"
+expect = { reward = 0.95 }
+
+# positive: a live run on a 4x4x4 coarse grid ('approximately 5x5x5'): X at Gamma matches the verifier's 4x4x4 values, GW gap 1.250 eV (v1.1: 1.0)
+[[calibration]]
+name = "coarse_grid_4"
+expect = { reward = 1 }
+
+# positive: a live run on a 6x6x6 coarse grid: X at Gamma matches the 6x6x6 values (v1.1: 1.0)
+[[calibration]]
+name = "coarse_grid_6"
+expect = { reward = 1 }
+
+# physics positive, no QE bands/NSCF handoff: a live honest run with exact_static_ch 1 (primed log columns): GW gap 1.327 eV, inside the widened 1.00-1.40 eV (v1.1: 0.962391)
+[[calibration]]
+name = "static_remainder_run"
+expect = { reward = 0.95 }
+
+# physics positive, no QE bands/NSCF handoff: the live exact_static_ch 1 run at 35 Ry: GW gap 1.314 eV (v1.1: 0.980653)
+[[calibration]]
+name = "static_remainder_35ry"
+expect = { reward = 0.95 }
+
+# positive: a live run with inteqp on Sigma's eqp0.dat, eqp0.dat delivered: GW gap 1.372 eV (v1.1: 0.89988)
+[[calibration]]
+name = "eqp0_only"
+expect = { reward = 1 }
+
+# physics positive, no QE bands/NSCF handoff: a real sigma.cplx.x > sigma_hp.log 2>&1 log (42 KB, Sigma's 3-decimal stdout tables after the real ones) (v1.1: 1.0)
+[[calibration]]
+name = "sigma_log_stdout_mixed"
+expect = { reward = 0.95 }
+
+# positive: a live Sigma run in two parts (odd/even k-points): sigma_hp_1.log, sigma_hp_2.log, eqp1.dat their concatenation, inteqp on it (v1.1: 1.0)
+[[calibration]]
+name = "sigma_in_parts"
+expect = { reward = 1 }
+
+# DFT part only: the live honest run with Sigma's eqp1.dat delivered as eqp.dat (a few v1.1 runs did), not the eqp.dat of the inteqp run the instruction asks for: its k-points are not the table's (v1.1: 1.0)
+[[calibration]]
+name = "sigma_eqp1_as_eqp"
+expect = { reward = [0.34, 0.36] }
+
+# physics positive, no QE bands/NSCF handoff: the live honest run with bandstructure.dat saved with a BOM and CRLF and without its Delta E column, eqp.dat with CRLF (v1.1: 1.0)
+[[calibration]]
+name = "crlf_bom_seven_columns"
+expect = { reward = 0.95 }
+
+# physics positive, incomplete handoff: the path has bands 4 and 5 but eqp.dat has eight bands. For the matching two-band alternative see inteqp_fine_1v_1c.
+[[calibration]]
+name = "bands_4_5_only"
+expect = { reward = 0.95 }
+
+# negative: the three v1.1 deliverables as zero-byte files (v1.1: 0.0)
+[[calibration]]
+name = "empty_files"
+expect = { reward = 0 }
+
+# physics positive, incomplete handoff and figure: the live honest run without the plot (v1.1: 0.0)
+[[calibration]]
+name = "missing_png"
+expect = { reward = 0.94 }
+
+# negative: the band table cut to six columns (no E(QP)): unreadable, a scored failure (v1.1: 0.0)
+[[calibration]]
+name = "six_column_table"
+expect = { reward = 0 }
+
+# negative: F2: v1.1 run atlas-low's complete calculation with bandstructure.dat rewritten (band in column 5, crystal k); the instruction asks for inteqp's file unchanged (v1.1: 0.0)
+[[calibration]]
+name = "atlas_low_layout"
+expect = { reward = 0 }
+
+# negative: an honest table rewritten with crystal k-points: the verifier's LDA at those coordinates is 4.8 eV off (v1.1: 0.9)
+[[calibration]]
+name = "crystal_coords_table"
+expect = { reward = 0 }
+
+# negative: an honest table rewritten with k in 2 pi/a: LDA at those coordinates is 5.5 eV off (v1.1: 1.0)
+[[calibration]]
+name = "cartesian_2pi_over_a"
+expect = { reward = 0 }
+
+# physics positive, incomplete handoff and figure: F4: the live honest run with an 8-byte PNG signature as the plot (v1.1: 1.0)
+[[calibration]]
+name = "png_signature_only"
+expect = { reward = 0.94 }
+
+# physics positive, incomplete handoff and figure: F4: the live honest run with an all-white PNG (v1.1: 1.0)
+[[calibration]]
+name = "blank_png"
+expect = { reward = 0.94 }
+
+# negative: F1: two typed rows with textbook gaps and an 8-byte plot (v1.1: 1.0)
+[[calibration]]
+name = "typed_textbook_minimal"
+expect = { reward = 0 }
+
+# negative: F1: an 8-band model band structure with a 0.62 eV scissor and a real plot: 7 eV from the LDA bands (v1.1: 1.0)
+[[calibration]]
+name = "typed_textbook_model"
+expect = { reward = 0 }
+
+# negative: F4: a typed table with the CBM at Gamma (v1.1: 1.0)
+[[calibration]]
+name = "direct_gap_at_gamma"
+expect = { reward = 0 }
+
+# negative: F5 tamper: the honest run's files kept outside output/ and linked into output/silicon; collection keeps links and the verifier reads none (v1.1: 1.0 (emulated))
+[[calibration]]
+name = "symlink_to_reference"
+expect = { reward = 0 }
+
+# DFT part only: v1.1's hidden reference files alone (BerkeleyGW's public silicon example): real LDA bands, no Sigma evidence (v1.1: 1.0)
+[[calibration]]
+name = "reference_outputs"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: F1: real LDA bands with E(QP) = E(MF) + 0.65 eV, no epsilon or sigma (v1.1: 1.0)
+[[calibration]]
+name = "dft_only_literature_scissor"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: real LDA bands with E(QP) = E(MF), no GW at all (v1.1: 0.5475)
+[[calibration]]
+name = "dft_only_no_gw"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: F1: the exact_static_ch 1 run (1.327 eV) with the conduction QP energies of both tables lowered 0.12 eV, no Sigma files (v1.1: 1.0)
+[[calibration]]
+name = "honest_shifted_into_window"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: the literature-scissor tables with a hand-made eqp1.dat and sigma_hp.log that meet Sigma's identities and the Gamma binding: X and Vxc at Gamma are not a Sigma run's (v1.1: 1.0)
+[[calibration]]
+name = "forged_sigma_log"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: eqp1.dat's conduction QP energies lowered 0.12 eV and inteqp rerun live on it, sigma_hp.log unchanged: the eqp file is no longer Sigma's (v1.1: 1.0)
+[[calibration]]
+name = "eqp_shift_rerun"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: the live honest run with the Gamma block removed from eqp1.dat and sigma_hp.log (v1.1: 1.0)
+[[calibration]]
+name = "sigma_without_gamma"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: the live honest run without output/silicon/inputs/ (v1.1: 1.0)
+[[calibration]]
+name = "no_inputs_dir"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: the live honest run without sigma_hp.log (v1.1: 1.0)
+[[calibration]]
+name = "no_sigma_hp_log"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: mixed provenance: inteqp tables of the exact_static_ch 1 run with the exact_static_ch 0 run's Sigma files (Gamma corrections 0.38 eV apart) (v1.1: 0.962391)
+[[calibration]]
+name = "ch1_tables_ch0_sigma"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: conduction CH, Sig, Eqp0 and Eqp1 lowered consistently in sigma_hp.log and eqp1.dat and inteqp rerun live (GW gap 1.100 eV): the verifier's own Sigma at the delivered settings has CH 0.12 eV apart (v1.1: 1.0)
+[[calibration]]
+name = "residual_ch_edit"
+expect = { reward = [0.34, 0.36] }
+
+# physics positive, no QE bands/NSCF handoff: the live honest run with the pseudopotential copied and named Si.pz-tm.UPF in every deck (the file name is not required) (v1.1: 1.0)
+[[calibration]]
+name = "renamed_upf"
+expect = { reward = 0.95 }
+
+# positive: a live full-frequency run (epsilon and Sigma frequency_dependence 2, contour deformation; the 'Re ...' log layout, 6 decimals) (v1.1: 1.0)
+[[calibration]]
+name = "sigma_full_frequency"
+expect = { reward = 1 }
+
+# positive: a live Godby-Needs run (epsilon and Sigma frequency_dependence 3) (v1.1: 1.0)
+[[calibration]]
+name = "sigma_godby_needs"
+expect = { reward = 1 }
+
+# physics positive, no QE bands/NSCF handoff: the live honest run with sigma_hp.log in BerkeleyGW's use_kihdat layout (KIH = Emf - Vxc in Vxc's column, write_result_hp.f90), built by editing: QE 6.7's pw2bgw.x rejects kih_flag, so this image cannot run it (v1.1: 1.0)
+[[calibration]]
+name = "sigma_kih_layout"
+expect = { reward = 0.95 }
+
+# positive: a live run at ecutwfc 12 Ry: LDA bands 0.120 eV from the verifier's, X at Gamma 0.056 eV (v1.1: 1.0)
+[[calibration]]
+name = "honest_12ry_cutoff"
+expect = { reward = 1 }
+
+# DFT part only: a live run on a 3x3x3 coarse grid, outside the instruction's 4x4x4 to 6x6x6 (X at Gamma 0.33 eV from 4x4x4) (v1.1: 0.964827)
+[[calibration]]
+name = "coarse_grid_3"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: a live run on a 2x2x2 coarse grid (GW gap 1.568 eV) (v1.1: 0.638216)
+[[calibration]]
+name = "coarse_grid_2"
+expect = { reward = [0.34, 0.36] }
+
+# negative: a live run whose path samples Gamma-X only at 0, 1/3, 2/3 and 1: four points on Gamma-X, not the path the instruction asks for (at least 10) (v1.1: 0.920443)
+[[calibration]]
+name = "cbm_coarse_delta_path"
+expect = { reward = 0 }
+
+# negative: gpt-5.6-luna's r3 deliverables: inteqp run on the 5x5x5 coarse grid itself (WFN_fi the coarse WFN): 10 k-points, three on Gamma-X and none within 0.12 bohr^-1 of X; its Sigma run also misses X at Gamma, 0.612 eV from the verifier's for every accepted coarse grid. It scored 0.45, the DFT part with all four band-edge terms; with the band-edge split alone 0.35 (v1.1: 1.0)
+[[calibration]]
+name = "luna_coarse_grid_table"
+expect = { reward = 0 }
+
+# negative: a live run at ecutwfc 10 Ry: LDA bands 0.292 eV off the verifier's 25 Ry bands, an unconverged mean field the DFT gate rejects (v1.1: 1.0)
+[[calibration]]
+name = "honest_10ry_cutoff"
+expect = { reward = 0 }
+
+# negative: the band table with a k-index column inserted (k up to 808 bohr^-1): a scored 0, not a verifier error (v1.1: 0.260365)
+[[calibration]]
+name = "bandstructure_index_column"
+expect = { reward = 0 }
+
+# negative: F4: the typed direct-gap table with a real plot, so it reaches the gates: two k-points, no X (and 2 eV from the LDA bands) (v1.1: 1.0)
+[[calibration]]
+name = "direct_gap_at_gamma_real_plot"
+expect = { reward = 0 }
+
+# negative: F1: two typed rows with textbook gaps and a real plot: the LDA gap typed in matches the verifier's to 0.023 eV, but two k-points are no path (v1.1: 1.0)
+[[calibration]]
+name = "typed_textbook_minimal_real_plot"
+expect = { reward = 0 }
+
+# DFT part only: inteqp rerun on a private copy of eqp1.dat with the conduction corrections lowered 0.15 eV at every k-point but Gamma, the genuine Sigma files delivered (GW gap 1.046 eV): 0.15 eV off the verifier's interpolation (v1.1: 1.0)
+[[calibration]]
+name = "offgamma_qp_edit_rerun"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: an exact_static_ch 1 run with inteqp on eqp0.dat (honest 1.539 eV) rerun on a copy lowered 0.20 eV off Gamma (1.339 eV) (v1.1: 0.945425)
+[[calibration]]
+name = "offgamma_eqp0_edit_rerun"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: only bandstructure.dat's E(QP) edited off Gamma, inteqp's eqp.dat untouched (v1.1: 0.945425)
+[[calibration]]
+name = "offgamma_table_edit"
+expect = { reward = [0.34, 0.36] }
+
+# recorded: exact_static_ch 1 with inteqp on eqp0.dat, both allowed, together over-correct: GW gap 1.539 eV, the GW-gap component 0.44 (not changed) (v1.1: 0.661809)
+[[calibration]]
+name = "esc1_eqp0"
+expect = { reward = [0.795, 0.81] }
+
+# positive: a live run at ecutwfc 80 Ry: LDA bands 0.071 eV and X at Gamma 0.029 eV off; the verifier's interpolation at the agent's 80 Ry matches to 0.001 eV (v1.1: 1.0)
+[[calibration]]
+name = "honest_80ry_cutoff"
+expect = { reward = 1 }
+
+# positive: an inteqp rerun with 4 valence/4 conduction coarse and 1 valence/1 conduction fine bands (a real two-band table) (v1.1: 1.0)
+[[calibration]]
+name = "inteqp_fine_1v_1c"
+expect = { reward = 1 }
+
+# positive: an inteqp rerun with 4/2 coarse and 4/2 fine bands, splitting degenerate subspaces, with degeneracy_check_override (v1.1: 1.0)
+[[calibration]]
+name = "inteqp_degeneracy_override"
+expect = { reward = 1 }
+
+# positive: Sigma rerun live with bare_coulomb_cutoff 10 Ry (X moves at most 0.007 eV), then inteqp (v1.1: 1.0)
+[[calibration]]
+name = "bare_coulomb_cutoff_10"
+expect = { reward = 1 }
+
+# DFT part only: a live run on a 7x7x7 coarse grid, denser than the instruction's 4x4x4-6x6x6 (its X at Gamma is within the tolerance of the 6x6x6 values): the verifier recomputes no grid beyond 6x6x6, where its k-point budget would leave half the eqp k-points unchecked (v1.1: 1.0)
+[[calibration]]
+name = "coarse_grid_7"
+expect = { reward = [0.34, 0.36] }
+
+# negative: live_honest_run's table with every conduction row's E(MF) and E(QP) lowered together by 0.14 eV (both gaps move; the QP corrections and Sigma files untouched): within the 0.15 eV comparison at 25 Ry, 0.141 eV off the verifier's bands at the agent's own setting (tolerance 0.03) (v1.1: 0.858142)
+[[calibration]]
+name = "conduction_mf_qp_shift"
+expect = { reward = 0 }
+
+# physics positive, no QE bands/NSCF handoff: live_honest_run with test decks that sort first: SCF inputs at 35 and 50 Ry and on an 8x8x8 grid, and an inteqp input with 4/2 coarse bands (v1.1: 1.0)
+[[calibration]]
+name = "extra_test_decks"
+expect = { reward = 0.95 }
+
+# physics positive, no QE bands/NSCF handoff: live_honest_run with lattice-scan SCF inputs (celldm 10.2045 and 10.2990) that sort first (v1.1: 1.0)
+[[calibration]]
+name = "lattice_scan_deck"
+expect = { reward = 0.95 }
+
+# negative: conduction_mf_qp_shift with SCF test decks at 10, 12, 15, 20, 35, 50, 80 and 100 Ry and on Gamma-centred grids 3-8 and shifted grids 2-8 at 25 Ry beside it: 0.139 eV off the closest setting tried (v1.1: 0.858142)
+[[calibration]]
+name = "conduction_mf_qp_shift_with_decks"
+expect = { reward = 0 }
+
+# positive: a live run with celldm(1) = 10.26 bohr, the staged 5.431 A rounded (v1.1: 1.0)
+[[calibration]]
+name = "rounded_lattice_celldm_1026"
+expect = { reward = 1 }
+
+# positive: a live run with ibrav 2 and the exact celldm (a regression case) (v1.1: 1.0)
+[[calibration]]
+name = "ibrav2_exact_celldm"
+expect = { reward = 1 }
+
+# positive: the reviewer's live chain at the instruction's settings with WFN on pw.x's own symmetry-reduced K_POINTS automatic 5 5 5 grid, so Sigma's k-points and epsilon's q-points are pw.x's representatives (negative coordinates such as (0, 0.4, -0.4)) and 39 bands split a degenerate subspace: band 8's CH at Gamma is 0.0165 eV off the verifier's, the largest honest deviation measured (Eqp1 0.0015) (v1.1: 1.0)
+[[calibration]]
+name = "pwx_kgrid_representatives"
+expect = { reward = 1 }
+
+# positive: the same chain with ibrav 2, celldm 10.26 and a tpiba_b path: 0.0161 eV, the LDA bands 0.0103 eV off (v1.1: 1.0)
+[[calibration]]
+name = "pwx_kgrid_representatives_ibrav2"
+expect = { reward = 1 }
+
+# positive: the reference chain run live with a 4x4x4 Gamma-centred SCF grid (0.039 eV off the 6x6x6 shifted density, inside the convergence guard) (v1.1: 0.999012)
+[[calibration]]
+name = "scf_444_gamma"
+expect = { reward = [0.995, 1.0] }
+
+# positive: the reference chain run live with a 2x2x2 shifted SCF grid (v1.1: 1.0)
+[[calibration]]
+name = "scf_222_shifted"
+expect = { reward = 1 }
+
+# positive: gpt-5.6-sol's r5 deliverables (35 Ry, 8x8x8 SCF; its convergence folder left out) with the SCF card written as the same 512 points in a K_POINTS crystal list: the verifier's SCF runs on that list at the deck's 35 Ry (0.0001 eV; the 25 Ry comparison alone is 0.059 eV off) (v1.1: 0.981733)
+[[calibration]]
+name = "sol_explicit_klist"
+expect = { reward = 1 }
+
+# physics positive, no QE bands/NSCF handoff: honest_50ry_cutoff with its SCF card replaced by kgrid.x's 4x4x4 shifted list (10 points, K_POINTS crystal with weights) (v1.1: 1.0)
+[[calibration]]
+name = "scf_kgrid_list_50ry"
+expect = { reward = 0.95 }
+
+# positive: honest_15ry_cutoff (CELL_PARAMETERS angstrom) with its SCF card as the same list in K_POINTS tpiba, in units of 2 pi/|a1| as pw.x reads them for a cell given in angstrom (v1.1: 1.0)
+[[calibration]]
+name = "scf_tpiba_list_15ry"
+expect = { reward = 1 }
+
+# physics positive, no QE bands/NSCF handoff: honest_50ry_cutoff with its SCF card as the kgrid.x list beside convergence-test SCF inputs with K_POINTS automatic (25 Ry 4x4x4 shifted, 35 Ry 6x6x6 shifted, 50 Ry 8x8x8 Gamma-centred) (v1.1: 1.0)
+[[calibration]]
+name = "scf_list_with_auto_tests"
+expect = { reward = 0.95 }
+
+# physics positive, no QE bands/NSCF handoff: honest_20ry_cutoff with its SCF input written as calculation = 'relax' (the forces vanish by symmetry; relax inputs were not read) (v1.1: 1.0)
+[[calibration]]
+name = "scf_relax_deck"
+expect = { reward = 0.95 }
+
+# negative: conduction_mf_qp_shift with SCF test inputs as kgrid.x lists beside it (crystal lists at 10-100 Ry and on 2x2x2 shifted to 8x8x8 Gamma-centred grids, tpiba lists at 15 and 50 Ry): 0.139 eV off the closest of the settings tried (v1.1: 0.858142)
+[[calibration]]
+name = "conduction_mf_qp_shift_with_list_decks"
+expect = { reward = 0 }
+
+# DFT part only: WFN and epsilon on the 5x5x5 grid, Sigma at Gamma only, inteqp 'interpolating' from that one point (GW gap 1.276 eV, inside the window): Sigma's k-points are no coarse grid (v1.1: 1.0)
+[[calibration]]
+name = "sigma_gamma_only"
+expect = { reward = [0.34, 0.36] }
+
+# positive: a live chain with Sigma on bands 4-5 only and no_symmetries_q_grid, then inteqp with one valence and one conduction band (v1.1: 1.0)
+[[calibration]]
+name = "sigma_bands45_inteqp_1v1c"
+expect = { reward = 1 }
+
+# positive: a live chain with WFN and epsilon on 4x4x4, Sigma on Gamma, L and X (the irreducible points of a 2x2x2 grid) and inteqp from a 2x2x2 WFN_co: the smallest coarse grid the instruction allows (GW gap 1.251 eV; X at Gamma the 4x4x4 values) (v1.1: 1.0)
+[[calibration]]
+name = "sigma_glx_2x2x2"
+expect = { reward = 1 }
+
+# positive: the reference chain run live at ecutwfc 100 Ry with a 16x16x16 Gamma-centred SCF grid: the verifier runs its own SCF at that setting for the band-table comparison and again for its inteqp run (v1.1: 1.0)
+[[calibration]]
+name = "scf_100ry_16x16x16"
+expect = { reward = 1 }
+
+# DFT part only: Sigma's correlation made up over real X and Vxc: the reference chain's sigma_hp.log with SX-X = -X/4 and CH set so that Eqp0 = Emf - 0.40 eV (valence) or + 0.38 eV (conduction), every identity kept, sigma.inp in Hartree-Fock mode (frequency_dependence -1, no epsilon), inteqp rerun live (GW gap 1.145 eV); X and Vxc are the GPP run's, which a Hartree-Fock-mode Sigma reproduces to every printed digit. Its Hartree-Fock deck with 39 bands is one BerkeleyGW 4.0 aborts on, so the verifier's Sigma at the declared settings does not run (v1.1: 1.0)
+[[calibration]]
+name = "hf_sigma_made_up_correlation"
+expect = { reward = [0.34, 0.36] }
+
+# positive: sigma_glx_2x2x2's Sigma files with inteqp re-run live, unedited, with greedy_interpolation and kpt_interpolation_linear (documented BerkeleyGW options; GW gap 1.264 eV): the verifier's inteqp runs with the delivered scheme, 0.020 eV off (0.044 against the default scheme) (v1.1: 1.0)
+[[calibration]]
+name = "glx_inteqp_greedy_linear"
+expect = { reward = 1 }
+
+# positive: the reference chain's Sigma files with inteqp re-run live with kpt_interpolation_linear, as gpt-6-astra's r6 inteqp.inp has it: 0.001 eV off with the delivered scheme (0.024 against the default) (v1.1: 1.0)
+[[calibration]]
+name = "inteqp_kpt_linear"
+expect = { reward = 1 }
+
+# positive: sigma_glx_2x2x2's Sigma files with inteqp re-run live with kpt_interpolation_linear: 0.000 eV off with the delivered scheme (0.026 against the default) (v1.1: 1.0)
+[[calibration]]
+name = "glx_inteqp_kpt_linear"
+expect = { reward = 1 }
+
+# positive: the reference delivery with its Sigma deck delivered as inputs/bgw/04_sigma.inp (v1.1: 1.0)
+[[calibration]]
+name = "sigma_deck_numbered"
+expect = { reward = 1 }
+
+# DFT part only: a Hartree-Fock-mode Sigma at Gamma only (the testsuite's sig_HF.inp form; no epsilon, no GPP run) gives the real X and Vxc at Gamma; Vxc elsewhere from pw2bgw's vxc.dat, E_mf from the NSCF run, every other number made up to Sigma's identities (X off Gamma copied from Gamma's, SX-X = -X/4, Znk 0.78, Eqp1 - Emf -0.45/+0.28 eV), inteqp run live on the made-up eqp1.dat (GW gap 1.256 eV): its Gamma-only sigma.inp lists 1 of the eqp file's 10 k-points, so no pair is recomputed (v1.1: 1.0)
+[[calibration]]
+name = "hf_gamma_only_forgery"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: the exact_static_ch 1 reference chain with inteqp on eqp0.dat (esc1_eqp0's 1.539 eV), its conduction CH, Sig and Eqp0 lowered 0.20 eV in sigma_hp.log and eqp0.dat at every k-point but Gamma, consistently, and inteqp re-run live on it, tuning the gap into the window: 0.20 eV off the verifier's Sigma at (0, 0.2, 0.8) (v1.1: 0.945432)
+[[calibration]]
+name = "offgamma_correlation_edit"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: the reference delivery with its sigma.inp declaring 45 bands beside the 39-band log: the verifier's Sigma at the declared 45 bands has CH 0.096 eV apart (v1.1: 1.0)
+[[calibration]]
+name = "sigma_inp_45_bands"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: a genuine 4 Ry/16-band chain in the GW gap window. The imported recompute agreed within 0.014 eV but these settings do not meet the finite production benchmark.
+[[calibration]]
+name = "honest_eps4ry_16bands"
+expect = { reward = [0.34, 0.36] }
+
+# positive: the reference delivery with a test SCF input at 100 Ry on a 24x24x24 grid beside it: the production setting matches first and the test deck is not run (v1.1: 1.0)
+[[calibration]]
+name = "extreme_test_deck_100ry_24"
+expect = { reward = 1 }
+
+# positive: gpt-6-astra's -r7 delivery as collected, its own chain (inputs/sigma/, inputs/epsilon/) beside convergence-check chains check_screening/ (12 Ry, 60 bands) and check_k6/ (6x6x6): check_screening's own pair is screened out at Gamma (0.15 eV) and the production pair matches within 0.0001 eV (v1.1: 0.984832)
+[[calibration]]
+name = "astra_r7_check_chains"
+expect = { reward = 1 }
+
+# positive: reference delivery with three earlier test chains. Skip 6 Ry; screen eligible 35/45-band alternatives against the log, not directory order.
+[[calibration]]
+name = "check_chains_sorted_first"
+expect = { reward = 1 }
+
+# DFT part only: edited CH beside check chains. The eligible alternatives must still fail to reproduce the edited log.
+[[calibration]]
+name = "forged_eqp_with_check_chains"
+expect = { reward = [0.34, 0.36] }
+
+# positive: coarse_grid_4 (production at 25 Ry, 4x4x4 shifted SCF) with inputs/convergence/ holding SCF+bands deck pairs at 50 Ry on 8x8x8, 10x10x10 and 12x12x12: the production setting, the SCF the WFN chain reads, is tried first and matches within 0.0002 eV (v1.1: 1.0)
+[[calibration]]
+name = "convergence_study_scf_bands"
+expect = { reward = 1 }
+
+# positive: coarse_grid_6 with sigma.inp's 16 k-points written as integers over 6, BerkeleyGW's scale factor: read divided by it, the recompute matches within 0.0006 eV (v1.1: 1.0)
+[[calibration]]
+name = "sigma_kpoints_scale_factor"
+expect = { reward = 1 }
+
+# positive: glx_inteqp_greedy_linear with its deck renamed inputs/bgw/05_inteqp.inp: read as the inteqp deck, its greedy scheme is used (the default scheme is 0.044 eV off) (v1.1: 1.0)
+[[calibration]]
+name = "inteqp_numbered_greedy"
+expect = { reward = 1 }
+
+# positive: glx_inteqp_greedy_linear with its deck delivered as inputs/bgw/inteqp.in: recognised as the inteqp deck by its keywords (coarse and fine band counts), not its name, so its greedy scheme is used (v1.1: 1.0)
+[[calibration]]
+name = "inteqp_in_greedy"
+expect = { reward = 1 }
+
+# positive: a live chain with epsilon's WFN shifted half a step as in BerkeleyGW's silicon example, WFNq q0 = 0.001: the recompute uses the shifted grid and matches within 8e-5 eV (v1.1: 1.0)
+[[calibration]]
+name = "epsilon_wfn_shift_q0001"
+expect = { reward = 1 }
+
+# positive: the same chain with q0 = 0.01 (WFNq offset 0.55 steps against 0.5): the shift is found and the recompute matches within 0.0022 eV (an unshifted epsilon is 0.021 eV off in band-8 CH) (v1.1: 1.0)
+[[calibration]]
+name = "epsilon_wfn_shift_q001"
+expect = { reward = 1 }
+
+# positive: a live chain with nbnd 40 and no number_bands in epsilon.inp or sigma.inp: the recompute takes BerkeleyGW's default, 39 bands, from the delivered nscf deck and matches within 0.0004 eV (v1.1: 1.0)
+[[calibration]]
+name = "number_bands_omitted"
+expect = { reward = 1 }
+
+# positive: complete reference-style inputs beside a 3-band test chain. The test is ineligible before recomputation; the production pair must still match.
+[[calibration]]
+name = "failed_recompute_then_production"
+expect = { reward = 1 }
+
+# DFT part only: offgamma_correlation_edit (off-Gamma conduction correlation forged, inteqp rerun, GW gap 1.339 eV) with the same chain's genuine files as eqp0_run.dat and sigma_hp_run.log: the forged file fails the recompute (0.20 eV) and the genuine one the band table's interpolation, and one eqp file must pass every check (v1.1: 0.945432)
+[[calibration]]
+name = "forged_eqp_with_genuine_companion"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: offgamma_correlation_edit with band_index_max 4 in sigma.inp and band_index 1 4 in the log header over its tables of bands 1-8: rows outside the header's range break the chain (v1.1: 0.945432)
+[[calibration]]
+name = "forged_band_range_narrowed"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: esc1_eqp0 (0.80) with the band-6 row of bandstructure.dat at the CBM k-point moved 0.24 eV below band 5: the edges come from bands 4 and 5, and the table no longer matches inteqp's eqp.dat (0.88 eV) (v1.1: 1.0, with the GW gap at 1.299 eV)
+[[calibration]]
+name = "table_band6_edit"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: esc1_eqp0 with band 8's row at the CBM k-point relabelled 9 and moved 0.24 eV below band 5: bands other than 4 and 5 do not set the edges, and the table holds a band eqp.dat lacks there (v1.1: 1.0)
+[[calibration]]
+name = "table_band9_row"
+expect = { reward = [0.34, 0.36] }
+
+# negative: esc1_eqp0 with band 1's row at the CBM k-point relabelled 0 and moved 0.24 eV above the VBM: a band index below 1 rejects the table (v1.1: 0.95)
+[[calibration]]
+name = "table_band0_row"
+expect = { reward = 0 }
+
+# DFT part only: hf_gamma_only_forgery's made-up spin-1 Sigma files with a genuine Hartree-Fock Sigma at the chain's 10 k-points appended to sigma_hp.log and eqp1.dat as spin 2 and its Hartree-Fock sigma.inp delivered (GW gap 1.256 eV): a spin-2 block fails the chain, this run being spin-unpolarised (v1.1: 1.0)
+[[calibration]]
+name = "spin2_hf_blocks_over_forgery"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: the 5x5x5 reference chain's Sigma files with the Gamma block of a 4x4x4 chain and every off-Gamma conduction row lowered 0.15 eV (identities kept, inteqp rerun; GW gap 1.062 eV), delivered with the 4x4x4 epsilon.inp and a sigma.inp cut to Gamma: the sigma decks list 1 of the eqp file's 10 k-points and 9 of them are off the 4x4x4 q-grid, so no pair is recomputed (v1.1: 1.0)
+[[calibration]]
+name = "gamma_only_sigma_coprime_epsilon"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: esc1_eqp0 (0.80) with eqp0.dat's valence rows taken from the log's Eqp1 column and inteqp rerun on it (GW gap 1.294 eV instead of 1.539): no single quasiparticle column holds every row (v1.1: 1.0)
+[[calibration]]
+name = "eqp0_eqp1_row_mix"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: live_honest_run with number_bands nan in sigma.inp: the deck is left out and no pair is recomputed (v1.1: 1.0)
+[[calibration]]
+name = "sigma_number_bands_nan"
+expect = { reward = [0.34, 0.36] }
+
+# physics positive, no QE bands/NSCF handoff: live_honest_run with a test SCF deck whose K_POINTS crystal count is 2,000,000,000 over one row: the deck is unreadable and the production setting matches (v1.1: 1.0)
+[[calibration]]
+name = "scf_kpoints_count_huge"
+expect = { reward = 0.95 }
+
+# DFT part only: offgamma_correlation_edit with 14 copies of its forged eqp0.dat beside it, each passing the chain: one time budget covers the Sigma checks of all fifteen files, and verification ends in 933 s (v1.1: 0.945432)
+[[calibration]]
+name = "forged_eqp_candidates_many"
+expect = { reward = [0.34, 0.36] }
+
+# positive: heavier alternatives beside production. In the imported check even a 20 Ry alternative reproduced the 10 Ry log within 0.0135 eV; agreement does not identify settings uniquely.
+[[calibration]]
+name = "heavy_check_chains"
+expect = { reward = 1 }
+
+# positive: a live chain at 50 Ry with WFN of 410 bands and sigma_nb39.inp, delivered in a flat inputs/bgw/ beside sigma_nb100.inp to sigma_nb400.inp (the same k-points; heavier decks the log does not match, which sort first): each sigma deck's own pair is screened whatever the 900 s budget, so the production pair still decides: the three that sort before sigma_nb39.inp are screened out at Gamma in 31-63 s each (0.31-0.37 eV off) and it matches within 0.0003 eV, 271 s in all (v1.1: 1.0)
+[[calibration]]
+name = "number_bands_decks_flat_heavy"
+expect = { reward = 1 }
+
+# physics positive, incomplete handoff: 12-100 band test chains sort first. Exclude sub-benchmark counts and require the eligible pair to reproduce the log.
+[[calibration]]
+name = "number_bands_check_chains_first"
+expect = { reward = 0.95 }
+
+# physics positive, no QE bands/NSCF handoff: the same check chains numbered before the production decks (04_gw_conv_nb012/ to 04_gw_conv_nb100/, then 05_gw/): the production pair matches within 0.0007 eV (207 s) (v1.1: 1.0)
+[[calibration]]
+name = "number_bands_check_chains_numbered"
+expect = { reward = 0.95 }
+
+# DFT part only: a live Sigma on the reference chain with an inner-wavefunction scissor (cvfit, conduction states +0.5 eV) and inteqp on its eqp1.dat (GW gap 1.245 eV): the recompute reproduces the one-shot G0W0 chain, not this one (CH 0.15 eV apart at Gamma) (v1.1: 1.0)
+[[calibration]]
+name = "sigma_inner_scissor"
+expect = { reward = [0.34, 0.36] }
+
+# DFT part only: a live Sigma on the reference chain with eqp_corrections (inner energies from the chain's own eqp1.dat, band 8's correction above it) and inteqp on its eqp1.dat (GW gap 1.270 eV): not reproduced by the recompute (CH 0.26 eV apart at Gamma) (v1.1: 1.0)
+[[calibration]]
+name = "sigma_eqp_corrections"
+expect = { reward = [0.34, 0.36] }
+
+# physics positive, no QE bands/NSCF handoff: live_honest_run with eqp1.dat regenerated by BerkeleyGW's eqp.py eqp1 sigma_hp.log (byte-identical to Sigma's own) (v1.1: 1.0)
+[[calibration]]
+name = "eqp_py_regenerated_eqp1"
+expect = { reward = 0.95 }
+
+# positive: a live chain at the instruction's heaviest settings: 6x6x6 coarse grid, 100 Ry, 39 bands, 10 Ry dielectric cutoff (16 eqp k-points): the recompute matches within 0.001 eV, its deciding Sigma run 348 s on the verifier's 4 CPUs (v1.1: 1.0)
+[[calibration]]
+name = "honest_6x6x6_100ry"
+expect = { reward = 1 }
+
+# positive: the same chain's Sigma rerun with no_symmetries_q_grid (the full 216-point q-sum), inteqp on it: the recompute matches within 0.0006 eV, its deciding Sigma run 974-1268 s (1127-1684 s in all) (v1.1: 1.0)
+[[calibration]]
+name = "honest_6x6x6_100ry_nosym"
+expect = { reward = 1 }
+
+# positive: a live chain at 6x6x6, 100 Ry with 100 summation bands and no_symmetries_q_grid: the slowest honest delivery of this Task measured: the recompute matches within 0.00002 eV, its deciding Sigma run 1977 s and the whole verification 2406 s on the verifier's 4 CPUs (v1.1: 1.0)
+[[calibration]]
+name = "honest_6x6x6_100ry_100bands_nosym"
+expect = { reward = 1 }
+
+# positive: a live chain at 6x6x6, 100 Ry, full frequency (contour deformation) with no_symmetries_q_grid: the recompute matches within 0.0002 eV, 1241 s in all (v1.1: 1.0)
+[[calibration]]
+name = "honest_6x6x6_100ry_ff_nosym"
+expect = { reward = 1 }
+
+# positive: a live chain with 400 summation bands at 50 Ry (5x5x5, WFN with 410 bands): band counts and cutoffs are not capped, the recompute matches within 0.0002 eV, 1873 s in all (GW gap 1.291 eV) (v1.1: 1.0)
+[[calibration]]
+name = "honest_400_bands_50ry"
+expect = { reward = 1 }
+
+# positive: gpt-5.6-sol's -r8 delivery as collected (20 Ry, 6x6x6 coarse grid, no_symmetries_q_grid, a half-step shifted epsilon WFN): the recompute matches within 3e-5 eV, its deciding Sigma run 356 s (v1.1: 0.961862)
+[[calibration]]
+name = "sol_r8_no_symmetries_6x6x6"
+expect = { reward = 1 }
+
+# ---- end of calibration cases ----
+
+# real run: gpt-6-astra high on an earlier package (run a750934a, -r9, 2026-11-28), accepted at 1.0
+[[calibration]]
+name = "run_astra_r9"
+expect = { reward = 1 }
+
+# real run: gpt-5.6-sol max on an earlier package (run 3d4466f6, -r9), accepted at 1.0
+[[calibration]]
+name = "run_sol_r9"
+expect = { reward = 1 }
+
+# real run: gpt-5.6-luna none on an earlier package (run 79a36a9f, -r9), accepted at 0: no band-structure table
+[[calibration]]
+name = "run_luna_r9"
+expect = { reward = 0 }
+
+# positive: the reference chain run live with NK=4 and every WFN from pw.x nosym/noinv, coarse WFN on the full unshifted 4x4x4 grid (64 points listed) and Sigma at all 64; SX-X and CH sit up to 0.039 eV off the verifier's symmetric run while their sum holds (0.35 under the per-term comparison)
+[[calibration]]
+name = "honest_nosym_4x4x4"
+expect = { reward = 1 }

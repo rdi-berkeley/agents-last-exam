@@ -1,0 +1,19 @@
+# Campus solar-access easement audit
+
+Conduct the six-zone solar-access easement audit in QGIS. Register the airborne reconnaissance frame to the official EPSG:32613 baseline, reconcile the shared audit-zone boundaries with the physical roadway and hillside-track alignments, delineate net-new permanent enclosed solid-wall buildings outside permitted footprints, and calculate the winter-solstice shading and 3D clearance screening results.
+
+The four read-only inputs are in `/home/user/input/`: `solar_corridor_frame_raw.tif`, `corridor_terrain_dtm_hae_ft.tif`, `solar_corridor_baseline.gpkg`, and `README.md`. Preserve all four byte-for-byte; do not modify, rename, overwrite or delete them. Use `/home/user/input/README.md` as the engineering specification: sections 3–4 define registration, topology, eligible structures, dynamic horizontal setback corridors, vertical datums, the project 3D envelope, fees and status rules; section 5 defines the complete output schema and quantitative tolerances. These are project screening conventions, not statutory land-use adjudications.
+
+Deliver these two files in `/home/user/output/`:
+
+1. **`reconciled_solar_audit.gpkg`** — an OGC GeoPackage 1.3 in EPSG:32613 containing:
+   - `reconciled_zones`: six valid 2D Polygon (or single-part MultiPolygon) features, one for each `ZONE-01` through `ZONE-06`, with non-null text `zone_id`. Preserve the study perimeter and northern meridians and reconcile shared interior roadway/track boundaries.
+   - `unauthorized_shading_structures`: valid 2D Polygon/MultiPolygon footprints with non-null text `zone_id` referring to the parent zone and finite numeric `shading_breach_m2` giving each feature's horizontal intersection area in square meters. Delineate enclosed buildings regardless of roof finish or rooftop PV, exclude permitted buildings and non-building features, and represent open-air interior courtyards as holes. Multiple structures may be separate features or grouped within their zone.
+   Both layers must be registered in GeoPackage metadata. Feature IDs, geometry-column names, row order, additional attributes and additional tables are unrestricted.
+2. **`zone_shading_audit.csv`** — UTF-8 without BOM, comma-delimited RFC 4180 CSV with this exact header:
+
+   `zone_id,reconciled_zone_area_m2,encroachment_footprint_m2,shading_breach_m2,min_solar_clearance_m,mitigation_assessment_usd,easement_status`
+
+   Supply exactly one row per zone, in any order. LF or CRLF line endings and standard CSV quoting are accepted. All fields are required and non-null. `zone_id` is the text identifier; the next five columns are finite numeric values, respectively planar zone area (m²), net-new footprint area (m²), horizontal shading breach area (m²), minimum vertical clearance (m), and assessment (USD). Areas and assessments are nonnegative; clearance can be negative. Use a decimal point, no thousands separators, and report to 0.01 precision. Numerically equivalent textual representations are acceptable. `easement_status` is exactly `COMPLIANT`, `SOLAR_REVIEW` or `SHADING_ACTION`, according to the specification. Do not use NaN, infinity, blank cells or duplicate zones.
+
+QGIS, GDAL utilities, Python GIS libraries and a desktop are available. Use `/usr/bin/python3` for PyQGIS; `/opt/solar-gdal/bin/python` provides the newer standalone GDAL and Python GIS stack, with GDAL command-line tools in `/opt/solar-gdal/bin/`. QGIS uses its compatible distribution GDAL binding; the standalone environment is separate. The machine has **4 CPUs and 8192 MiB RAM**, with no external network access; all necessary data are local. Python GIS automation may be used alongside QGIS. No registered raster, QGIS project, methodology report or intermediate files are required for delivery. Keep working files outside the output directory. Outputs may not contain symbolic links: copy every needed file into the deliverable directory as a regular file.

@@ -1,0 +1,17 @@
+# The runtime is preinstalled in the system Python 3.12 (`python`): these dependencies at
+# the versions of v1.1's lock (simglucose 0.2.11, NumPy 2.4.4, SciPy 1.17.1, pandas 3.0.2,
+# Matplotlib 3.10.8, PyYAML 6.0.3, setuptools 81.0.0, gym 0.9.4, gymnasium 0.29.1 and their
+# dependencies). Nothing needs to be installed.
+[project]
+name = "simglucose-safe-basal-control-runtime"
+version = "0.1.0"
+description = "Agent-facing runtime for the SimGlucose safe basal control task"
+requires-python = ">=3.12"
+dependencies = [
+    "setuptools<82",
+    "simglucose==0.2.11",
+    "PyYAML>=6.0",
+]
+
+[tool.uv]
+package = false

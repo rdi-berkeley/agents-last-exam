@@ -1,0 +1,34 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/synthetic_league_new_season_instance_1_rebuild_20260923"
+keywords = ["operations-research", "sports-scheduling", "constraint-optimization", "synthetic"]
+
+[environment]
+os = "linux"
+cpus = 8
+memory_mb = 16384
+
+[agent]
+user = "user"
+timeout_sec = 18000
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 180
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# task entry point -> stage3/tools/task_cli.py plan (MuJoCo side; project venv)
+OUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec "$OUT/.venv/bin/python" "$OUT/stage3/tools/task_cli.py" plan "$@"

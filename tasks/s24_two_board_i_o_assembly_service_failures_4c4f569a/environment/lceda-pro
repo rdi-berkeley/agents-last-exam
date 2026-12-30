@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+if [[ $# -eq 3 && "$1" == open && "$2" == --path && "${3,,}" == *.epro2 ]]; then
+  exec python3 /opt/lceda-task/import-project.py "$3"
+fi
+if (( $# )); then
+  exec /opt/apps/lceda-pro/lceda-pro "$@"
+fi
+exec /opt/apps/lceda-pro/lceda-pro --no-sandbox --disable-dev-shm-usage "$@"

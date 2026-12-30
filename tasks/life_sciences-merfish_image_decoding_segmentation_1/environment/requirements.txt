@@ -1,0 +1,75 @@
+# v1.1's input/runtime_env/uv.lock (starfish 0.3.4, Cellpose 3.1.1) exported for Python 3.12,
+# less the CUDA wheels (nvidia-*, triton): torch is the CPU build, installed first from PyTorch's index.
+attrs==26.1.0
+boto3==1.42.91
+botocore==1.42.91
+cellpose==3.1.1
+certifi==2026.2.25
+charset-normalizer==3.4.7
+click==8.3.2
+colorama==0.4.6 ; sys_platform == 'win32'
+contourpy==1.3.3
+cycler==0.12.1
+diskcache==5.6.3
+docutils==0.19
+fastremap==1.18.0
+filelock==3.29.0
+fonttools==4.62.1
+fsspec==2026.3.0
+h5py==3.16.0
+idna==3.11
+imagecodecs==2026.1.14
+imageio==2.37.3
+intel-openmp==2021.4.0 ; sys_platform == 'win32'
+jinja2==3.1.6
+jmespath==1.1.0
+joblib==1.5.3
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+kiwisolver==1.5.0
+lazy-loader==0.5
+llvmlite==0.47.0
+looseversion==1.3.0
+markupsafe==3.0.3
+matplotlib==3.10.8
+mkl==2021.4.0 ; sys_platform == 'win32'
+mpmath==1.3.0
+natsort==8.4.0
+networkx==3.6.1
+numba==0.65.0
+numpy==1.26.4
+opencv-python-headless==4.11.0.86
+packaging==26.1
+pandas==2.2.3
+pillow==12.2.0
+pyparsing==3.3.2
+python-dateutil==2.9.0.post0
+pytz==2026.1.post1
+pyyaml==6.0.3
+read-roi==1.6.0
+referencing==0.37.0
+regional==1.1.2
+requests==2.33.1
+roifile==2026.2.10
+rpds-py==0.30.0
+s3transfer==0.16.0
+scikit-image==0.23.2
+scikit-learn==1.8.0
+scipy==1.12.0
+seaborn==0.13.2
+semantic-version==2.10.0
+six==1.17.0
+slicedimage==4.1.1
+starfish==0.3.4
+sympy==1.14.0
+tbb==2021.13.1 ; sys_platform == 'win32'
+threadpoolctl==3.6.0
+tifffile==2024.4.24
+torch==2.3.1+cpu ; sys_platform == "linux"
+tqdm==4.67.3
+trackpy==0.7
+typing-extensions==4.15.0
+tzdata==2026.1
+urllib3==2.6.3
+validators==0.35.0
+xarray==2026.4.0

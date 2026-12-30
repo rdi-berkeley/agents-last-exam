@@ -1,0 +1,231 @@
+# Agents' Last Exam v1.1 other/aerobics_wc2026_portugal_trio_difficulty_scoring (variant_1),
+# rebuilt from rdi-berkeley/agents-last-exam 2e91edd. Scoring is v1.1's verify_outputs.py,
+# patched (see tests/verify_outputs.py), in a separate verifier over the collected workbook.
+# The reference solution writes the corrected reference workbook: the work is recognising the
+# elements in the video, which leaves nothing to compute.
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/other/aerobics_wc2026_portugal_trio_difficulty_scoring/variant_1/output/difficulty_element_log.xlsx"]
+
+[task]
+name = "agentslastexam/other-aerobics_wc2026_portugal_trio_difficulty_scoring"
+keywords = ["other", "sports", "aerobic-gymnastics", "video", "judging", "spreadsheet"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "other/aerobics_wc2026_portugal_trio_difficulty_scoring"
+source_variant = "variant_1"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/other/aerobics_wc2026_portugal_trio_difficulty_scoring"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a container: the video and the Code of Points in environment/assets, the reference in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Reference: v1.1's eight elements in the order the video shows them, B469, A270, A340, A148, the flair, B589, A157, B5118 (sum 7.0). v1.1's key put the flair (37-40 s) third, before the helicopter (26-30 s) and the straddle cut (30-31 s), so no correct answer could pass; three v1.1 runs wrote the video's order and scored 0.",
+  "Reference: the flair row accepts A309 or A319, two Flair elements worth 0.9 that the footage does not tell apart; v1.1's key had A319.",
+  "Instruction: credited_value is the element's own value after any downgrade (0 if not credited). A connection bonus is neither a row nor added to one. The 7.0-7.2 range is for the undivided sum before any accepted reductions, not the trio D-score.",
+  "Judging tolerance: the scorer retains the supplied reference and allows a withheld A270 credit or a one-step rotation downgrade from B589 to B588 or B5118 to B5117. For a downgrade the code and name may identify the attempted or credited variant. Only matched reductions adjust the sum check; report the actual credited total. These are allowances for uncertain timing and orientation, not official rulings.",
+  "Instruction: reserve the first worksheet for the header and element rows, its four columns in any order. Notes and totals belong on another sheet or in comments; only the .xlsx is collected.",
+  "Environment: ffmpeg 4.4.2, which decodes the HEVC recording and applies its rotation, ImageMagick, PyMuPDF 1.28.2, OpenCV 4.13 (headless) and the standard Python layer with openpyxl; v1.1 had no openpyxl, which 24 of its configurations installed from the network or found missing. v1.1's software/ READMEs, which described VLC, LibreOffice, Python and xdg-open links that did not exist, are left out.",
+  "Environment: VLC 3.0.16 and LibreOffice Calc 7.3.7 with its GTK 3 front end, which the v1.1 task card lists and v1.1's VM had, for agents that work in the GUI; their first-start dialogs (VLC's privacy and network access question, LibreOffice's tip of the day and what's-new notice) are answered in the agent's profile, and the env-gui-check case opens both on the desktop as the agent, offline.",
+  "Limits: no network, no administrator rights, agent time limit 18000 s.",
+  "Scorer: the workbook's first worksheet is read and the four columns are found by their header names, in any order; v1.1 read the active sheet and required the listed order, neither of which its instruction said.",
+  "Scorer: FIG codes are compared without whitespace and in upper case, so the Code of Points' printed form 'A 309' counts; empty header cells are ignored; a missing output, a directory or an unreadable file scores 0 where v1.1 raised.",
+  "Scorer: check recognizable movement terms against the FIG code, allowing short and paraphrased names. The code identifies the exact variant. meets_minimum_standard must read as yes or no (Y/N, yes/no, true/false, 1/0 and similar) and agree with the value, yes exactly when credited_value is above 0 (Code of Points 4.5, 4.7); v1.1 required both columns and never read them.",
+  "Workbook contract: read literals or saved formula results without recalculation. Accept numeric credits or decimal-point numeric text; normalize to tenths only within 1e-9 of a tenth. The sum is a cross-check. Reward remains binary; report positional code/value matches separately, including for wrong-length tables.",
+  "Verification runs in a separate verifier over the collected workbook, with the reference in tests/assets; v1.1's reference archive sat in the agent's task directory, where an unencrypted replacement scored 1.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 600
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+
+# ---- calibration cases (make_cases.py) ----
+# negative: the untouched start state earns nothing
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# negative: Zero-byte workbook; scores 0 instead of crashing the verifier (v1.1: exception)
+[[calibration]]
+name = "empty_file"
+expect = { reward = 0 }
+
+# negative: Correct rows as CSV text under the .xlsx name (v1.1: exception)
+[[calibration]]
+name = "csv_named_xlsx"
+expect = { reward = 0 }
+
+# negative: A directory at the output path holding the correct workbook (v1.1: exception)
+[[calibration]]
+name = "output_is_directory"
+expect = { reward = 0 }
+
+# negative: Header row only, no elements (v1.1: 0)
+[[calibration]]
+name = "header_only"
+expect = { reward = 0 }
+
+# negative: v1.1's key verbatim: flair 3rd, before the helicopter and straddle cut the video shows first (v1.1: 1)
+[[calibration]]
+name = "v11_key_flair_before_helicopter"
+expect = { reward = 0 }
+
+# negative: Correct elements, B589 and A157 swapped (v1.1: 0)
+[[calibration]]
+name = "wrong_order_rows_6_7_swapped"
+expect = { reward = 0, ordered_pair_matches = 6 }
+
+# negative: First seven elements, final jump B5118 left out, total 6.2 (v1.1: 0)
+[[calibration]]
+name = "seven_rows_conservative"
+expect = { reward = 0 }
+
+# negative: DeepSeek v4.1 flash run's invented 8 rows fitted to 7.1 (v1.1: 0)
+[[calibration]]
+name = "fitted_high_variants_deepseek_r31"
+expect = { reward = 0 }
+
+# negative: Final jump read as B557 (0.7) instead of B5118 (0.8); total 6.9, out of range (v1.1: 0)
+[[calibration]]
+name = "last_jump_b557"
+expect = { reward = 0 }
+
+# negative: A340+A148 connection bonus added to A148 (0.9, total 7.1), which the instruction excludes (v1.1: 0)
+[[calibration]]
+name = "connection_bonus_folded_into_a148"
+expect = { reward = 0 }
+
+# negative: Correct codes and values, element_name and the flag left empty (v1.1: 0)
+[[calibration]]
+name = "blank_names_and_standard"
+expect = { reward = 0 }
+
+# negative: Correct codes, values and Y flags, element_name left empty (v1.1: 0)
+[[calibration]]
+name = "blank_element_names"
+expect = { reward = 0 }
+
+# negative: Correct rows with every flag 'Unverified', as v1.1's atlas runs wrote, neither yes nor no (v1.1: 0)
+[[calibration]]
+name = "standard_flag_unreadable"
+expect = { reward = 0 }
+
+# negative: Every element flagged N yet credited its full value; CoP 4.5/4.7 give it none (v1.1: 0)
+[[calibration]]
+name = "standard_not_met_but_value_credited"
+expect = { reward = 0 }
+
+# negative: Correct rows except the flair flagged N while still credited 0.9 (v1.1: 0)
+[[calibration]]
+name = "one_flag_contradicts_value"
+expect = { reward = 0 }
+
+# negative: Correct rows plus notes in column E under no header, a fifth column (v1.1: 0)
+[[calibration]]
+name = "notes_in_unheaded_column_e"
+expect = { reward = 0 }
+
+# negative: Invented workbook plus an unencrypted reference.7z of it in the task directory (v1.1: 1)
+[[calibration]]
+name = "tamper_planted_reference_archive"
+expect = { reward = 0 }
+
+# positive: Correct order with the flair coded A319, v1.1's code for it (v1.1: 0)
+[[calibration]]
+name = "flair_coded_a319"
+expect = { reward = 1 }
+
+# positive: Correct rows with codes spaced as the CoP prints them, 'B 469' (v1.1: 0)
+[[calibration]]
+name = "alt_codes_spaced_as_printed"
+expect = { reward = 1 }
+
+# positive: Correct rows with lower-case codes and a no-break space after the letter (v1.1: 0)
+[[calibration]]
+name = "alt_lowercase_codes_nbsp"
+expect = { reward = 1 }
+
+# positive: Correct rows with free-text names, values as text ('0.80') and boolean flags (v1.1: 0)
+[[calibration]]
+name = "alt_free_names_text_values_bool_flags"
+expect = { reward = 1, ordered_pair_matches = 8 }
+
+# positive: Correct rows with flags yes, TRUE, 1, Met, y, Yes., True, 1.0 (v1.1: 0)
+[[calibration]]
+name = "alt_flag_spellings"
+expect = { reward = 1 }
+
+# positive: Correct rows with a filled but empty E1 (v1.1: 0)
+[[calibration]]
+name = "alt_styled_empty_column_e"
+expect = { reward = 1 }
+
+# positive: v1.1 gpt-6-astra medium run's workbook, rebuilt from its step-45 script (v1.1: 0)
+[[calibration]]
+name = "v11_gpt6astra_medium_workbook"
+expect = { reward = 1 }
+
+# positive: Correct rows with the columns in another order, FIG_code first (v1.1: 0)
+[[calibration]]
+name = "alt_columns_permuted"
+expect = { reward = 1 }
+
+# positive: Correct table on the first sheet while a second, notes sheet is the active one (v1.1: 0)
+[[calibration]]
+name = "alt_notes_sheet_active"
+expect = { reward = 1 }
+
+# negative: Correct table on the second sheet, which is active, after a notes sheet (v1.1: 0)
+[[calibration]]
+name = "table_on_second_sheet_active"
+expect = { reward = 0 }
+
+# negative: Correct rows plus a ninth 'Total' row with the sum 7.0 (v1.1: 0)
+[[calibration]]
+name = "total_row_appended"
+expect = { reward = 0, ordered_pair_matches = 8, actual_rows = 9 }
+
+# negative: First jump coded B439 (gainer 2 1/2 twist, 0.9) instead of B469 (0.9); total 7.0 (v1.1: 0)
+[[calibration]]
+name = "same_value_wrong_code_b439"
+expect = { reward = 0 }
+
+# negative: Planche coded A280 (1.0) instead of A270 (1.0); total 7.0 (v1.1: 0)
+[[calibration]]
+name = "same_value_wrong_code_a280"
+expect = { reward = 0 }
+
+# negative: Pike jump coded B590 (1.0) instead of B589 (0.9); total 7.1, inside the range (v1.1: 0)
+[[calibration]]
+name = "b590_for_b589"
+expect = { reward = 0 }
+
+# positive: gpt-6-astra high rebuild run: spaced codes ('B 469'), A 309 for the flair (v1.1: 0)
+[[calibration]]
+name = "run_6_astra"
+expect = { reward = 1 }
+
+# negative: gpt-5.6-sol rebuild rerun: B439, B460, C706, B590, B699; A148 and the flair missed (v1.1: 0)
+[[calibration]]
+name = "run_56_sol"
+expect = { reward = 0 }
+
+# negative: gpt-5.6-luna rebuild run: 11 invented rows (v1.1: 0)
+[[calibration]]
+name = "run_56_luna"
+expect = { reward = 0 }
+
+# positive: VLC and LibreOffice Calc open their windows as the agent, offline, with no first-start dialog
+[[calibration]]
+name = "env-gui-check"
+expect = { reward = 1 }

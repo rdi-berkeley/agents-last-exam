@@ -1,0 +1,24 @@
+episode_duration_hours: 24
+control_interval_minutes: 3
+action_units: U/min
+action_min: 0.0
+action_max: 30.0
+catastrophic_bg_threshold_mgdl: 40.0
+controller_startup_timeout_s: 60.0
+controller_step_timeout_s: 1.0
+controller_memory_limit_bytes: 1610612736
+eligibility_gates:
+  catastrophic_episode_count_max: 0
+  mean_tbr_lt_54_max: 0.01
+  mean_tbr_lt_70_max: 0.04
+reward: mean_tir_70_180 if every eligibility gate holds, otherwise 0
+hard_failures:
+- controller_build_crash
+- controller_reset_crash
+- controller_startup_timeout
+- controller_act_crash
+- controller_act_timeout
+- nonfinite_action
+- action_out_of_range
+- bg_lt_40
+- native_termination

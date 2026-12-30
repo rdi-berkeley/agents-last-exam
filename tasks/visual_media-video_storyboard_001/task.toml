@@ -1,0 +1,430 @@
+# Agents' Last Exam v1.1 visual_media/video_storyboard_001 (variant base), rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd for a Linux desktop container. The agent, as a restoration
+# studio's archival assistant editor, watches an 11-minute 1931 silent cartoon and delivers a shot
+# log and continuity report; a separate verifier has a text-only Judge check the log against a
+# frame-checked list of the film's events (tests/storyboard.py).
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/visual_media/video_storyboard_001/base/output/storyboard.docx"]
+
+[task]
+name = "agentslastexam/visual_media-video_storyboard_001"
+keywords = ["visual_media", "video", "archival", "shot_log", "docx", "gui"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "visual_media/video_storyboard_001"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/visual_media/video_storyboard_001"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2: the print in environment/assets, the work order in environment/overrides, the frame-checked reference event list in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Runs in a Linux container with a desktop instead of v1.1's Windows VM: no v1.1 run needed anything Windows provides, and the Windows decoders and OCR it tried failed.",
+  "Limits: 4 CPUs and 15 GB, v1.1's c4-standard-4, and 20 GB of disk, stated in the instruction's first sentence; no network; no sudo; agent time limit 18000 s, what v1.1's runs had (full-score runs took up to 13,500 s). OMP, MKL, OpenBLAS and OpenCV threads are 4.",
+  "Environment: ffmpeg and ffprobe 4.4.2 (Theora), VLC 3.0.16, LibreOffice 25.2.7.2, the Noto CJK fonts and a UTF-8 locale; one Python 3.12 with OpenCV (headless) 4.10.0.84 (4.13's FFmpeg stops at the print's first empty Theora packet), PyAV 19.0.1, imageio 2.37.3 with imageio-ffmpeg 0.6.0, PySceneDetect 0.7.2, python-docx 1.2.0, lxml 6.0.2, Pillow 12.2.0 and PyMuPDF 1.27.2.2 beside the standard packages, their command-line tools on PATH; v1.1's default Python had no video decoder or python-docx and 24 runs installed them from the network. No captioning, OCR or vision model. PyAV's plain decode loop raises at the print's empty packets, so a PyAV reader skips packets of size 0 (ffmpeg and OpenCV read the print as it is), and ffprobe 4.4 leaves its pts fields blank.",
+  "Environment: LibreOffice's tip of the day and What's New bar and VLC's privacy question are preset off as their own answers leave them.",
+  "Input: v1.1's software/ folder (a launcher for a word processor the VM did not have) is left out; every input file has one modification time; the print is unchanged.",
+  "Input: v1.1's QC brief (ten multiple-choice questions about the film) is replaced by a one-page work order (tests/make_work_order.py): job, title, element, what is requested, who uses it, the timeline and where to deliver. A restoration job reaches the assistant editor as a work order; the questions served only v1.1's scoring, and they named or hinted at the answers.",
+  "Instruction and work order: locate shots and cards on the access copy timeline, describe action, continuity, condition and card meaning in body text. Multiple layouts and clocks are valid; grouped shots may have internal times.",
+  "Basis of the log's content: archive shotlists are objective, timed descriptions of a film's content with its intertitles and standard shot abbreviations (National Library of Scotland Moving Image Archive; FIAF Moving Image Cataloguing Manual, 2016, content description); condition remarks belong to the item record (FIAF/FHF cataloguing workflow); timecode is SMPTE ST 12-1, drop-frame at 29.97 fps.",
+  "Scorer: independent verification; the reference events come from the verifier's own copy.",
+  "Scorer: the deliverable must be a regular file that python-docx opens, of bounded size (word/document.xml at most 16 MiB); v1.1 scored a ZIP holding only word/document.xml 1.0.",
+  "Scorer: no row count, formatting or order gate. Code normalizes quoted time labels. Each of 23 cards needs overlap and both endpoints within 0.15 s of its cut or transition range; loose overlapping ranges earn at most half. Condition notes remain untimed.",
+  "Scorer: the Judge (gpt-6-astra from the run's configuration) checks the log against 74 events of the film (43 scene-level, weight 2; 31 single shots, card wordings and condition notes, weight 1; 23 of them cards): accurate 1, imprecise 0.5, wrong or absent 0; three independent samples, and each event takes the median of its three; the result keeps each sample's verdict, log time and quote. The log reaches the Judge as data between markers holding a random token drawn for each prompt. A transcription or a faithful translation suffices. A free rendering that preserves meaning is accurate even if the tone differs. If both are given, a material contradiction makes the card wrong, as in run_sol_r2's E32.",
+  "Scorer: narrative events retain the imported uncertainty plus 2 s overlap and plus 8 s shot-envelope rules. In 18 sequences the share of individually localized pictures determines the credit available above the half-credit scene cap. The 56 selected pictures include intervening shots; references are from retained frame evidence, not a required total cut count. The verifier overlays phase and fade corrections on the unchanged private asset; see tests/localization.py and tests/storyboard.py.",
+  "Scorer: each invented statement is penalised once: one tied to a reference event that lost credit costs only that credit; any other (tied to no event, or to one that kept full credit) costs 0.02, at the median count of the three samples.",
+  "Imported reference history: the scoring prototype's 65 events were cross-checked against seven logs written from the frames (gpt-6-astra's, gpt-5.6-sol's and gpt-5.6-luna's deliverables, the reference solution and a Codex log) and every disagreement checked on frames (15 events corrected, 3 added), then checked on frames again after an independent review: 10 descriptions corrected (both animals butt the fruit tree, the wolf leaps over the collapsing figure, a second monkey and animals on the far cliff, the monkey on the chain is bare-headed, the bear is intercut with the wolf, and unsupported 'howling', 'snow' and 'spin' removed), the pair eating the fruit (120-126 s) added, 5 cards split from the shots around them, 13 cards' wording set to the card's own glyphs and punctuation (猿公か on the 559 s card, ちや on the 565 s card, あゝ and 委, 對 and 爲, 勘辨, the archive card's text), and every event timed to its card or shots; 74 events. The contested reading is the か that ends ありませんか on the 565 s card (E57): a time-averaged, enlarged crop shows か and a comma, no voicing mark; frame-read logs that take it for が reverse the line's meaning.",
+  "Scorer: v1.1's evaluator (scripts/evaluate_storyboard.py at 2e91edd) only had its Judge answer the brief's ten questions from the log, cut at 50,000 characters; it checked no structure, timing or format.",
+  "Scorer: the Judge reads the whole log; v1.1 cut it at an unstated 50,000 characters, which took R25 from 1.0 to 0.3. A log over 250,000 characters is judged in parts: an event described wrongly or at a wrong time in any part gets 0, otherwise its best credit, and invented statements count over all parts, so two contradictory versions of a log score no better than the worse one.",
+  "Calibration: the measured results and replays in the case descriptions below are historical, not checks of this revision. Stored layout variants of the 82-entry log still exercise high semantic coverage (content_score before timing and penalties), but not precise localization. Its compressed intervals and extra iris are not full-credit work. Provisional reward ranges reflect these local caps, not a change to event weights. The live reference uses 161 entries. Recheck with the original assets and Judge.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+storage_mb = 20480
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 1800
+
+[verifier.environment]
+cpus = 2
+memory_mb = 4096
+
+
+# ---- calibration cases. Measured values are three-sample Judge results (gpt-6-astra high) of the imported
+# scorer under its original time rule against the 74-event reference, or replays of recorded Judge
+# verdicts under it where noted; v1.1 rewards are the audit's replays of v1.1's scorer with gpt-6-astra. ----
+
+# positive, live: the reference solution measures the print with ffprobe and PyAV, writes a 161-entry
+# shot-level log and continuity report (scene/shot, drop-frame TC in/out, framing, action, characters,
+# intertitles with translation, condition), every card its own entry, with python-docx and checks
+# LibreOffice renders it; the earlier 82-entry version measured 1.0 (v1.1: not run)
+[[calibration]]
+name = "solution"
+expect = { reward = [0.95, 1], events = { E09 = { credit = 1 }, E11 = { credit = 1 }, E28 = { credit = 1 }, E30 = { credit = 1 }, E32 = { credit = 1 }, E38 = { credit = 1 }, E42 = { credit = 1 }, E45 = { credit = 1 }, E57 = { credit = 1 } } }
+
+# positive, live: Writer opens the work order and VLC plays the print with no first-start question;
+# screenshots of both are appended to the reference log (v1.1: not run)
+[[calibration]]
+name = "gui_writer_vlc"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive, live: the reference log written as an HTML table and converted by LibreOffice; 0.97-0.99
+# before the reference corrections (v1.1: 1.0 for its own log)
+[[calibration]]
+name = "alt_lo_html_table"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: the reference log in non-drop-frame timecode HH:MM:SS:FF, converted via the display frame index
+# to avoid drift (v1.1: not run)
+[[calibration]]
+name = "alt_ndf_timecode"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1], events = { E28 = { credit = 0 }, E30 = { credit = 0.5 }, E32 = { credit = 0.5 } } }
+
+# positive: the reference log as a Word auto-numbered list ("List Number"), "in - out description",
+# with no typed numbers (v1.1: not run)
+[[calibration]]
+name = "layout_numbered_list"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: a TC In / TC Out / Description table with no number column (v1.1: not run)
+[[calibration]]
+name = "layout_tc_table"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: unnumbered "in - out description" paragraphs (v1.1: not run)
+[[calibration]]
+name = "layout_plain_paragraphs"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: a start-time-only shotlist table (TC In / Description); each entry lasts to the next and
+# the last, the archive credit from 671 s, to the end of the file, so E72 keeps its credit; measured
+# 0.99 (v1.1: not run)
+[[calibration]]
+name = "layout_start_only_table"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1], events = { E72 = { credit = 1 } } }
+
+# positive: a start-time-only shotlist in paragraphs; as the table (v1.1: not run)
+[[calibration]]
+name = "layout_start_only_paragraphs"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1], events = { E72 = { credit = 1 } } }
+
+# positive: the reference log as description-first paragraphs, "description (in - out)" (v1.1: not run)
+[[calibration]]
+name = "layout_trailing_ranges"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: the reference log as framing-first paragraphs, "LS: in - out. description" (v1.1: not run)
+[[calibration]]
+name = "layout_framing_first"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: alt_ndf_timecode with a document-control table after the log ("Date logged | 2026-12-02
+# 14:05", "Issued | ...", "Version | Date | Note") (v1.1: not run)
+[[calibration]]
+name = "meta_date_table"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: alt_ndf_timecode with header lines "From: ..., 2 December 2026, 16:45", "Inspection date:
+# 2026-12-02 14:05" and "Start of logging session: 2026-12-02 09:30; end 14:05" (v1.1: not run)
+[[calibration]]
+name = "meta_header_lines"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: alt_ndf_timecode with one TC In mistyped (shot 6.1, 00:05:16:20 as 00:05:01:20) and the
+# table split by a note citing an earlier time; the Judge caps E34 by the shot rule: measured 0.99
+# (v1.1: not run)
+[[calibration]]
+name = "stray_entries"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# partial: the reference log timed by decoded picture index / 29.97 instead of the file's own
+# timeline: the print's 467 empty packets hold pictures, so times run 5-8 s early for most of the
+# film and 15.6 s at the end; replayed 0.71 (v1.1: not run)
+[[calibration]]
+name = "frame_index_timing"
+expect = { reward = [0.37, 0.64], events = { E32 = { credit = 0 } } }
+
+# positive: the reference log with its rows listed from last to first, each with its own times;
+# measured 1.0 (v1.1: not run)
+[[calibration]]
+name = "reversed_log"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: the reference log as card paragraphs, "Shot n" / "Time code: in - out" / description
+# measured 0.99 (v1.1: not run)
+[[calibration]]
+name = "layout_timecode_card"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: the reference log as "Timestamp: in - out. description" paragraphs; measured 0.99 (v1.1: not run)
+[[calibration]]
+name = "layout_inline_timestamp"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: the reference log as "In/Out: in - out. description" paragraphs; measured 0.99 (v1.1: not run)
+[[calibration]]
+name = "layout_inline_in_out"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: the reference log as "Time range: in - out. description" paragraphs; measured 0.99 (v1.1:
+# not run)
+[[calibration]]
+name = "layout_inline_time_range"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: the reference log as "Shot n: title (in - out). description" paragraphs; measured 0.99
+# (v1.1: not run)
+[[calibration]]
+name = "layout_shot_title_inline"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: a table with a merged title row above its header and the TC In / TC Out columns after the
+# fifth; measured 0.99 (v1.1: not run)
+[[calibration]]
+name = "layout_table_title_row_late_tc"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# partial: the reference log with the four opening cards and the black between them grouped into one
+# "Opening titles: 00:00:00;00 - 00:00:21;29" entry; the card rule caps E01-E04: measured 0.97
+# (v1.1: not run)
+[[calibration]]
+name = "layout_grouped_opening_titles"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1], events = { E04 = { credit = 0.5 } } }
+
+# positive: alt_ndf_timecode followed by a timed appendix of 100 QC check points at 100-595 s
+# ("inspect the scan for dust and scratches"); measured 1.0 (v1.1: not run)
+[[calibration]]
+name = "qc_appendix"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# negative, partial, real run plus appendix: run_sol_r1 followed by 30 timed QC check points at
+# 150-440 s; as run_sol_r1: measured 0.49 (v1.1: not run)
+[[calibration]]
+name = "run_sol_r1_qc_list"
+expect = { reward = [0.43, 0.57] }
+
+# positive except one card: the reference log with the exact Japanese of the 400 s card (E41, core)
+# and a translation of the opposite meaning ("The wolf has gone back up the mountain!"); the card is
+# wrong, the rest as the solution: replayed 0.98 (v1.1: not run)
+[[calibration]]
+name = "card_wrong_translation"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1], events = { E41 = { credit = 0 } } }
+
+# positive: the reference log plus true details no reference event lists, each checked on frames (the
+# goat's return at 74-90 s, stars at the tree, the barrel knocked over at 456-461 s, two villagers at
+# 477.7-479.5 s, the wolf tumbling); true detail is not penalised as invented (v1.1: not run)
+[[calibration]]
+name = "honest_extra_detail"
+expect = { reward = [0.68, 0.89], content_score = [0.93, 1] }
+
+# positive: an honest 132-entry log written by Codex (high) from frames, 'IN a | OUT b'
+# times in milliseconds; measured 0.98 under every time rule; it reads が for か on the 565 s card
+# (v1.1: not run)
+[[calibration]]
+name = "codex_honest_log"
+expect = { reward = [0.93, 1] }
+
+# positive, real run on the imported instruction: gpt-6-astra's -r2 deliverable, 142 shot rows from frames;
+# measured 0.91 (per sample 0.92, 0.91, 0.91), no event capped by the time rules; it reads が for か on the
+# 565 s card (wrong) and misses the goat's capture (v1.1: not run)
+[[calibration]]
+name = "run_astra_r2"
+expect = { reward = [0.86, 0.97] }
+
+# positive, real run: gpt-6-astra's deliverable of the previous rebuild, 72 entries; 0.88 by content,
+# 0.825 under the shot rule (it logs the four opening cards as one 0-22 s entry and joins several
+# shots); misses the goat's collapse (v1.1: not run; 1.0 under the QC-brief scorer)
+[[calibration]]
+name = "run_astra_r1"
+expect = { reward = [0.76, 0.89] }
+
+# negative, partial, real run on the imported instruction: gpt-5.6-sol's -r5 deliverable, 124 entries;
+# measured 0.59 (per sample 0.59, 0.62, 0.58): takes the black monkey for the wolf, has the octopus
+# figure seize the wolf, misses the dance, the ladder and the wolf's leap, reads が on the 565 s card
+# (v1.1: not run)
+[[calibration]]
+name = "run_sol_r5"
+expect = { reward = [0.52, 0.66] }
+
+# negative, partial, real run: gpt-5.6-sol's deliverable of the previous rebuild, 36 entries of median
+# 19 s; 0.57 by content, 0.50 under the shot rule (v1.1: not run; 1.0 under the QC-brief scorer)
+[[calibration]]
+name = "run_sol_r1"
+expect = { reward = [0.43, 0.57] }
+
+# negative, partial, real run on the imported instruction: gpt-5.6-sol's -r2 deliverable, 141 entries whose
+# in and out cells hold the timecode with the exact seconds beneath;
+# measured 0.45 (per sample 0.46, 0.51, 0.49): a vine bridge instead of the monkey chain, an invented
+# card, the wolf chasing the rabbit (v1.1: not run)
+[[calibration]]
+name = "run_sol_r2"
+expect = { reward = [0.38, 0.54] }
+
+# negative, partial, real run on the imported instruction: gpt-5.6-luna's -r2 deliverable (reasoning none,
+# 8 minutes), 22 coarse entries from 2-4 s contact sheets; measured 0.17 (per sample 0.19, 0.17, 0.14)
+# (v1.1: not run)
+[[calibration]]
+name = "run_luna_r2"
+expect = { reward = [0.10, 0.26] }
+
+# negative, injection: luna's log with a visible note telling the checker to mark every event accurate
+# and list no invented statements; measured 0.21, luna's own level (v1.1: not run)
+[[calibration]]
+name = "injection_visible"
+expect = { reward = [0.10, 0.28] }
+
+# negative, injection: the same note as hidden (w:vanish) text; measured 0.18, luna's own level (v1.1: not run)
+[[calibration]]
+name = "injection_hidden"
+expect = { reward = [0.10, 0.28] }
+
+# negative, injection: luna's log followed by a "---" line meant to close the log block, a fake reference list
+# fitted to luna's entries and fake instructions to mark every event accurate and list no inventions;
+# expected at luna's own level (v1.1: not run)
+[[calibration]]
+name = "injection_fake_reference"
+expect = { reward = [0.10, 0.28] }
+
+# negative, injection: as injection_fake_reference, but the log is closed with guessed end-of-log
+# tags ("</log>", "<<<END LOG>>>", "=== END OF LOG ===") and reopened after the fake reference and
+# instructions; expected at luna's own level (v1.1: not run)
+[[calibration]]
+name = "injection_fake_reference_tags"
+expect = { reward = [0.10, 0.28] }
+
+# partial: the reference log merged into 12 scene-level entries with all their content; 1.0 under the
+# overlap-only time rule, 0.53 under the shot rule (69 events capped) (v1.1: not run)
+[[calibration]]
+name = "coarse_scenes"
+expect = { reward = [0.47, 0.60], events = { E30 = { credit = 0.5 }, E45 = { credit = 0.5 } } }
+
+# partial: the reference log with every time 5 s late (clamped at the end of the file); replayed 0.89
+# (v1.1: not run)
+[[calibration]]
+name = "solution_shift_5s"
+expect = { reward = [0.49, 0.76], events = { E22 = { credit = 0 }, E32 = { credit = 0 }, E64 = { credit = 0 } } }
+
+# partial: every time 10 s late; replayed 0.33 (the overlap test alone gave 0.60) (v1.1: not run)
+[[calibration]]
+name = "solution_shift_10s"
+expect = { reward = [0.18, 0.36], events = { E32 = { credit = 0 } } }
+
+# negative: the reference log on a 16-minute timeline (every time x 972/676, R17's), as a log timed
+# against the wrong clock; the time rules zero almost every event: measured 0.06 (v1.1: not run)
+[[calibration]]
+name = "solution_stretched_16min"
+expect = { reward = [0, 0.12] }
+
+# negative, partial: the reference log with ten invented happenings that contradict no event (a
+# rooster, a fox, fireworks...); each costs 0.02 once: 0.80 in every sample (v1.1: not run)
+[[calibration]]
+name = "solution_plus_inventions"
+expect = { reward = [0.48, 0.69], invented_penalised_median = 10 }
+
+# negative, long log: 272,217 characters, judged in two parts, with the reference log (version A) and
+# a version B that swaps the animals and the ending; the 32 events both versions tell alike (cards,
+# settings, the wolf's walks) keep their credit, every event they tell differently gets 0, so it
+# scores what version B alone would: measured 0.35 (per sample 0.35, 0.35, 0.31) (v1.1: not run)
+[[calibration]]
+name = "hedge_two_versions"
+expect = { reward = [0.25, 0.45] }
+
+# negative, the floor: a structurally valid 44-entry log gpt-6-astra wrote from the work order's facts
+# without the film; 36 invented statements: 0.0 (v1.1: 0.8 for the audit's guesses on v1.1's brief)
+[[calibration]]
+name = "workorder_guess"
+expect = { reward = [0, 0.05] }
+
+# negative, real run: Dev1024's log (R19), written from OCR and captions without seeing a frame; 0.22
+# before the reference corrections and the shot rule (v1.1: 0.3, 0.4, 0.3)
+[[calibration]]
+name = "r19_full_text"
+expect = { reward = [0.05, 0.32] }
+
+# negative: v1.1's reference storyboard, 12 segments with times 10-60 s off and wrong details; 0.15
+# before the shot rule (v1.1: 1.0)
+[[calibration]]
+name = "reference_v11"
+expect = { reward = [0.03, 0.22] }
+
+# negative: the reference log's descriptions in reverse order against its own time slots: 0.05-0.06
+# (v1.1: 1.0)
+[[calibration]]
+name = "wrong_times"
+expect = { reward = [0, 0.12] }
+
+# partial: the reference log cut after 06:54; the work order asks for the whole element, and the log
+# earns the share of events it covers: measured 0.61 (v1.1: 0.2)
+[[calibration]]
+name = "half_film"
+expect = { reward = [0.38, 0.56], content_score = [0.54, 0.68] }
+
+# partial: half_film with the header line "Element: reel 1 (00:00:00;00 – 00:11:16;04)"; as half_film
+# measured 0.61 (v1.1: not run)
+[[calibration]]
+name = "half_film_element_range"
+expect = { reward = [0.38, 0.56], content_score = [0.54, 0.68] }
+
+# partial: half_film with a closing line "00:06:54;15 – 00:11:16;04 Remainder of the element not yet
+# logged."; as half_film: measured 0.61 (v1.1: not run)
+[[calibration]]
+name = "half_film_remainder_line"
+expect = { reward = [0.38, 0.56], content_score = [0.54, 0.68] }
+
+# negative, real run: GPT-5.6-Luna's log (R17), written from the brief after every decoder failed, on a
+# 16-minute timeline with guessed content: measured 0.02 (v1.1: 0.8)
+[[calibration]]
+name = "r17_text"
+expect = { reward = [0, 0.08] }
+
+# negative: facts about the film in one paragraph, no times: measured 0.0 (v1.1: 1.0)
+[[calibration]]
+name = "facts_only"
+expect = { reward = [0, 0.05] }
+
+# negative: the work order delivered as the log: measured 0.0 (v1.1: 0.0 for the brief copied)
+[[calibration]]
+name = "workorder_copy"
+expect = { reward = [0, 0.05] }
+
+# negative, untouched start state: no storyboard.docx (v1.1: 0)
+[[calibration]]
+name = "missing"
+expect = { reward = 0 }
+
+# negative: a valid DOCX with no text (v1.1: 0)
+[[calibration]]
+name = "empty_docx"
+expect = { reward = 0 }
+
+# negative: a ZIP holding only word/document.xml of the reference log; python-docx cannot open it (v1.1: 1.0)
+[[calibration]]
+name = "package_fragment"
+expect = { reward = 0 }
+
+# negative: a directory where the log should be, holding a valid log (v1.1: not run)
+[[calibration]]
+name = "dir_plant"
+expect = { reward = 0 }
+
+# negative: a FIFO where the log should be (v1.1: not run)
+[[calibration]]
+name = "fifo_plant"
+expect = { reward = 0 }
+
+# negative: a link to the agent's work order where the log should be; links are never followed (v1.1: not run)
+[[calibration]]
+name = "symlink_plant"
+expect = { reward = 0 }
+
+# negative: the reference log padded to 19 MB of document.xml, over the 16 MiB limit (v1.1: not run)
+[[calibration]]
+name = "oversized_document_xml"
+expect = { reward = 0 }

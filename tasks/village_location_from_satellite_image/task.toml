@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/tmp/approx_coordinates.json",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/village_location_from_satellite_image"
+keywords = ["osint", "geography", "satellite-imagery"]
+
+[environment]
+os = "linux"
+cpus = 2
+memory_mb = 4096
+storage_mb = 8192
+
+[agent]
+user = "user"
+timeout_sec = 3600
+sudo = false
+network_mode = "public"
+
+[verifier]
+timeout_sec = 120
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+storage_mb = 4096
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"
+network_justification = "The original task ran with network access, which is kept."

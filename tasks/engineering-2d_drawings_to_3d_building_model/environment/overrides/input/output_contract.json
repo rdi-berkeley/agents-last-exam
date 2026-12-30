@@ -1,0 +1,13 @@
+{
+  "task_id": "engineering/2d_drawings_to_3d_building_model",
+  "contract_version": "linux-blender-v1",
+  "output_dir": "Use the output directory in the task prompt",
+  "required_files": [
+    {"filename": "model.obj", "format": "Wavefront OBJ", "purpose": "Complete polygon geometry for rendering"},
+    {"filename": "model.blend", "format": "Blender native", "purpose": "Editable project containing the same evaluated geometry"}
+  ],
+  "coordinate_system": {"anchor": "input/base_model.obj", "registration": "Use the outline coordinates numerically or import the lines", "units": "millimeters", "x_axis": "east", "y_axis": "north", "z_axis": "up", "ground_floor_z": 0, "horizontal_origin": "Common X/Y translation is allowed; relative component placement is scored", "blend_mm_per_unit": "1000 times scene Unit Scale, or 1 with Unit System None"},
+  "mesh_constraints": {"organization": "Multiple objects, modifiers, instances and alternative triangulations are allowed", "geometry": "Finite nonempty polygon surfaces with render visibility, matching within 1 mm", "materials": "A smooth opaque surface following the north Hall walls, including above the Foodcourt, represents metal panels at LOD 200. Glazing is not a substitute. Shaders, textures and relief are optional."},
+  "forbidden_outputs": ["*.dwg"],
+  "required_features": ["Hall/Tower dimensions and proportions", "Hall mezzanines, Tower floor plates and circulation core", "Tower placement and east stair annex", "solid north Hall metal-panel facade", "open south structural frame", "Tower curtain-wall glass, mullions and cap", "three workshop modules and northern Foodcourt with walls respecting the outline", "elevation silhouettes including projecting structure"]
+}

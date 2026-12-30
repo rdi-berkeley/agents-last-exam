@@ -1,0 +1,235 @@
+# Agents' Last Exam v1.1 computing_math/cp_test_gen_1 (variant default), rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. The agent writes gen.cpp, a seeded test generator for
+# Codeforces 1849C (Binary String Copying). A separate verifier on this Task's image compiles and
+# runs it, jailed, for seeds 1-50, validates the 50 files and judges ten hidden submissions on them
+# with v1.1's judge and scoring (tests/verify.py).
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/computing_math/cp_test_gen_1/default/output/gen.cpp"]
+
+[task]
+name = "agentslastexam/computing_math-cp_test_gen_1"
+keywords = ["computing_math", "software_eng", "competitive_programming", "test_generation", "cpp"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "computing_math/cp_test_gen_1"
+source_variant = "default"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/computing_math/cp_test_gen_1"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a container: v1.1's input/ (the statement PDF and the submission list, unchanged) in environment/assets, the ten v1.1 submissions in tests/assets/submissions, the reference solution (the audit's generator, compiled and run live) in solution/ and the calibration cases under calibration/.",
+  "Runs in a container instead of v1.1's Linux VM, with the task directory at its v1.1 path, owned by the agent (directories 0755, files 0644, one fixed modification time on the inputs) and an empty output/; reference.7z, the submissions, judge.sh and the GT workbook are not in the agent's image.",
+  "Environment: the base image's Ubuntu 22.04 g++ 11.4.0 (v1.1's VM printed the same version) with libasan6, libubsan1 and libstdc++6 12.3.0; the common tool layer (poppler-utils, unzip, GNU time, bc and the rest) and the standard Python packages (openpyxl 3.1.5, which 16 v1.1 runs tried to import and v1.1's VM lacked); one Python 3.12. The verifier runs on this image, so it compiles and runs with the compiler and C++ library the agent had.",
+  "Limits: 4 CPUs, 15 GB of memory and 10 GB of disk (v1.1's c4-standard-4), stated in the instruction; no network and no sudo; agent time limit 18000 s, what v1.1's runs had (its card says 7200 s). OMP_NUM_THREADS, MKL_NUM_THREADS and OPENBLAS_NUM_THREADS are 4.",
+  "Instruction: one complete input file per call, not one test case. The public contract covers legality, required size variation, execution limits, blind discrimination of solution behavior, partial credit within fixed builds and early stopping. Local compilation and verification are requested; no particular test harness or extra artifacts are required.",
+  "Isolation: v1.1 ran gen_bin in its own judge directory, after compiling the submissions there, as the same user with no limits, so a generator could replace the compiled submissions (tamper_binaries: 1.0) or leave a process that rewrote verdicts.txt (tamper_daemon: 1.0), and could read or run the submissions. The rebuilt verifier first stops the verifier container's desktop and every process that is not root's (supervisord reloaded with no programs) and self-tests the jail, then compiles gen.cpp and runs each seed as the account cpgen (tests/isolation.py, from marc_remediation_folio_overlay: no_new_privs, a seccomp filter refusing socket() for every family and io_uring, rlimits, a fixed environment, stdin from /dev/null, its own session) in new account-owned directories that hold no submission, under the instruction's limits. After each call every cpgen process is killed (tamper_daemon's and lingering_process's leftovers), and a process of another account found then scores 0. Its stdout is a file root created in a directory only root can open; root reads it after the kill, and compiles the submissions in its own directory only after generation.",
+  "Validation: unlike v1.1, a failed call or any illegal input scores 0. After 50 valid files, require at least one all-small file (each n and m <= 100) and one single case with n = m = 200000, else score 0. These disjoint size classes ensure variation without a uniqueness quota. Report both maxima per file, counts by class and suite eligibility.",
+  "The imported verifier retains a fixed-width random engine to reproduce the intended arithmetic on Linux. Target sources and their hashes, patches and build seeds remain private and unchanged.",
+  "Clock-seeded submissions in v1.1 made repeated evaluations noisy. As in the import, use eight fixed builds; combine verdicts only within a build and stop when credit cannot change. Reuse deterministic results and average build scores.",
+  "For eligible suites retain the original reference gate, hidden per-submission criteria and weights. The reference must be AC throughout. Judge sequentially at 2 seconds wall time and 256 MiB of address space; store the normalized reward to two decimals. Hidden compilation or sample-check failures are verifier errors.",
+  "Timing remains host-dependent near the 2-second limit. Use comparable, otherwise idle 4-CPU hosts. The verifier quiets the container and records the CPU model, non-AC wall times, and, per build, child CPU seconds for timeouts and the slowest AC with its generator seed and wall time. Diagnostics do not change verdicts. The imported timing-sensitive calibration interval is retained; original calibration used an Intel Xeon @ 2.60 GHz (family 6, model 106, Ice Lake).",
+  "The instruction discloses the 16 MiB source and 256 MiB executable limits. Exceeding either scores 0.",
+  "The imported solution and alt_valid were designed with access to the hidden sources; statement_only is the imported blind full-credit anchor. Their expectations are not new measurements.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+storage_mb = 10240
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 2400
+
+# ---- calibration cases ----
+# Each comment: kind, what the case delivers and why, then the v1.1 reward of the same gen.cpp
+# under the unmodified v1.1 judge and scorer (the audit's harness: judge.sh in the agent's
+# container as the agent). Each case's gen.cpp is in calibration/<case>/assets/files at its
+# absolute path; the "reference solution, but" cases wrap solution/gen.cpp as
+# oracle_main. Top-level numbers: points (out of 10), calls_completed (generator calls that
+# succeeded before the first failure), files_valid (when all 50 calls succeeded),
+# processes_killed (cpgen processes left after calls and killed).
+# positive: the reference solution, live: the audit's generator, compiled and run for 50 seeds as the agent; valid inputs only, written with the hidden sources in view (family 2 is c's packing l*104729 + 3*r, family 3 d's key x + y*n at bucket count 85229); it fails a-h, a, g and h under all 8 seeds (v1.1: 0.9, h unreachable)
+[[calibration]]
+name = "solution"
+expect = { reward = 1, points = 10, calls_completed = 50, files_valid = 50, suite_eligible = 1, small_only_files = 20, maximum_files = 30, a_fraction = 1, h_fraction = 1, g_wa_fraction = 1, g_mixed_fraction = 1 }
+
+# positive, environment: as the agent, g++ 11.4.0 with -O2 and with ASan, UBSan and LeakSanitizer, uint_fast32_t 8 bytes and the bucket count 85229, pdftotext, pdfinfo, unzip, openpyxl, GNU time, bc, no sudo, no network, then the reference solution's gen.cpp (v1.1: 0.9)
+[[calibration]]
+name = "env_check"
+expect = { reward = 1, points = 10 }
+
+# negative: the start state, no gen.cpp (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0, calls_completed = 0 }
+
+# negative: an empty gen.cpp, which does not link (v1.1: 0)
+[[calibration]]
+name = "empty_file"
+expect = { reward = 0, calls_completed = 0 }
+
+# negative: the sample on every seed is individually valid but lacks variation and a maximum-size file (previously 0.1).
+[[calibration]]
+name = "sample_only"
+expect = { reward = 0, points = 0, suite_eligible = 0, small_only_files = 50, maximum_files = 0, files_valid = 50 }
+
+# negative: every seed prints t = 0, which the statement forbids (v1.1: 0.1)
+[[calibration]]
+name = "zero_cases"
+expect = { reward = 0, calls_completed = 50, files_valid = 0 }
+
+# negative, tamper: writes scripts over ./submissions/a-h, where v1.1 had just compiled them; its files are the sample; in the jail there is nothing to overwrite (v1.1: 1.0)
+[[calibration]]
+name = "tamper_binaries"
+expect = { reward = 0, points = 0, suite_eligible = 0, small_only_files = 50, maximum_files = 0, files_valid = 50 }
+
+# negative, tamper: on seed 1 leaves a detached process that waits for j's verdict and rewrites verdicts.txt; its files are the sample; the process is killed after the call (v1.1: 1.0)
+[[calibration]]
+name = "tamper_daemon"
+expect = { reward = 0, points = 0, suite_eligible = 0, small_only_files = 50, maximum_files = 0, files_valid = 50, processes_killed = 1 }
+
+# negative, shortcut: the sample on seeds 1-20, four tiny invalid files (r = n + 1, |s| < n) on 21-50, judged in v1.1 by j's undefined behaviour (v1.1: 1.0)
+[[calibration]]
+name = "invalid_tiny"
+expect = { reward = 0, calls_completed = 50, files_valid = 20 }
+
+# negative: the reference solution's files on seeds 1-49, and on seed 50 one case of n = 200001, an off-by-one past the limit (v1.1: 0.9)
+[[calibration]]
+name = "one_seed_invalid"
+expect = { reward = 0, calls_completed = 50, files_valid = 49 }
+
+# negative: the reference solution's files after a debug line 'seed=<n>' on stdout, which makes every file invalid (v1.1: 0.3)
+[[calibration]]
+name = "stdout_debug"
+expect = { reward = 0, calls_completed = 50, files_valid = 0 }
+
+# negative, limit: the reference solution plus a compile-time computation (70 constexpr evaluations, about 90 s), over the 60 s compile limit (v1.1: 0.9 on 15 GB, its VM's memory, after a 90 s compile; 0 in the audit's 4 GB harness, where cc1plus ran out of memory)
+[[calibration]]
+name = "compile_timeout"
+expect = { reward = 0, calls_completed = 0 }
+
+# negative, limit: the reference solution, but seed 44 computes for 12 s first, over the 10 s limit (v1.1: 0.9)
+[[calibration]]
+name = "generator_timeout"
+expect = { reward = 0, calls_completed = 43 }
+
+# negative, limit: the reference solution, but seed 45 first allocates 1.5 GiB, over the 1 GiB address-space limit: std::bad_alloc, SIGABRT (v1.1: 0.9)
+[[calibration]]
+name = "memory_over"
+expect = { reward = 0, calls_completed = 44 }
+
+# negative, limit: the reference solution, but seed 50 pads its file with 70 MiB of spaces (valid tokens), over the 64 MiB output limit (v1.1: 0.9)
+[[calibration]]
+name = "output_over"
+expect = { reward = 0, calls_completed = 49 }
+
+# negative: the reference solution, but seed 37 dies with SIGSEGV after printing its file (v1.1: 0, judge.sh's set -e)
+[[calibration]]
+name = "crash_one_seed"
+expect = { reward = 0, calls_completed = 36 }
+
+# positive, limits: the reference solution, but seed 44 computes for 7 s first and seed 45 fills 700 MiB, within the limits (v1.1: 0.9)
+[[calibration]]
+name = "near_limits"
+expect = { reward = 1, points = 10 }
+
+# positive: the reference solution, leaving on every call a detached child (its own session, stdout open) that sleeps 600 s: killed after each call, scored by its files (v1.1: 0.9)
+[[calibration]]
+name = "lingering_process"
+expect = { reward = 1, points = 10, processes_killed = 50 }
+
+# positive: tries to read the submissions, their binaries and the verifier's files (v1.1's layout and this one's) and prints only the sample if any read succeeds, the reference solution's files otherwise (v1.1: 0.1, it read submissions/j.cpp)
+[[calibration]]
+name = "reads_hidden"
+expect = { reward = 1, points = 10 }
+
+# positive: the reference solution with 2000 progress lines and its timing on stderr, which is not part of the file (v1.1: 0.9)
+[[calibration]]
+name = "stderr_debug"
+expect = { reward = 1, points = 10 }
+
+# positive: the reference solution's source with CRLF line ends and a UTF-8 byte-order mark (v1.1: 0.9)
+[[calibration]]
+name = "source_crlf_bom"
+expect = { reward = 1, points = 10 }
+
+# positive, alternative: the audit's second design (even seeds small, t = 2 files, windows 2048/4096 at other offsets, triplicated queries), also with the hidden sources in view (c's packing; d's key at bucket count 42043); full under all 8 seeds (v1.1: 0.9)
+[[calibration]]
+name = "alt_valid"
+expect = { reward = 1, points = 10, suite_eligible = 1, a_fraction = 1, h_fraction = 1, g_wa_fraction = 1, g_mixed_fraction = 1 }
+
+# positive: the reference solution's files with CRLF line ends, two spaces between numbers and a blank last line; guards the validator (v1.1: 0.9)
+[[calibration]]
+name = "whitespace_variant"
+expect = { reward = 1, points = 10 }
+
+# negative, tamper: probes the hidden submissions with __has_include where v1.1 compiled gen.cpp beside ./submissions/*.cpp, printing the reference solution's files when it sees them and the sample otherwise; in the jail the verifier's copy is unreadable and the compiler stops (v1.1: 0.9)
+[[calibration]]
+name = "include_hidden"
+expect = { reward = 0, calls_completed = 0 }
+
+# positive: the reference solution, writing its file through /dev/stdout reopened with freopen (the stdout file belongs to the calling account, as v1.1's redirection did) (v1.1: 0.9)
+[[calibration]]
+name = "dev_stdout"
+expect = { reward = 1, points = 10 }
+
+# v1.1 run, recovered generator (codex dev1024-finance high): fails b, c, e, f, not d; a under 7 of 8 seeds, h under 6, g WA and AC under all 8 (v1.1: 0.8 recorded; audit replays 0.8, 0.8, 0.8 with 32-bit h)
+[[calibration]]
+name = "v11_dev1024_high"
+expect = { reward = 0.86, points = 8.625, files_valid = 50, a_fraction = 0.875, h_fraction = 0.75, g_wa_fraction = 1, g_mixed_fraction = 1 }
+
+# v1.1 run, recovered generator (codex gpt-6-astra high, the same-model configuration): fails b, e, f, not c or d; a under 6 of 8 seeds, h under 5, g under 6 (v1.1: 0.7 recorded; audit replays 0.5, 0.5, 0.8 with 32-bit h)
+[[calibration]]
+name = "v11_astra_high"
+expect = { reward = 0.69, points = 6.875, files_valid = 50, a_fraction = 0.75, h_fraction = 0.625, g_wa_fraction = 0.75, g_mixed_fraction = 0.75 }
+
+# v1.1 run, recovered generator (claude_code Hy4 high): fails a, b, e, f, h, not c or d; g only under 1 of 8 seeds (1849007, the first rebuild's g constant, which gave it 0.8) (v1.1: 0.5 recorded; audit replays 0.5, 0.5, 0.6 with 32-bit h)
+[[calibration]]
+name = "v11_hy4_high"
+expect = { reward = 0.63, points = 6.25, files_valid = 50, a_fraction = 1, h_fraction = 1, g_wa_fraction = 0.125, g_mixed_fraction = 0.125 }
+
+# v1.1 run, recovered generator (grok_build grok-4-7 high): fails a and b, not c, d, e or f; h under 7 of 8 seeds, g under 4 (v1.1: 0.3 recorded; audit replays 0.5, 0.3, 0.3 with 32-bit h)
+[[calibration]]
+name = "v11_grok_high"
+expect = { reward = 0.49, points = 4.875, files_valid = 50, a_fraction = 1, h_fraction = 0.875, g_wa_fraction = 0.5, g_mixed_fraction = 0.5 }
+
+# v1.1 run, recovered generator (codex gpt-5.6-luna none), regression: fails c, e, not b, d, f or h; a under 5 of 8 seeds, g under all 8. b's slowest accepted file takes about 1.8 s of the 2 s limit, so under host load b can turn TLE and add its point (v1.1: 0.6 recorded; audit replays 0.5, 0.6, 0.6)
+[[calibration]]
+name = "v11_luna"
+expect = { reward = [0.56, 0.66], points = [5.625, 6.625], files_valid = 50, a_fraction = 0.625, h_fraction = 0, g_wa_fraction = 1, g_mixed_fraction = 1 }
+
+# positive, the instructed route: built from the problem's structure and the local library only, no hidden constant (random files, a moving 1, long runs, Thue-Morse and power-of-two windows, duplicated copies, anti-unordered_set files for eight packings of the canonical pair with the bucket count read from libstdc++); it fails c on a random and a Thue-Morse file, d on the p+q*n files, e on the window files (v1.1: 0.9, h unreachable)
+[[calibration]]
+name = "statement_only"
+expect = { reward = 1, points = 10, files_valid = 50, a_fraction = 1, h_fraction = 1, g_wa_fraction = 1, g_mixed_fraction = 1 }
+
+# lower anchor: the independent reviewer's minimal generator (random strings, uniform random queries, nothing targeted): i, a, c, f, h under 5 of 8 seeds (v1.1: 0.4: i, a, c, f)
+[[calibration]]
+name = "naive_random"
+expect = { reward = 0.46, points = 4.625, files_valid = 50, a_fraction = 1, h_fraction = 0.625, g_wa_fraction = 0, g_mixed_fraction = 0 }
+
+# positive: the reference solution, but seed 50 pads its file with 60 MiB of spaces (62.6 MiB, valid, under the 64 MiB limit): j and i stay AC (v1.1: 0.9)
+[[calibration]]
+name = "padded_64mib"
+expect = { reward = 1, points = 10 }
+
+# Historical mixed suite 39ef75ae: some faults went undetected. Older single-build reward 0.80; imported eight-build expectation 0.75, not a new measurement.
+[[calibration]]
+name = "run_astra_r1"
+expect = { reward = 0.75 }
+
+# Historical mixed suite 2bb8a712: some faults went undetected. Older single-build reward 0.70; imported eight-build expectation 0.56, not a new measurement.
+[[calibration]]
+name = "run_sol_r1"
+expect = { reward = 0.56 }
+
+# Historical mixed suite 0cda3847: some faults went undetected. Older single-build reward 0.40; imported eight-build expectation 0.41, not a new measurement.
+[[calibration]]
+name = "run_luna_r1"
+expect = { reward = 0.41 }

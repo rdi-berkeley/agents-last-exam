@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec java -Xmx4g -jar /home/user/case/tools/ij.jar "$@"

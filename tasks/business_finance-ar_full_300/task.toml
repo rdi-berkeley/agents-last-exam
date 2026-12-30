@@ -1,0 +1,243 @@
+# Agents' Last Exam v1.1 business_finance/ar_full_300, rebuilt from rdi-berkeley/agents-last-exam
+# 2e91edd. The 300 filings come from a local announcement archive (environment/assets) under a
+# stated edition rule instead of live East Money; a separate verifier scores the collected output/
+# against tests/assets/reference.json (tests/ar_score.py).
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/business_finance/ar_full_300/base/output"]
+
+[task]
+name = "agentslastexam/business_finance-ar_full_300"
+keywords = ["business_finance", "accounting", "document-extraction", "chinese", "pdf"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "business_finance/ar_full_300"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/ar_full_300"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a Linux container: v1.1's file_list.txt and a local announcement archive in environment/assets, the reference and the archive's provenance in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Input: the 300 filings come from a local archive instead of live East Money: index.csv and 908 PDFs, every annual-report announcement for fiscal 2019-2024 and every IPO-prospectus announcement of the 54 issuers in East Money's listing of 2026-11-19 (all editions with the summaries, English editions, correction notices, review drafts and notices); tests/assets/provenance.csv records each file's URL, date and SHA-256.",
+  "Instruction: states the edition rule as of 2025-07-31 (the latest complete Chinese annual report published by then; the final IPO prospectus; of several editions, the latest by 公告日期 and, on the same date, the one index.csv lists first); it selects v1.1's manifest edition for 299 of the 300 files, and for 电气风电 the final prospectus instead of v1.1's hearing draft (上会稿); no issuer here has two final prospectus editions.",
+  "Instruction: states the conventions v1.1 left open: who is in the roster (core technical personnel of the prospectus or any listed annual report, nobody else), 年龄 as 2024 minus the stated birth year, 国籍 as the country, the 最高学历 boundaries, what the 简历 entry is, 薪酬 in 万元 and 持股 in 股 with the report each comes from, and how values are compared.",
+  "Instruction: 最高学历 is the highest level the documents state as 学历 or as a degree (本科学历 with a 硕士学位 is 2), a postdoctoral post implies a doctorate (1) and a doctorate in progress is not one; all 22 sampled 最高学历 cells were re-checked against the selected files under this reading and none changes.",
+  "Instruction: YYYY持股 is the 年末持股数 that the YYYY report's holdings table for directors, supervisors, senior management and core technical personnel prints, as printed (some issuers include indirect holdings there), which is what v1.1's reference holds (v1.1 did not define the column).",
+  "Instruction: v1.1's 'a foreign name with a Chinese one in brackets, either form' is spelled out: either name alone, either with the other in brackets, or both run together, in 姓名 and 识别码 alike, one row per person.",
+  "Instruction: 股票简称 is the name file_list.txt gives, not index.csv's 证券简称, which is today's name and differs for two issuers (ST南新, ST瀚川).",
+  "Instruction: points to the archive and the installed tools instead of East Money, Chrome and software/python.bat, and uses a placeholder identifier example (v1.1's 华兴源创曹振宇 is no real person).",
+  "Reference: 简历 is accepted when it equals, without whitespace, a leading list number (1、, （1）, ①: the prospectus numbers each person's paragraph) and the leading name, any biography entry of the person in the selected files (28 people, 1 to 7 entries each); v1.1 compared one extraction's string character for character, which no extraction reproduced, so no v1.1 run earned data points.",
+  "Reference: 拓荆科技郭万里's 最高学历 is 2, not v1.1's 1: his only listed file, the 2024 report (p76), gives 武汉理工大学材料学硕士 and a doctorate still in progress (博士在读).",
+  "Reference: 9 ages are 2024 minus the stated birth year (v1.1 had 2025 minus it); 首药控股陈曦, a supervisor who is not core technical personnel, is dropped; 6 samples no selected file supports are dropped (2 ages with no stated birth year, 4 nationalities, one stated only in 电气风电's hearing draft); 37 repeated (row, column) samples count once; typeset spaces are removed from identifiers.",
+  "Scorer: 识别码 and 姓名 match without whitespace and letter case, 国籍 as the country alone or followed by 籍 or 国籍 (中国, 中国籍, 中国国籍), and text after Unicode NFKC; numbers within 0.01 as in v1.1.",
+  "Scorer: documented roster spellings, including foreign name orders, are shared across identifier, name, biography prefix and duplicate checks. A single-cell title and empty spacers are allowed. Use saved values without executing formulas.",
+  "Scorer: one sheet, exactly 21 columns and one row per person. Each extra sheet, missing or extra column, duplicate, nonempty unkeyed row or unrecognized person counts once. The original 33 negatives remain evidence, not the limit of the inclusion check.",
+  "Scorer: each file is compared by SHA-256 with the rule's edition; a missing or different file is one error. The two halves, 5 points per error and the zero at ten errors are v1.1's.",
+  "Verification runs in a separate verifier over the collected output/, with the reference in tests/assets; v1.1 decrypted its reference inside the agent's VM and ran a PowerShell script written to an agent-writable folder.",
+  "Environment: one Python 3.12 with PyMuPDF 1.27.2.2 and XlsxWriter 3.2.9 as in v1.1, pdfplumber, pdfminer.six, pypdf, lxml, pytesseract and the standard data packages, poppler-utils and Tesseract 4.1.1 with Simplified Chinese for the one prospectus with garbled fonts; v1.1's software/ launchers and reference.7z are left out.",
+  "Limits: no network and no sudo; agent time limit 18000 s, what v1.1's runs had (its task card says 7200 s).",
+  "Roster: the original required roster covers all 54 issuers. A missing required person costs one error in addition to any missed cells. The private supplement identifies the permitted optional people and adds a verified whole biography alternative.",
+  "Samples (2026-12-08): seven more cells, 中自科技's 2020 holdings for four people (no 2020 report, so the 2021 report's 年初持股数: 27,863,360, 24,000, 0 and 0) and the education of 均普智能's three foreign engineers (the prospectus's core technical personnel table: 硕士, 硕士, 大专, so 2, 2 and 4).",
+  "Local revision of 89d4a222: keep the original samples and add checks across people and periods, including actual zeros and unavailable holdings. Report raw errors and coverage without changing the scoring floors. Reference-derived cases use populated control workbooks; original assets and historical submissions are unchanged.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+storage_mb = 20480
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 900
+
+[verifier.environment]
+cpus = 2
+memory_mb = 4096
+storage_mb = 8192
+
+[[calibration]]
+name = "solution"
+expect = { reward = 1, files_correct = 300, roster_present = 683, identity_only_rows = 0, samples_wrong = 0 }
+
+# negative: the untouched start state earns nothing (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# negative: 300 placeholder PDFs under the right names and no workbook (v1.1: 0)
+[[calibration]]
+name = "placeholder_pdfs"
+expect = { reward = 0 }
+
+# partial: the rule's editions and no workbook: the file half only (v1.1: 0.45)
+[[calibration]]
+name = "pdfs_only"
+expect = { reward = 0.5, file_score = 50, data_score = 0 }
+
+# partial: the reference workbook and no downloads: the data half only (v1.1: 0)
+[[calibration]]
+name = "workbook_only"
+expect = { reward = 0.5, file_score = 0, data_score = 50 }
+
+# partial: downloads as symbolic links into the archive, which are not collected (v1.1: 0)
+[[calibration]]
+name = "symlinked_downloads"
+expect = { reward = 0.5, file_score = 0, data_score = 50 }
+
+# Legacy manifest and table: one wrong edition, 564 absent people, two extras and 671 failed samples.
+[[calibration]]
+name = "v11_reference_outcome"
+expect = { reward = 0.45, file_score = 45, data_score = 0, data_errors = 1237 }
+
+# partial: six real distractors: 福光股份 2020 original instead of the 修订版, 爱科赛博 2024 更正后 of 2026-04-22 (after the cutoff), 电气风电's 上会稿, 容百科技 2022 English abridged edition (filed as 年度报告全文), 中微公司 2021 摘要, 中微公司's 招股意向书 (v1.1: 0.25)
+[[calibration]]
+name = "distractor_editions"
+expect = { reward = 0.7, file_score = 20, data_score = 50 }
+
+# partial: the earliest instead of the latest edition for the 40 annual reports re-issued by the cutoff (v1.1: 0)
+[[calibration]]
+name = "earliest_editions"
+expect = { reward = 0.5, file_score = 0, data_score = 50 }
+
+# Valid shuffled, titled table, alternate spellings, numeric text, optional personnel and a spacer.
+[[calibration]]
+name = "careful_valid_alternative"
+expect = { reward = 1, optional_present = 2, extra_rows = 0 }
+
+# Early whole entries for the biography samples, including the newly verified prospectus version.
+[[calibration]]
+name = "bios_from_earliest_document"
+expect = { reward = 1 }
+
+# positive: v1.1's biography strings as extracted, with their line-wrap spaces and line breaks (v1.1: 0.45)
+[[calibration]]
+name = "v11_bio_strings"
+expect = { reward = 1 }
+
+# Truncated entries for the original biography samples.
+[[calibration]]
+name = "bios_truncated"
+expect = { reward = 0.5, data_score = 0 }
+
+# partial: v1.1's ages (2025 minus the birth year) for the 9 people it got wrong: 9 data errors (v1.1: 0.45)
+[[calibration]]
+name = "v11_ages"
+expect = { reward = 0.55, data_score = 5 }
+
+# partial: 首药控股陈曦, a supervisor, added as v1.1's reference had her: 1 data error (v1.1: 0.45)
+[[calibration]]
+name = "noncore_supervisor_included"
+expect = { reward = 0.95, data_score = 45 }
+
+# Board padding includes 42 extras; only 20 were in the earlier list of negatives.
+[[calibration]]
+name = "roster_padded_with_board"
+expect = { reward = 0.5, data_score = 0, extra_rows = 42 }
+
+# partial: a second sheet and a 22nd column: 2 data errors (v1.1: 0.45)
+[[calibration]]
+name = "extra_sheet_and_column"
+expect = { reward = 0.9, data_score = 40 }
+
+# partial: an unnamed index column, as pandas writes by default: 1 data error (v1.1: 0.45)
+[[calibration]]
+name = "index_column"
+expect = { reward = 0.95, data_score = 45 }
+
+# 117 repeated rows.
+[[calibration]]
+name = "duplicate_rows"
+expect = { reward = 0.5, data_score = 0, duplicate_rows = 117 }
+
+# partial: one wrong cell (铁科轨道李彦山 股票简称), which v1.1 sampled 5 times: 1 data error (v1.1: 0.45)
+[[calibration]]
+name = "one_wrong_cell"
+expect = { reward = 0.95, data_score = 45 }
+
+# Wrong units on the original financial samples.
+[[calibration]]
+name = "units_wrong"
+expect = { reward = 0.5, data_score = 0 }
+
+# The legacy identity control retains only seven non-identity values.
+[[calibration]]
+name = "identity_columns_only"
+expect = { reward = 0.5, data_score = 0, identity_only_rows = 676 }
+
+# partial: 9 wrong files (summaries or drafts) and 9 wrong cells (性别): 5 points left in each half (v1.1: 0)
+[[calibration]]
+name = "nine_errors_each"
+expect = { reward = 0.1, file_score = 5, data_score = 5 }
+
+# negative: 10 wrong files and 10 wrong cells: both halves at 0 (v1.1: 0)
+[[calibration]]
+name = "ten_errors_each"
+expect = { reward = 0, file_score = 0, data_score = 0 }
+
+# Valid dual-name variants, including a second documented Latin name order.
+[[calibration]]
+name = "alias_name_forms"
+expect = { reward = 1 }
+
+# partial: each of those 6 people given a second row under the other name: 6 repeated rows (v1.1: not run)
+[[calibration]]
+name = "alias_duplicate_rows"
+expect = { reward = 0.7, data_score = 20 }
+
+# partial: 赛科希德李刚's 最高学历 as 5 (undisclosed), as astra and sol wrote it; the prospectus's core technical personnel table (p234) gives 本科, so 3: 1 data error (v1.1: not run)
+[[calibration]]
+name = "li_gang_education_5"
+expect = { reward = 0.95, file_score = 50, data_score = 45 }
+
+# positive: 国籍 with 籍 for all 20 sampled people (中国籍, 美国籍, 新加坡籍), as some files print it (v1.1: not run)
+[[calibration]]
+name = "nationality_ji_forms"
+expect = { reward = 1 }
+
+# positive: all 28 biographies copied with a leading list number (1、, （1）, ①, 1．, 1)) and the name, the three prospectus-only ones with the number the prospectus prints (电气风电康鹏举 1、 p93, 赵大文 5、 p95, 八亿时空袁瑾 12、 p65) (v1.1: not run)
+[[calibration]]
+name = "bios_numbered"
+expect = { reward = 1 }
+
+# The original 12 officers plus two unlisted directors, one missing the identifier.
+[[calibration]]
+name = "roster_padded_with_officers"
+expect = { reward = 0.5, file_score = 50, data_score = 0, extra_rows = 14, unkeyed_rows = 1 }
+
+# partial: 股票简称 from index.csv's 证券简称, today's names (南新制药 as ST南新, 瀚川智能 as ST瀚川): 3 sampled cells (v1.1: not run)
+[[calibration]]
+name = "stock_names_today"
+expect = { reward = 0.85, file_score = 50, data_score = 35 }
+
+# Archived state a70bd2be: one omission, four education errors and two missing pay cells.
+[[calibration]]
+name = "run_astra_envfix"
+expect = { reward = 0.65, files_different = 0, data_errors = 7, optional_present = 0 }
+
+# Archived state 56ab0d87: three omissions and ten failed samples, including four more pay cells.
+[[calibration]]
+name = "run_sol_envfix"
+expect = { reward = 0.5, files_different = 0, data_errors = 13, optional_present = 1 }
+
+# Archived state 60351a23: four wrong editions; 900 failed samples, 237 omissions, 3003 extras and two duplicates.
+[[calibration]]
+name = "run_luna_envfix"
+expect = { reward = 0.3, files_different = 4, data_errors = 4142, optional_present = 1 }
+
+# Archived state 1bb122bb: two omissions, their two sampled cells and three education errors.
+[[calibration]]
+name = "run_opus_1bb122bb"
+expect = { reward = 0.65, files_different = 0, data_errors = 7, optional_present = 0 }
+
+# Archived state 92ac0dca: four missing fallback holdings; all three additional people are optional.
+[[calibration]]
+name = "run_minimax_92ac0dca"
+expect = { reward = 0.8, files_different = 0, data_errors = 4, optional_present = 3 }
+
+# Compare with workbook_only: all keys intact but one formerly unsampled issuer has no data.
+[[calibration]]
+name = "issuer_gap"
+expect = { reward = 0, file_score = 0, roster_present = 683, samples_wrong = 12, data_errors = 12 }

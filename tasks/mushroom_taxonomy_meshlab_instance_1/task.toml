@@ -1,0 +1,36 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/mushroom_taxonomy_meshlab_instance_1"
+keywords = ["life-sciences", "mycology", "taxonomy", "meshlab", "desktop", "textured-3d"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 8192
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 10800
+sudo = false
+network_mode = "public"
+
+[verifier]
+timeout_sec = 1800
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"
+network_justification = "The original task ran with network access, which is kept."

@@ -1,0 +1,18 @@
+WEIGHTS = {
+    'lumen_overlap': 12,
+    'membrane_overlap': 9,
+    'component_detection': 12,
+    'opening_localization': 26,
+    'balanced_opening_and_censoring_state': 10,
+    'opening_patch_and_area': 6,
+    'mrb_scene': 6,
+    'seg_nrrd': 4,
+    'nifti': 3,
+    'measurements_csv': 2,
+    'mrb_measurements': 2,
+    'continuity_csv': 2,
+    'opening_faces_csv': 2,
+    'embedded_audit_tables': 1,
+    'qc': 2,
+    'provenance': 1,
+}

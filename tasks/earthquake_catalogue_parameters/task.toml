@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/earthquake/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/earthquake_catalogue_parameters"
+keywords = ["seismology", "scientific-computing", "inverse-problems", "parameter-selection"]
+
+[environment]
+os = "linux"
+cpus = 3
+memory_mb = 10240
+storage_mb = 16384
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 18000
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 42000
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 3
+memory_mb = 10240
+storage_mb = 16384
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

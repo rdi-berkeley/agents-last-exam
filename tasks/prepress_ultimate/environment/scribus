@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -e
+runtime=/opt/scribus
+unset PYTHONPATH PYTHONHOME LD_LIBRARY_PATH
+export PYTHONHOME="$runtime/usr"
+export PYTHONPATH="$runtime/usr/share/pyshared"
+export TCL_LIBRARY="$runtime/usr/share/tcltk/tcl8.6"
+export TK_LIBRARY="$runtime/usr/share/tcltk/tk8.6"
+export GCONV_PATH="$runtime/usr/lib/x86_64-linux-gnu/gconv"
+export FONTCONFIG_FILE="${PREPRESS_HOST_FONTCONFIG:-/etc/fonts/fonts.conf}"
+libraries="$runtime/usr/lib:$runtime/lib:$runtime/usr/lib/x86_64-linux-gnu:$runtime/lib/x86_64-linux-gnu"
+cd "$runtime/usr"
+exec "$runtime/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --inhibit-cache \
+    --argv0 "$runtime/usr/bin/scribus" --library-path "$libraries" "$runtime/usr/bin/scribus" "$@"

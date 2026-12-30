@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/hydrocel256_electrode_localization_from_head_scans"
+keywords = ["neuroscience", "eeg", "point-cloud", "registration"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 16384
+storage_mb = 20480
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 18000
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 3600
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 4
+memory_mb = 16384
+storage_mb = 20480
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

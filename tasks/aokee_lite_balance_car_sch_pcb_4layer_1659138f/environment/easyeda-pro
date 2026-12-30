@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec /opt/easyeda-pro/easyeda-pro "$@" --no-sandbox --disable-gpu --disable-dev-shm-usage

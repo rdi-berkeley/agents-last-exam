@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/dht11_sht11_temp_humidity_controller_01_30348672"
+keywords = ["pcb-design", "electronics", "easyeda-pro"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 8192
+storage_mb = 16384
+
+[agent]
+user = "user"
+timeout_sec = 10800
+sudo = false
+network_mode = "public"
+
+[verifier]
+timeout_sec = 1800
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 4
+memory_mb = 8192
+storage_mb = 16384
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"
+network_justification = "The original task ran with network access, which is kept."
