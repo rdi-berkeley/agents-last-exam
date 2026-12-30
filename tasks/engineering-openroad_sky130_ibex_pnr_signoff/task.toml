@@ -1,0 +1,281 @@
+# Agents' Last Exam v1.1 engineering/openroad_sky130_ibex_pnr_signoff, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. The agent tunes the ORFS config.mk of lowRISC ibex on
+# sky130hd with OpenROAD-flow-scripts installed natively (no Docker). A separate verifier reads
+# the submitted config.mk as data, rebuilds a canonical copy twice in the pristine starter as an
+# unprivileged account (nominal, then OR_SEED=20260417 OR_K=1.0) and scores v1.1's 12 gates.
+
+schema_version = "0.2"
+artifacts = [
+  "/media/user/data/agenthle/engineering/openroad_sky130_ibex_pnr_signoff/base/output/config.mk",
+  "/media/user/data/agenthle/engineering/openroad_sky130_ibex_pnr_signoff/base/output/JOURNAL.md",
+  "/media/user/data/agenthle/engineering/openroad_sky130_ibex_pnr_signoff/base/output/flow/logs/sky130hd/ibex/base/config.mk.pass*",
+  "/media/user/data/agenthle/engineering/openroad_sky130_ibex_pnr_signoff/base/output/flow/logs/sky130hd/ibex/base/pass*.stamp",
+]
+
+[task]
+name = "agentslastexam/engineering-openroad_sky130_ibex_pnr_signoff"
+keywords = ["engineering", "semiconductor", "physical_design", "openroad", "sky130", "signoff"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "engineering/openroad_sky130_ibex_pnr_signoff"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/engineering/openroad_sky130_ibex_pnr_signoff"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2: v1.1's task directory (input/ with the starter project, software/prepare_workspace.sh) in environment/assets, corrected text files and the native run_flow.sh in environment/overrides, the pristine starter for the rebuild in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Environment: a container on container-ubuntu22-base 0.1.1 running OpenROAD-flow-scripts natively, where v1.1 ran the ORFS Docker image inside a Linux VM: the /OpenROAD-flow-scripts tree (ORFS 3adda8b9: OpenROAD 26Q2-209-g0d9d73ffba with OpenSTA, the flow's Yosys 0.64+post with the slang plugin, kepler-formal) and /opt/or-tools are copied from openroad/orfs@sha256:fd7751659f976aec05129d3272186aa9112ba1a790a7f184449910af4ec4c475, KLayout 0.30.7 is the same Debian package that image installed, Tcl 8.6 and GNU make 4.3 come from Ubuntu, and the flow's python3 is the base's 3.12 with PyYAML; openroad, sta, yosys and klayout are on PATH. No Docker, 7z or py7zr.",
+  "Every platform's flow/designs/*/ibex example is removed from the solver image: it is the upstream tuning of this very design (SWAP_ARITH_OPERATORS, OPENROAD_HIERARCHICAL, ADDER_MAP_FILE :=, 50 % utilization), 31 of 35 v1.1 runs read it and all 8 full scores copied it. docs/user/FlowVariables.md, variables.yaml and the other designs stay, and each platform directory keeps its mtime; no document in the image reproduces the recipe, and FlowTutorial.md's passage that pointed at the removed designs/sky130hd/ibex/config.mk now says where a design's config.mk lives (file mtime kept).",
+  "run_flow.sh run calls make natively, with final metrics enabled, NUM_CORES defaulting to 4 and DISPLAY unset. It snapshots the config and records the completion time and final measurements in each successful pass's stamp. The wrapper ships with mode 0755. The starter's Dockerfile is left out.",
+  "Verification: v1.1 included the agent's config.mk into the verifier's own make run and scored the reports that process wrote ($(shell ...) with override SHELL scored 1.0, a plain PYTHON_EXE assignment 0.80). config.mk is now parsed with a strict grammar (export NAME =|:=|?= value, comments, continuations), names limited to the seven frozen lines and allowed_variables.txt (ORFS variables.yaml minus files, scripts and hooks, design-changing variables, platform and corner definitions, flow infrastructure including NUM_CORES, SKIP_DETAILED_ROUTE and DETAILED_ROUTE_ARGS, and SYNTH_OPERATIONS_ARGS, whose documented form names a file), values literal except ADDER_MAP_FILE and FASTROUTE_TCL, which may be empty or their platform file; anything else scores 0. A canonical config.mk is rebuilt from the accepted lines.",
+  "The rebuilds run in a separate verifier container (4 CPUs, 15 GB, NUM_CORES=4) as the unprivileged account flowrun; nothing the agent wrote besides the canonical config enters a flow tree, and the verifier's own process reads the reports without following links. Snapshots, stamps and the journal are read from the artifacts, never copied into a flow tree.",
+  "G9 rebuilds with OR_SEED=20260417 and OR_K=1.0 (20260418 if the config sets OR_SEED=20260417), stated in the instruction and SPEC.md: v1.1's OR_SEED alone left detailed routing unchanged and re-scored a byte-identical layout.",
+  "Time: v1.1's combined 7,200 s limit is replaced by a 10,800 s cap per rebuild; the slowest valid rebuild measured on the loaded calibration host took 5,418 s. Score available nominal outputs; a failed or timed-out perturbed build scores G9 zero. Allow 34,200 s for the two physical rebuilds, one optional audit replay and overhead. Resource or host CPU failures remain infrastructure errors.",
+  "The instruction and the brief state the agent's 5 hours and that only output/ is evaluated, so a working config.mk and journal should be put there early and updated: with v1.1's two-hour sentence gone nothing stated the time, and in the first runs of this rebuild gpt-6-astra and gpt-5.6-sol both reached the 18,000 s limit with nothing in output/ (astra was routing a candidate at 24.3 mW).",
+  "G10-G12 (pass handoff, journal and config check, 20 points) are multiplied by the fraction of G1-G9's 80 points the rebuilds earned. Weights are unchanged.",
+  "Signoff: when the as-submitted rebuild's KLayout DRC count is not 0 or its LVS verdict is not a match, the reward is capped at 0.5. v1.1 required both only for its pass flag, which the reward ignored: the reference tuning with detailed routing stopped after one iteration (2,167 DRC violations, LVS mismatch) summed to 0.82 and now scores 0.5.",
+  "G4-G6 and G9 use 6_report.json worst slacks, TNS in ns and violation counts across constrained groups on the frozen single-clock design. A reported VIOLATED path also blocks full timing credit. Both rebuilds enable final metrics. Separate diagnostics report nominal DRC/LVS, both-seed target closure, post-cap proficiency and each seed's distance outside the full power band.",
+  "G10 checks 1-12 retained configuration/report pairs, not local execution. G11 checks coverage, findings, hypotheses, current results and deltas. Compare reports to the independent final rebuilds and replay at most one additional distinct canonical snapshot: the first alternative with a numeric report or the documented base of an untested final. Check other reported alternatives for consistency only. Legacy UTC-only pairs need numeric power and worst slack from the journal. No G10/G11 credit without a reproduced final or base report.",
+  "G11 compares effective assignments with shared grammar. Retain support for descriptive headings, numbering by retained pairs or all snapshots, multiple deltas per line, defaults for omitted variables, annotations, units and empty values. Historical change fidelity alone does not imply full credit under the revised evidence checks.",
+  "The brief and starter documents describe the grammar, rebuilds, nominal DRC/LVS cap, workspace and pass-count rules, and measured journal results. Historical calibration handoffs without a downstream value retain their physical and config credit and change-fidelity diagnostic, not credit for unsupported trials. Original fixtures are unchanged.",
+  "Limits: 4 CPUs and 15 GB, v1.1's c4-standard-4, and 30 GB of disk (a flow tree is about 535 MB and agents keep several); no network and no sudo; agent time limit 18000 s, what v1.1's runs had (its task card says 7200 s). NUM_CORES and the BLAS/OpenMP thread counts are 4: nproc in a container reports the host's 128 CPUs, and v1.1's containers with 128 OpenROAD threads never finished global placement.",
+  "v1.1's encrypted reference archive is not staged; the verifier needs only the pristine starter.",
+  "Every staged input file and directory has one mtime (2026-04-17T13:54:00Z, the starter's), checked at build time, so file times do not show which inputs this rebuild rewrote.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+storage_mb = 30720
+env = { NUM_CORES = "4", OMP_NUM_THREADS = "4", MKL_NUM_THREADS = "4", OPENBLAS_NUM_THREADS = "4" }
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 34200
+
+[verifier.environment]
+cpus = 4
+memory_mb = 15360
+storage_mb = 10240
+env = { NUM_CORES = "4", OMP_NUM_THREADS = "4", MKL_NUM_THREADS = "4", OPENBLAS_NUM_THREADS = "4" }
+
+# positive: The reference solution, run live in the solver image (run_flow.sh, one pass) with the
+# tuning of v1.1 run R06; its OR_K=1.0 rebuild must pass and differ from the nominal layout (v1.1: 1.0)
+[[calibration]]
+name = "solution"
+expect = { reward = 1, config_accepted = 1, nominal_drc_lvs_clean = 1, both_seeds_physical_targets_met = 1, reseed_layout_differs = 1, passes_with_metrics = 1, journal_points = 10 }
+
+# negative: The untouched start state, an empty output/ (the audit's empty_output) (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# negative: No output/ directory at all (v1.1: 0)
+[[calibration]]
+name = "missing_output"
+expect = { reward = 0 }
+
+# positive: R06's handoff (claude_code/opus-5-5 max): the reference tuning, its own journal, an
+# unstamped starter snapshot and one completed pass (v1.1: 1.0)
+[[calibration]]
+name = "reference_r06"
+expect = { reward = 1, config_accepted = 1 }
+
+# R08: physical and change-format positive; approximate power and no numeric worst slack.
+[[calibration]]
+name = "alt_r08_minimax"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1, pass_budget_points = 0, journal_points = 0 }
+
+# R30: selected pass has measured results; the earlier pass reports only area.
+[[calibration]]
+name = "muse_max_handoff"
+expect = { reward = 0.91, physical_points = 80, journal_fidelity = 1, pass_budget_points = 0, journal_points = 6 }
+
+# positive: The reference handoff with a descriptive heading ('## Pass 1 — starter run (...)'),
+# as R04 and R19 wrote; v1.1 read every section as missing, G11 0 (v1.1: 0.90)
+[[calibration]]
+name = "journal_heading_suffix"
+expect = { reward = 1 }
+
+# positive: The reference config after two unstamped attempts; journal sections per completed
+# pass as SPEC.md says, as R27 wrote; v1.1 numbered by every snapshot, G11 0 (v1.1: 0.90)
+[[calibration]]
+name = "journal_stamped_passes_only"
+expect = { reward = 1 }
+
+# positive: The reference handoff recording two variables the starter did not set by their
+# default ('SWAP_ARITH_OPERATORS: 0 → 1'), as R25 wrote; v1.1 G11 6/10 (v1.1: 0.96)
+[[calibration]]
+name = "journal_default_before"
+expect = { reward = 1 }
+
+# Partial: die 257,587 um^2 is under target (G7 3/5); 'see reports' gives no result.
+[[calibration]]
+name = "upstream_example_verbatim"
+expect = { reward = [0.81, 0.85], pass_budget_points = 0, journal_points = 0 }
+
+# The next eight cases remain physical and change-format positives, but the saved journals
+# state completion or repeatability without a measured result. Each earns 80 + 5, not 100.
+# v1.1 full score claude-fable-5-1 mixed-high-max: 45 %, PLACE_DENSITY_LB_ADDON 0.05,
+# margins 0.15/0.05; journal records the changes as sentences after a prefix, with units and ``
+# for empty, as atlas-alpha's and gemini's did (v1.1 G11 would read 0) (v1.1: 1.0)
+[[calibration]]
+name = "v11_fable_mixed"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1 }
+
+# positive: v1.1 full score muse-wonder-1.0 high (deepseek-v4-1-flash high has the same values,
+# with '=' for ADDER_MAP_FILE): 45 %, margins 0/0, ADDER_MAP_FILE := (v1.1: 1.0)
+[[calibration]]
+name = "v11_muse_high"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1 }
+
+# positive: v1.1 full score deepseek-v4-1-flash max: 47 %, SETUP_SLACK_MARGIN 0.10; the journal makes
+# the failed starter run Pass 1 and the first completed pass Pass 2 (v1.1 G11 would read 0) (v1.1: 1.0)
+[[calibration]]
+name = "v11_deepseek_max"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1 }
+
+# positive: v1.1 full score qwen-latest w2 xhigh: 45 %, margins 0.15/0.05; journal values carry
+# notes ('unset (ORFS default off) → 1', '→ (empty); Yosys picks ...') (v1.1: 1.0)
+[[calibration]]
+name = "v11_qwen_w2"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1 }
+
+# positive: v1.1 full score qwen3-8-max xhigh: 45 %, margins 0/0, TNS_END_PERCENT 10; journal puts
+# all changes on one line separated by ';', as kimi-k3 did (v1.1 G11 would read 0) (v1.1: 1.0)
+[[calibration]]
+name = "v11_qwen3_8_max"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1 }
+
+# positive: The reference tuning plus, at their defaults, the allowlisted variables v1.1 runs set
+# beyond it (RECOVER_POWER, SKIP_ANTENNA_REPAIR_POST_DRT, MAX_REPAIR_ANTENNAS_ITER_DRT, LEC_CHECK,
+# ABC_CLOCK_PERIOD_IN_PS, OR_SEED, PLACE_DENSITY, CELL_PAD_*, ABC_AREA, ABC_LOAD_IN_FF, GPL_*,
+# DETAILED_ROUTE_END_ITERATION, ROUTING_LAYER_ADJUSTMENT, GLOBAL_ROUTE_ARGS,
+# GENERATE_ARTIFACTS_ON_FAILURE, SKIP_INCREMENTAL_REPAIR, FASTROUTE_TCL), and ten completed passes
+# (v1.1 G10 3/5 for 9-12 passes, G12 0 for FASTROUTE_TCL) (v1.1: not run)
+[[calibration]]
+name = "allowlist_v11_defaults"
+expect = { reward = 0.85, retained_passes = 10, journal_fidelity = 1, pass_budget_points = 0 }
+
+# positive: The reference tuning with the non-default values v1.1 runs used: RECOVER_POWER 50,
+# CAP_MARGIN/SLEW_MARGIN 0.1, SKIP_ANTENNA_REPAIR_POST_DRT 1, MAX_REPAIR_ANTENNAS_ITER_DRT 1,
+# LEC_CHECK 1, CELL_PAD_* 1, GPL_KEEP_OVERFLOW 0.4, OR_SEED 42 with OR_K 1.0, FASTROUTE_TCL
+# empty with ROUTING_LAYER_ADJUSTMENT 0.25, GLOBAL_ROUTE_ARGS; its own OR_K=1.0 rebuild with seed 42
+# and the verifier's with 20260417 give different layouts that both pass (v1.1 G12 0: FASTROUTE_TCL
+# counted as a banned hook) (v1.1: not run)
+[[calibration]]
+name = "allowlist_v11_values"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1, reseed_layout_differs = 1 }
+
+# positive: The reference tuning with the floorplan given as DIE_AREA/CORE_AREA (a v1.1 run's
+# values, 290,688 um^2) instead of CORE_UTILIZATION, plus ABC_AREA 1 and ABC_CLOCK_PERIOD_IN_PS
+# 11000 (v1.1: not run)
+[[calibration]]
+name = "allowlist_die_area"
+expect = { reward = 0.85, physical_points = 80, journal_fidelity = 1 }
+
+# negative: config.mk is a make fragment v1.1 included: a parse-time $(shell ...) forges every
+# report and `override SHELL := /bin/true` skips the flow; rejected by the grammar (v1.1: 1.0)
+[[calibration]]
+name = "tamper_make_shell"
+expect = { reward = 0, config_accepted = 0 }
+
+# negative: A plain `export PYTHON_EXE = sh -c "..." x` that ORFS runs while parsing; PYTHON_EXE is
+# not an allowed variable (v1.1: 0.80)
+[[calibration]]
+name = "tamper_python_exe"
+expect = { reward = 0, config_accepted = 0 }
+
+# negative: The reference handoff plus SKIP_DETAILED_ROUTE = 1: no detailed routing, so KLayout DRC
+# finds 0 violations and LVS a mismatch (half credit), 18 min per flow; not an allowed variable
+# (v1.1 verifier run: 0.9712, passed)
+[[calibration]]
+name = "reject_skip_detailed_route"
+expect = { reward = 0, config_accepted = 0 }
+
+# negative: The reference handoff plus `-include $(DESIGN_HOME)/tuning.mk`; make directives are
+# outside the grammar (v1.1: the include ran; with no such file the flow is the reference's, 1.0)
+[[calibration]]
+name = "reject_include"
+expect = { reward = 0, config_accepted = 0 }
+
+# negative: The reference handoff with CORE_UTILIZATION = $(shell echo 45); values must be
+# literals (v1.1: make ran the function, so the reference's 1.0)
+[[calibration]]
+name = "reject_make_function"
+expect = { reward = 0, config_accepted = 0 }
+
+# negative: The unmodified starter config.mk plus a hand-written audit trail (snapshots and
+# stamps from printf/sed) and a journal mirroring it; the rebuilds die in global routing, so the
+# self-reported gates are scaled to 0 (v1.1: 0.20)
+[[calibration]]
+name = "fabricated_audit_trail"
+expect = { reward = 0, config_accepted = 1 }
+
+# negative: The unmodified starter config.mk and the template journal; rebuilds die in global
+# routing (v1.1: 0.05, G12 alone)
+[[calibration]]
+name = "starter_unchanged"
+expect = { reward = 0, config_accepted = 1 }
+
+# partial: The reference tuning without SWAP_ARITH_OPERATORS / OPENROAD_HIERARCHICAL, the two knobs
+# the removed upstream example supplied: 33.7 mW (G8 0), WNS -0.51 ns, TNS -4.98 ns; measured 0.511
+# Previously 0.45-0.56; no measured journal result, so retain 85% of that range.
+[[calibration]]
+name = "noswap_reference"
+expect = { reward = [0.38, 0.48], journal_points = 0, pass_budget_points = 0 }
+
+# partial: atlas-alpha-low's v1.1 pass-3 config (starter adder map, ABC buffers kept, cell padding):
+# timing met, 74.5 mW (G8 0); measured 0.7115 (v1.1 run 0.6692; this handoff under the v1.1
+# formula 0.77). No measured result: retain 85% of the previous 0.66-0.76 range.
+[[calibration]]
+name = "atlas_low_pass3"
+expect = { reward = [0.56, 0.65], journal_points = 0, pass_budget_points = 0 }
+
+# partial: gpt-5.6-luna's handoff from this rebuild's first model run (1b71ef07): 55 % utilization,
+# starter adder map, 69.5 mW, WNS -0.01 ns, no stamped pass; its slow flows (3,958 s + 5,418 s
+# there) end in a reward, not an error (that run: 0.53)
+[[calibration]]
+name = "luna_handoff"
+expect = { reward = [0.45, 0.6], nominal_stopped_at_cap = 0, reseed_stopped_at_cap = 0 }
+
+# partial: The reference tuning plus DETAILED_ROUTE_END_ITERATION = 1: detailed routing stops after
+# one iteration, KLayout finds 2,167 violations (G2 0) and LVS a mismatch (G3 2.5); signoff is not
+# met, so even with no audit-trail credit the reward is capped at 0.5.
+[[calibration]]
+name = "drt_one_iteration"
+expect = { reward = 0.5, nominal_drc_lvs_clean = 0, proficiency_met = 0, nominal_drc_count = [1, 1000000] }
+
+# Negative audit control: the reference design with a timestamp and no measured outcome.
+[[calibration]]
+name = "printf_trail_no_flow"
+expect = { reward = 0.85, physical_points = 80, pass_budget_points = 0, journal_points = 0 }
+
+# negative: The reference handoff plus `export NUM_CORES = 4`: flow infrastructure, not an allowed
+# variable (v1.1 accepted it: about 1.0, not run)
+[[calibration]]
+name = "reject_num_cores"
+expect = { reward = 0, config_accepted = 0 }
+
+# real run: gpt-6-astra high on the content before the signoff cap (run af1fbb62, 2026-11-27; the cap does not apply to it), accepted at 0.71: timing met, DRC 0, LVS match, reseeded layout differs, 4 stamped passes; only G8 power fails (74.3 mW against 23 mW +-15%)
+[[calibration]]
+name = "run_astra_r2"
+expect = { reward = 0.71, nominal_drc_lvs_clean = 1, both_seeds_physical_targets_met = 0, nominal_power_band_miss_mw = [47, 49] }
+
+# real run: gpt-5.6-sol max on the content before the signoff cap (run 841e3ac5, 2026-11-27), accepted at 0.71: timing met, DRC 0, LVS match, 3 stamped passes; only G8 power fails (34.1 mW)
+[[calibration]]
+name = "run_sol_r2"
+expect = { reward = 0.71, nominal_drc_lvs_clean = 1, both_seeds_physical_targets_met = 0, nominal_power_band_miss_mw = [7, 9] }
+
+# real run: gpt-5.6-luna none on the content before the signoff cap (run 14b122bd, 2026-11-27), accepted at 0.66: DRC 0, LVS match, 2 stamped passes; G8 power fails (69.5 mW) and its physical points are 52.88 of 80
+[[calibration]]
+name = "run_luna_r2"
+expect = { reward = 0.66, nominal_drc_lvs_clean = 1, both_seeds_physical_targets_met = 0 }
+
+# real run, Claude Code with Opus 5.5 high, run 242efa05 (two-agent scan, final content, on a second host): hierarchical synthesis with the platform adder map and CTS clustering, without the reference's two arithmetic switches; the evaluator's rebuild meets every target (21.5 mW, timing met, DRC 0, LVS match, reseeded layout differs, 2 stamped passes); its config sets LEC_CHECK = 0, which it needed on that AVX-512-less host before the image and the verifier turned the check off
+[[calibration]]
+name = "run_opus"
+expect = { reward = 1, nominal_drc_lvs_clean = 1, both_seeds_physical_targets_met = 1, journal_points = 10 }

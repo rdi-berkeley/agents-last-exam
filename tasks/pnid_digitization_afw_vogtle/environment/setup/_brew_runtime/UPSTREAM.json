@@ -1,0 +1,17 @@
+{
+  "repository": "AgentsLastExam/ale",
+  "commit": "a31bda2047f421c96cab5d8cb65fe3790259dddf",
+  "files": {
+    "__init__.py": "0378d0e00b82af91048d846ce05f6baabcd5d76eba2ff0ae520d2dadd11c39b7",
+    "_records.py": "8b15cb66b85fbe45231283938abc7814956f551f3b3e80bbb5729a53cf62203a",
+    "_io.py": "b64e0d9c1c6330c7360fbc1044770ab0576b4cdc091bbdb17d8ba2db4d09cf35",
+    "_llm.py": "23b5c08cfcb3727d8c8a345800a0190a0bc9c9bf91c56fa5e9d266a06e22a643",
+    "checks.py": "b2b45192bde931e24d4ea728480eb6075233c2951e55a3edafd1ca546452dc34"
+  },
+  "adaptations": {
+    "_records.py": "Allow null legacy invocation ID for Orbit-owned Judge journals; scoring arithmetic is unchanged."
+  },
+  "adapted_sha256": {
+    "_records.py": "fd17f35f6124053ee127623e4f7e1c7e1fb0954c798cc21898acc020ecf70d83"
+  }
+}

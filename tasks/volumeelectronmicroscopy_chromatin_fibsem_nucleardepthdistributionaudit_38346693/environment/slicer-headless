@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LIBGL_ALWAYS_SOFTWARE=1
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=4
+exec xvfb-run -a -s '-screen 0 1280x1024x24' /opt/slicer/Slicer \
+    --no-splash --no-main-window --disable-settings --ignore-slicerrc "$@"

@@ -1,0 +1,15 @@
+{
+  "schema_version": "sub_benchmark_input_manifest/v1",
+  "project_name": "singing_anime_character",
+  "primary_object": "input/singing_raw.obj",
+  "reference_image_dir": "input/reference_images",
+  "reference_images": [
+    "input/reference_images/target_uv_layout.png",
+    "input/reference_images/front.png",
+    "input/reference_images/back.png",
+    "input/reference_images/left.png",
+    "input/reference_images/right.png",
+    "input/reference_images/top_front.png",
+    "input/reference_images/bottom_front.png"
+  ]
+}

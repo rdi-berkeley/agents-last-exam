@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/local/lib/chromium-bin --no-sandbox --disable-dev-shm-usage "$@"

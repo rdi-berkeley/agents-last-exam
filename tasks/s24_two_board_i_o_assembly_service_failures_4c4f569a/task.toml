@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/s24_two_board_i_o_assembly_service_failures_4c4f569a"
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 8192
+storage_mb = 16384
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 7200
+sudo = false
+network_mode = "public"
+
+[verifier]
+timeout_sec = 3600
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 4
+memory_mb = 8192
+storage_mb = 8192
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"
+network_justification = "The original task ran with network access, which is kept."

@@ -1,0 +1,35 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/twisted_stitch_swatch_to_machine_program"
+keywords = ["textile-manufacturing", "image-analysis", "knitting", "machine-programming"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 8192
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 7200
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 300
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 2
+memory_mb = 4096
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

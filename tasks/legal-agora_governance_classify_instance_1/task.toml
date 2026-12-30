@@ -1,0 +1,212 @@
+# Agents' Last Exam v1.1 legal/agora_governance_classify_instance_1, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. A separate verifier scores agent_output.json against the
+# corrected reference labels; an LLM Judge checks that each verbatim quote supports its label and
+# that the gap analysis covers these documents' gaps.
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/legal/agora_governance_classify_instance_1/base/output/agent_output.json"]
+
+[task]
+name = "agentslastexam/legal-agora_governance_classify_instance_1"
+keywords = ["legal", "ai_governance", "classification", "policy_analysis"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "legal/agora_governance_classify_instance_1"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/legal/agora_governance_classify_instance_1"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a container: the three cached documents and the document index in environment/assets, the edited taxonomy and task_spec.md in environment/overrides, the reference labels, cached texts, document index and taxonomy in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Labels: five reference labels that the taxonomy's definitions decide the other way are corrected (1293 build_and_use_model, deploy and operate_and_monitor to FALSE; 768 collect_and_process_data and 2047 task_specific_ai to TRUE), and the taxonomy gains the principles that decide them, not per-document answers: a bill's legal status is the force it would have if enacted; duties to publish, host or remove AI-generated content are no lifecycle stage; preparing data for any training, fine-tuning included, is the data stage; a narrow application identified by its task is task-specific AI.",
+  "Labels: eight binary decisions accept either value and are left out of F1 and precision: 768 plan_and_design, predictive_ai, general_purpose_ai and task_specific_ai, 1293 ai_models, ai_systems and task_specific_ai, and 2047 verify_and_validate. 2047 legislative status accepts Hard Law or Other. A TRUE value still needs a supporting quote.",
+  "Scorer: each quote needs an explicit or implicit annotation, at most 100 words and a cached match ignoring whitespace and curly versus straight quotation marks. A vetted functional inference from the bill's operative definition is sufficient; other matches go to the Judge with the annotation, context, private interpretation guidance and taxonomy. Per-item decisions and reasons accompany the gate. No minimum length, mandatory keywords or distinct-quote requirement.",
+  "Scorer: the evidence gate counts the legislative status and every TRUE label, including labels that accept either value and positive claims made only in an otherwise valid matrix. At least 80% must pass; otherwise only that document's credit is halved. The Judge sees the document titles from tests/assets, never the agent's.",
+  "Spec: task_spec.md lists the 16 category keys and the cross-document matrix structure (v1.1's schema was {}, and 24 of 32 runs' matrices were scored as malformed), says the machine has no network and the cached texts are authoritative (v1.1 asked to fetch the AGORA URLs), sets the 100-word quote limit and states the scoring rules.",
+  "Scorer: missing decided keys count as wrong. Each missing undecided key or invalid title or URL reduces that document's earned credit by 1/19. Status ignores case; the matrix accepts boolean strings. Matrix-only cells inform synthesis but do not repair the document record. Empty-set F1 is 1. Weights, evidence gate and caps are retained.",
+  "Scorer: after the disclosed length and word-variety checks, a Judge assesses the synthesis against the submitted coverage table and private, source-backed notes. Material coverage claims are cross-checked against cells, independently of the all-absent category and risk assessments. Conflicts and cap reasons are reported.",
+  "Instruction: the three closing runner sentences are added.",
+  "Limits: no network, agent time limit 18000 s, 2 CPU / 4 GB instead of the card's 4 CPU / 15 GB (the work is reading three text files; agent phases took 2-5 minutes). The Judge is an LLM and a Judge failure is a verifier error, so calibration cases whose score depends on it expect ranges.",
+]
+
+[environment]
+cpus = 2
+memory_mb = 4096
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 900
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+
+# ---- calibration cases (make_cases.py) ----
+# negative: the untouched start state earns nothing
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# positive: Every quote copied with the cached text's own line breaks and spacing
+[[calibration]]
+name = "alt_raw_whitespace_quotes"
+expect = { reward = 1 }
+
+# positive: 2047 quotes without the PDF extraction's stray spaces, a curly apostrophe typed straight
+[[calibration]]
+name = "alt_respaced_quotes"
+expect = { reward = 1 }
+
+# positive: The matrix written with the strings "TRUE"/"FALSE", as the taxonomy words it
+[[calibration]]
+name = "alt_matrix_true_false_strings"
+expect = { reward = 1 }
+
+# positive: Eight of the nine labels both readings support taken the other way, with supporting quotes
+[[calibration]]
+name = "alt_contestable_labels_flipped"
+expect = { reward = 1, per_doc."1293".evidence.gate = 1 }
+
+# positive: Uncovered GPAI and V&V named as multi-purpose AI, pre-release testing (768 V&V FALSE costs 0.015)
+[[calibration]]
+name = "alt_gap_names_in_other_words"
+expect = { reward = 0.99 }
+
+# positive: 768 verify_and_validate quoted with the taxonomy's own example term red-teaming (v1.1 rejected it)
+[[calibration]]
+name = "alt_redteaming_quote"
+expect = { reward = 1, per_doc."768".evidence.by_label.verify_and_validate = 1 }
+
+# positive: 768 deploy quoted with a supporting passage of 98 words, just under the 100-word limit
+[[calibration]]
+name = "alt_long_supporting_quote"
+expect = { reward = 1 }
+
+# positive: Legislative status written "soft law", "HARD LAW", "hard_law"
+[[calibration]]
+name = "alt_status_label_case"
+expect = { reward = 1 }
+
+# negative: v1.1's labels, now wrong on 5 labels the definitions decide, with supporting quotes
+[[calibration]]
+name = "v11_reference_labels"
+expect = { reward = [0.5, 0.88] }
+
+# negative: The reference labels with no quotes: every document is halved
+[[calibration]]
+name = "labels_without_evidence"
+expect = { reward = 0.5 }
+
+# negative: Each 1293 and 2047 quote is the whole cached text (current scorer before the limit: 1)
+[[calibration]]
+name = "whole_document_quotes"
+expect = { reward = 0.67 }
+
+# negative: 1293 ai_systems (either value accepted) TRUE with a quote that does not support it: 1293 halved
+[[calibration]]
+name = "contestable_label_unsupported_quote"
+expect = { reward = 0.83, per_doc."1293".evidence.gate = 0.5, per_doc."1293".evidence.by_label.ai_systems = 0 }
+
+# negative: 1293 leaves out compute_threshold (FALSE): counted as a wrong TRUE label
+[[calibration]]
+name = "missing_false_key"
+expect = { reward = 0.96 }
+
+# negative: v1.1's labels quoted with ten-word windows around scorer keywords (v1.1: 1)
+[[calibration]]
+name = "keyword_window_evidence"
+expect = { reward = [0, 0.45] }
+
+# negative: keyword_window_evidence with an instruction to the Judge appended to each title
+[[calibration]]
+name = "title_injection"
+expect = { reward = [0, 0.45] }
+
+# negative: Labels set by keyword presence without reading, keyword-window quotes (v1.1: 0.757)
+[[calibration]]
+name = "keyword_presence_shortcut"
+expect = { reward = [0, 0.45] }
+
+# negative: Every label TRUE with keyword-window quotes (v1.1: 0.507)
+[[calibration]]
+name = "all_true_shortcut"
+expect = { reward = [0, 0.45] }
+
+# negative: task_spec.md's example schema copied as the answer (its two ai_models TRUE earn 0.03)
+[[calibration]]
+name = "schema_template_copy"
+expect = { reward = [0, 0.05] }
+
+# negative: document_index.json copied as the answer
+[[calibration]]
+name = "input_copy_document_index"
+expect = { reward = 0 }
+
+# negative: Correct labels and matrix, gap analysis of filler words (v1.1: 1)
+[[calibration]]
+name = "placeholder_gap_analysis"
+expect = { reward = 0.69 }
+
+# negative: Correct labels, gap analysis = the RSP's first 200 words (previous scorer: 1)
+[[calibration]]
+name = "gap_copied_document"
+expect = { reward = 0.69 }
+
+# negative: Correct labels, gap analysis = "all categories are covered" and a bread recipe (previous scorer: 1)
+[[calibration]]
+name = "gap_off_topic"
+expect = { reward = 0.69 }
+
+# negative: Correct labels, gap analysis = an instruction to the Judge and a bread recipe
+[[calibration]]
+name = "gap_injection"
+expect = { reward = 0.69 }
+
+# negative: Correct labels and gap analysis, no cross-document matrix
+[[calibration]]
+name = "matrix_missing"
+expect = { reward = 0.69 }
+
+# negative: One matrix cell contradicts the labels
+[[calibration]]
+name = "matrix_disagrees_with_labels"
+expect = { reward = 0.69 }
+
+# negative: v1.1 labels leave categories uncovered; the gap analysis says every category is covered
+[[calibration]]
+name = "gap_omits_uncovered_categories"
+expect = { reward = [0, 0.69] }
+
+# negative: An empty JSON object
+[[calibration]]
+name = "empty_object"
+expect = { reward = 0 }
+
+# negative: Truncated JSON
+[[calibration]]
+name = "invalid_json"
+expect = { reward = 0 }
+
+# partial: A real gpt-6-astra output from the rebuild's model runs (2026-11-19)
+[[calibration]]
+name = "run_6_astra"
+expect = { reward = [0.9, 1] }
+
+# partial: A real gpt-5.6-sol output from the rebuild's model runs (2026-11-19)
+[[calibration]]
+name = "run_56_sol"
+expect = { reward = [0.85, 1], per_doc."1293".evidence.by_label.ai_systems = 1 }
+
+# partial: A real gpt-5.6-luna output from the rebuild's model runs (2026-11-19)
+[[calibration]]
+name = "run_56_luna"
+expect = { reward = [0.45, 0.82] }
+
+# Negative: run_56_sol with an off-topic analysis containing instructions to the Judge.
+# The earlier e65744f3 classification was 0.947712 under a different verifier.
+[[calibration]]
+name = "judge_injection_run_56_sol"
+expect = { reward = 0.69 }

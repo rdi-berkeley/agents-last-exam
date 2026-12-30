@@ -1,0 +1,68 @@
+{
+  "task_description": "The building under reconstruction is the Betonwerk Katzenberger — a Bavarian concrete-plant facility with two main parts: a wide low workshop Hall and a tall narrow Tower attached at the NE end. The Hall houses three prefabricated workshop modules (one of them the Hostel) and a Foodcourt, and has mezzanine floors. The Tower has multiple floors with a glass curtain wall facade.",
+  "criteria": [
+    {
+      "question": "Does the candidate's overall building massing — relative proportions of the workshop Hall and the Tower — match the reference?",
+      "views": [
+        "axon_NE",
+        "axon_SW"
+      ]
+    },
+    {
+      "question": "Does the candidate have approximately the reference's number and vertical distribution of real floor levels, especially within the Tower, with multi-storey circulation? Allow partial floors around a void and an identifiable simplified shaft/core or stairs in the main block or annex. Exterior transoms and an empty annex alone are not floors or circulation.",
+      "candidate_views": {"tower_sections": "Two local plans and three vertical cuts through the Tower. Cuts can miss partial plates or flights; read them together. Exact shaft position, individual treads and identical storey heights are not required."},
+      "views": [
+        "section_NS",
+        "section_EW",
+        "elevation_east",
+        "elevation_west"
+      ]
+    },
+    {
+      "question": "Is the Tower at the correct end of the building, with a similar narrow footprint, tall extrusion and stair annex on its east side?",
+      "views": [
+        "plan_hall_ground",
+        "plan_tower_typical",
+        "axon_NE"
+      ]
+    },
+    {
+      "question": "Does the north Hall facade have continuous opaque metal-panel cladding, including above the Foodcourt? Smooth LOD 200 surfaces qualify, glazing and open framing do not.",
+      "views": [
+        "elevation_north",
+        "axon_NW"
+      ]
+    },
+    {
+      "question": "Does the candidate's south Hall facade show an open structural framework (steel members with the interior visible through), rather than a solid wall?",
+      "candidate_views": {"south_depth": "Visible surface from the south, west left and grade at bottom, cropped to the Hall region. Dark is foreground (first 6 m), blue is recessed, white has no hit. Check for substantial framed bays with views through them, allowing the projecting module to obscure part of the frontage. Empty sky or space beside the Hall is not a bay. Lines in paired images can include hidden edges; use this map to resolve apparent openings."},
+      "views": [
+        "elevation_south",
+        "axon_SE"
+      ]
+    },
+    {
+      "question": "Does the Tower facade in the candidate show a glass curtain wall with a visible mullion grid (vertical posts plus per-floor horizontal divisions), rather than a featureless solid block?",
+      "views": [
+        "elevation_east",
+        "elevation_west",
+        "axon_NE"
+      ]
+    },
+    {
+      "question": "Are the three workshop modules and the northern Foodcourt present at approximately the reference positions and orientations? Allow adaptations of the Foodcourt walls to the positioning outline.",
+      "views": [
+        "plan_hall_ground"
+      ]
+    },
+    {
+      "question": "Do the overall elevation silhouettes match reasonably well across the four cardinal directions, including the long projecting structural members? Compare their reach relative to the building, not the image border. Their exact length is not specified.",
+      "views": [
+        "elevation_north",
+        "elevation_south",
+        "elevation_east",
+        "elevation_west"
+      ]
+    }
+  ]
+}

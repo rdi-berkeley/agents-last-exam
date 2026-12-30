@@ -1,0 +1,36 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/workspace/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/volumeelectronmicroscopy_vimentin_fibsem_bundlecoherenceaudit_4176f68b"
+keywords = ["biomedical-engineering", "volume-electron-microscopy", "segmentation", "3d-slicer"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 16384
+storage_mb = 16384
+
+[agent]
+user = "user"
+timeout_sec = 10800
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 1800
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 4
+memory_mb = 16384
+storage_mb = 16384
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

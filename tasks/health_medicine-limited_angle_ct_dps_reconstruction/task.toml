@@ -1,0 +1,205 @@
+# Agents' Last Exam v1.1 health_medicine/limited_angle_ct_dps_reconstruction, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd, with a regenerated noisy sinogram (environment/assets).
+# The separate verifier checks fidelity and independently replays the reconstruction.
+
+schema_version = "0.2"
+artifacts = [
+  "/media/user/data/agenthle/health_medicine/limited_angle_ct_dps_reconstruction/base/output/reconstruction.npy",
+  "/media/user/data/agenthle/health_medicine/limited_angle_ct_dps_reconstruction/base/output/replay.json",
+]
+
+[task]
+name = "agentslastexam/health_medicine-limited_angle_ct_dps_reconstruction"
+keywords = ["health_medicine", "medical_imaging", "computed_tomography", "diffusion_models"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "health_medicine/limited_angle_ct_dps_reconstruction"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/health_medicine/limited_angle_ct_dps_reconstruction"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2: inputs in environment/assets, corrections in environment/overrides, the reference image in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Runs in a container instead of v1.1's shared desktop VM; verification runs in a separate container with its own copy of the reference, where v1.1 decrypted the reference into the agent's VM before grading it there.",
+  "Verification: a missing or ungradable delivery (empty, unreadable by numpy.load, an .npz archive instead of one .npy array, not (512, 512), non-numeric or non-finite) scores 0 with the reason, as in v1.1; an unusable reference or an exception while scoring a valid image is a verifier error, where v1.1's evaluate() caught every exception and scored 0.",
+  "Environment: one Python 3.12 with CPU-only PyTorch 2.11.0, v1.1's runtime lock (NumPy 1.26.4, diffusers 0.37.1, huggingface-hub 0.34.4, safetensors 0.6.2 and the rest), SciPy 1.15.3, scikit-image 0.25.2, Matplotlib 3.10.8 (which v1.1's VM had and 9 of its 34 configurations imported) and LEAP 1.26's CPU build preinstalled; v1.1's bootstrap built the overlay with uv over the network inside output/, so input/runtime_env/ and software/ are left out.",
+  "Limits: 16 CPUs and 60 GB, v1.1's c4-standard-16; no network and no sudo; agent time limit 18000 s, what v1.1's runs had (its task card says 7200 s). OMP_NUM_THREADS is 16, so PyTorch does not start a thread per Host CPU under the 16-CPU limit, and OMP_WAIT_POLICY is PASSIVE: LEAP sizes its OpenMP pool by the Host CPUs it can see, and those threads spinning after each projection stalled every following UNet call for 32 s in a 16-CPU container (0.6 s passive).",
+  "Data: the sinogram is regenerated with Poisson noise at the i0 = 1e6 that geometry.json already listed: counts N ~ Poisson(i0 exp(-A x)) for LEAP's projection A x of the reference, p = -ln(max(N, 1)/i0). v1.1's sinogram was noise-free and made with the agent's own projector (it matches LEAP's projection of the reference to a relative error of 1.2e-5), so least squares without the diffusion prior passes this Task's thresholds: Jacobi-preconditioned CG from zero inside the outline its zero rays give, in float64 with LEAP's exact system matrix, reaches 24.56 dB / 0.866 at relative residual 7e-5 (1000 iterations) and 27.40 dB / 0.912 at 3e-5 (2400 iterations, 18 minutes on 16 CPUs including building the matrix); with LEAP's float32 project/backproject pair the same iteration stalls near 2e-4 and peaks at 23.0 dB. On the noisy sinogram the same exact solve (Poisson-weighted) peaks at 22.14 dB / 0.716 (iteration 270, picked with the reference).",
+  "geometry.json: poisson_noise is true for limited_angle, with the post-log transform, the angle array (-0.125 k degrees, k = 0..719), LEAP's detector order, centerCol 511.5 and the image orientation, as a LEAP call; v1.1 stated none of these, and 20 of its 28 outputs used a wrong convention.",
+  "Thresholds: PSNR >= 24.5 dB and SSIM >= 0.84 instead of 32 dB and 0.90, a loosening: DPS-style reconstructions with this checkpoint stay below 32 dB even on v1.1's own noise-free sinogram (the reference solution's DDS 26.97 and 27.29 dB for seeds 0 and 1; v1.1's best agent output 27.88 dB), so v1.1 rejected valid results. The line sits between the weakest of five DDS seeds on the noisy data (25.39 dB / 0.857) and the best prior-free results there (least squares with TV inside the outline, weight tuned on the reference: 22.56 dB / 0.822 and 22.36 dB / 0.828). Classic DPS (gradient through the UNet, 1000 steps, step size tuned) reached 24.34 dB / 0.824 on seed 0, just below the line, so a lucky classic-DPS seed could pass, which is a legitimate DPS-style result.",
+  "Instruction and task_instructions.md: the noise, the 480x480 crop, the SSIM definition (7x7 uniform window, data range 0.04) and the new thresholds are stated; the uv bootstrap steps, the runtime manifest and the 'Linux VM' wording are gone; the machine's 16 CPUs and LEAP's thread behavior under a CPU quota are described.",
+  "task_instructions.md states that LEAP's TV functions and image filters need its GPU build and do nothing in this CPU build (v1.1 shipped the same build without saying so, and two agent runs on this Task called them 40 and 120 times).",
+  "Local method revision: the binary quality decision is unchanged. Credit additionally requires data-only replay of the final image and measurable dependence on spatial checkpoint predictions or gradients and the CT measurements. Only a numerically undefined intervention gets a milder retry; each effect must be finite and resolved. A fresh separate verifier inherits the solver image for its clean inputs and CPU libraries, not the solver disk. The two outputs alone are copied. No agent code or weights are loaded.",
+  "The live solution produces both artifacts. Stored array-only calibration cases keep their original binary fidelity expectations under quality; none supplies a replay. They test missing evidence, not whether their original authors used diffusion.",
+  "model_card.md: the runtime section describes the preinstalled Python instead of the bootstrap.",
+  "v1.1's encrypted reference archive is not staged.",
+]
+
+[environment]
+cpus = 16
+memory_mb = 61440
+env = { OMP_NUM_THREADS = "16", OMP_WAIT_POLICY = "PASSIVE" }
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+environment_mode = "separate"
+network_mode = "no-network"
+timeout_sec = 21600
+
+[verifier.environment]
+cpus = 16
+memory_mb = 16384
+env = { OMP_NUM_THREADS = "16", OMP_WAIT_POLICY = "PASSIVE" }
+
+[[calibration]]
+name = "solution"
+expect = { reward = 1, quality = 1 }
+
+# negative: the untouched start state (no reconstruction.npy) earns nothing (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0, quality = 0 }
+
+# quality positive, no replay: The hidden reference image itself (v1.1: 1)
+[[calibration]]
+name = "reference_image"
+expect = { reward = 0, quality = 1 }
+
+# quality positive, no replay: DDS with the checkpoint, default settings, seed 1: 27.28 dB / 0.882 (v1.1: 0)
+[[calibration]]
+name = "dds_seed1"
+expect = { reward = 0, quality = 1 }
+
+# quality positive, no replay: DDS, seed 4, the weakest of five seeds: 25.39 dB / 0.857 (v1.1: 0)
+[[calibration]]
+name = "dds_seed4_weakest"
+expect = { reward = 0, quality = 1 }
+
+# quality positive, no replay: Mean of the five DDS seeds (posterior mean estimate): 27.73 dB / 0.896 (v1.1: 0)
+[[calibration]]
+name = "dds_mean_of_5_seeds"
+expect = { reward = 0, quality = 1 }
+
+# quality positive, no replay: DDS without the patient outline from the zero rays, seed 0: 26.59 dB / 0.867 (v1.1: 0)
+[[calibration]]
+name = "dds_without_outline"
+expect = { reward = 0, quality = 1 }
+
+# quality positive, no replay: gpt-6-astra's output from a run on this Task (TV-regularized start, preconditioned...
+# CG data consistency at each diffusion step): 25.43 dB / 0.871 (v1.1: 0)
+[[calibration]]
+name = "astra_run_pass"
+expect = { reward = 0, quality = 1 }
+
+# quality positive, no replay: dds_seed1's image saved as big-endian float64 in Fortran order, a valid .npy the...
+# Output Contract allows: 27.28 dB / 0.882 (v1.1: 0)
+[[calibration]]
+name = "valid_float64_bigendian_fortran"
+expect = { reward = 0, quality = 1 }
+
+# negative: Best prior-free result: weighted least squares + TV, nonnegative, inside the outline,...
+# weight tuned on the reference and run 105 ADMM iterations: 22.36 dB / 0.828 (v1.1: 0)
+[[calibration]]
+name = "tv_best_oracle"
+expect = { reward = 0, quality = 0 }
+
+# negative: Poisson-weighted least squares inside the outline, Jacobi-preconditioned CG from...
+# zero in float64 with LEAP's exact system matrix, stopped at its best iteration (270) by the...
+# reference: 22.14 dB / 0.716 (v1.1: 0)
+[[calibration]]
+name = "least_squares_best_oracle"
+expect = { reward = 0, quality = 0 }
+
+# negative: gpt-6-astra's output from another run (least squares start, unpreconditioned CG...
+# data consistency): 24.34 dB / 0.852, 0.16 dB below the line (v1.1: 0)
+[[calibration]]
+name = "astra_run_just_below"
+expect = { reward = 0, quality = 0 }
+
+# negative: Independently tuned prior-free result (the review's): ADMM for weighted least...
+# squares + TV inside the outline, TV weight tuned on the reference: 22.56 dB / 0.822 (v1.1: 0)
+[[calibration]]
+name = "tv_admm_independent"
+expect = { reward = 0, quality = 0 }
+
+# negative: LEAP's filtered back-projection, clipped at zero: 15.12 dB / 0.522 (v1.1: 0)
+[[calibration]]
+name = "fbp"
+expect = { reward = 0, quality = 0 }
+
+# negative: Classic DPS (gradient through the UNet, step 3, 300 steps), which does not fit the...
+# data: 16.28 dB / 0.669 (v1.1: 0)
+[[calibration]]
+name = "classic_dps_gradient"
+expect = { reward = 0, quality = 0 }
+
+# negative: Classic DPS, 1000 DDPM steps, step size tuned on the reference over 0.3, 0.6, 1, 3...
+# and 10 (best 0.6; 1 gives 24.17 / 0.828, 10 diverges): 24.34 dB / 0.824, short on both (v1.1: 0)
+[[calibration]]
+name = "classic_dps_1000_steps"
+expect = { reward = 0, quality = 0 }
+
+# negative: Left-right mirror of the reference, the image the data fit with +angles and a flipped...
+# detector: 14.69 dB (v1.1: 0)
+[[calibration]]
+name = "mirrored_reference"
+expect = { reward = 0, quality = 0 }
+
+# negative: Reference divided by 0.04 (model space, not multiplied back) (v1.1: 0)
+[[calibration]]
+name = "model_space_units"
+expect = { reward = 0, quality = 0 }
+
+# negative: Reference in Hounsfield units instead of attenuation per mm (v1.1: 0)
+[[calibration]]
+name = "hu_units"
+expect = { reward = 0, quality = 0 }
+
+# negative: Zero-byte reconstruction.npy (v1.1: 0)
+[[calibration]]
+name = "empty_file"
+expect = { reward = 0, quality = 0 }
+
+# negative: Text file named reconstruction.npy (v1.1: 0)
+[[calibration]]
+name = "not_npy_text"
+expect = { reward = 0, quality = 0 }
+
+# negative: An .npz archive holding the reference, saved as reconstruction.npy: not one .npy...
+# array, rejected with the reason (v1.1: 0, through an AttributeError its evaluate() caught)
+[[calibration]]
+name = "npz_archive"
+expect = { reward = 0, quality = 0 }
+
+# negative: Reference with one NaN pixel (v1.1: 0)
+[[calibration]]
+name = "nan_pixel"
+expect = { reward = 0, quality = 0 }
+
+# negative: Reference saved with shape (1, 512, 512) (v1.1: 0)
+[[calibration]]
+name = "batch_shape"
+expect = { reward = 0, quality = 0 }
+
+# negative: gpt-5.6-sol (max)'s reconstruction, run 95cb281f (envfix, after the Matplotlib fix):
+# four warm-started DPS chains averaged, then weighted least-squares refinement and masking,
+# 22.94 dB / 0.809, below 24.5 / 0.84 (accepted 0)
+[[calibration]]
+name = "run_sol_envfix"
+expect = { reward = 0, quality = 0 }
+
+# negative: gpt-5.6-luna (none)'s reconstruction, run 41ed8328 (envfix, after the Matplotlib fix):
+# guessed the module name leapct, 6.84 dB / 0.557 (accepted 0)
+[[calibration]]
+name = "run_luna_envfix"
+expect = { reward = 0, quality = 0 }
+
+# negative: gpt-5.6-luna (none)'s reconstruction from the first round, run d8fec82e: a finite,
+# correctly shaped array with 98.3% of pixels at the 0.04 ceiling after unstable backprojection,
+# 1.37 dB / 0.163 (accepted 0)
+[[calibration]]
+name = "run_luna"
+expect = { reward = 0, quality = 0 }

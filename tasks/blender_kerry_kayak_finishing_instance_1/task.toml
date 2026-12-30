@@ -1,0 +1,34 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/base",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/blender_kerry_kayak_finishing_instance_1"
+keywords = ["blender", "video-editing", "compositing", "rotoscoping", "motion-tracking"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 8192
+
+[agent]
+user = "user"
+timeout_sec = 14400
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 7200
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 4
+memory_mb = 12288
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

@@ -1,0 +1,1138 @@
+# Agents' Last Exam v1.1 engineering/inner_support_elevation_optimization, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. The agent builds a declarative Kratos model family for a
+# staged 3D pit-in-pit excavation and reports five support positions; the score is v1.1's rubric
+# against the evaluator's own native replay of that family, in a separate verifier VM
+# (tests/verify.py). The run's LLM Judge reviews the figures and the memo against that replay.
+#
+# A Linux VM rather than a container: the replay holds each of its five workers to one CPU and
+# 4 GiB in a delegated cgroup v2 (isa/scripts/native_parallel.py), which needs a kernel of its
+# own; the agent's VM is v1.1's 8 vCPU / 30 GiB.
+
+schema_version = "0.2"
+artifacts = [
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/answer.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/case_summary.csv",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/support_position_engineering_memo.md",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/pos_0m_output_view.png",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/pos_2m_output_view.png",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/pos_4m_output_view.png",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/settlement_vs_support_position.png",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/lateral_disp_vs_support_position.png",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/family.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/model.mdpa",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/Materials.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/native_model.mdpa",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/native_nodal_fields.tsv",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/monitoring.csv",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/monitoring.tsv",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/independent_monitors.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/native_model.mdpa",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/native_nodal_fields.tsv",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/monitoring.csv",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/monitoring.tsv",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/independent_monitors.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/receipt.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/run.log",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/stage_1_k0_equilibrium_hold.npz",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/results/pos_*m/crown_geometry.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/receipt.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/run.log",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/stage_1_k0_equilibrium_hold.npz",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/pos_*m/crown_geometry.json",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/tools/*",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/*.py",
+  "/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output/model_family_support_position/*.sh",
+]
+
+[task]
+name = "agentslastexam/engineering-inner_support_elevation_optimization"
+keywords = ["engineering", "geotechnical", "excavation", "kratos", "finite-element"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "engineering/inner_support_elevation_optimization"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/engineering/inner_support_elevation_optimization"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2: the v1.1 data release in environment/assets, changed documents and public scripts in environment/overrides, the scorer in tests/ with v1.1's benchmark facts and source manifest in tests/assets, and the calibration cases under calibration/.",
+  "Runs in a Linux VM as in v1.1 (8 vCPU, 30 GiB): the replay's per-worker cgroup limits need a kernel of its own.",
+  "Environment: Kratos 10.4.3 (GeoMechanics, StructuralMechanics, LinearSolvers) in a self-contained CPython 3.10.22 at /opt/ale-kratos, which python, python3 and pip run, with numpy 2.2.6, scipy 1.15.3, matplotlib 3.10.9, Pillow 12.3.0, gmsh 4.15.2 (libgmsh registered with the dynamic linker), shapely 2.1.2, triangle 20250106 and psutil 7.2.2, and a read-only copy of the Kratos 10.4.3 sources and tests; v1.1's CUA Python, extra system Pythons and miniforge are left out.",
+  "Limits: no network and no sudo (v1.1 runs used sudo only to emulate the replay limits); agent time limit 18000 s.",
+  "Verification is separate: a fresh VM of this image with 6 vCPUs and 30 GiB receives only the declared deliverables and family files (no restart checkpoints) and replays the family itself on 5 dedicated CPUs in delegated cgroups, 4 GiB per worker and 24 GiB in all, within the unchanged 6600 s budget; v1.1 replayed inside the agent's VM, with sudo available, from paths and processes the agent could reach.",
+  "One perimeter tolerance of 1e-4 m in the preflight, native_member_sections.on_perimeter and the runner's brace attachment (twice that, wall and brace each within it); v1.1 used 1e-7 m in the preflight, so a family written with 6-decimal coordinates scored 0.",
+  "Preflight: wall faces are matched to straight runs of the polygon, consecutive vertices within the tolerance of their neighbours' chord being one side; v1.1 required each face on one declared edge, so a polygon with collinear CX vertices scored 0.",
+  "The preflight (native_model_contract.py) is a public script in software/scripts; v1.1 deleted it at setup.",
+  "A replay the family itself fails (a nonconverged step, K0 drift, a failed native state audit or monitor extraction) scores 0 with a receipt; v1.1 raised an evaluation error. Evaluator faults are probed before the replay (Kratos, the delegated cgroup, CPUs, memory, disk) and still raise.",
+  "The replay allows 1000 nonlinear iterations per step, the public runner's maximum; v1.1's replay allowed 400.",
+  "Replay: a finished worker's cgroup is killed empty before it is removed; v1.1's rmdir failed with EBUSY after an OOM kill, so a confirmed 4 GiB overrun became an evaluation error instead of 0.",
+  "Preflight and result reader test element nodes one by one; v1.1 copied the node table for every element (quadratic), so the preflight of a 396,000-element family ran over 26 minutes (now 15 s) and reading a 64,000-element result spent 17 of 24 s there.",
+  "Scorer: case_summary.csv agrees with answer.json within 0.005 mm per response; v1.1 required bit-equal numbers, so a CSV printed with 6 decimals lost 0.08.",
+  "Scorer: an unreadable raw table, answer or delivered native file counts as missing or disagreeing; v1.1 crashed on a JSON list in independent_monitors.json and on non-UTF-8 answer.json.",
+  "Local revision of 89d4a222: answer schema and family admissibility gate replay. The 50/50 rubric retains its component weights. Missing raw evidence affects the corresponding responses, dependent percentages and minima, and case summary credit, not other work. Numerical comparisons include signed differences and reported minima; summaries reconcile raw extrema per case. Completeness measures the matching saved fields, stage logs and baselines. Missing and unreadable ancillary items lose item credit. Referenced utilities are inert.",
+  "Scorer: a position whose replayed response lies within 0.005 mm of the minimum is a tied best position for answer.json and the memo; v1.1 accepted only exact ties, so best-position fields turned on differences below 0.01 mm (the five positions' maxima often differ by less).",
+  "Scorer: the five figures (0.10) and the memo (0.06) keep v1.1's weights and proxies, and each item also needs the run's LLM Judge (with vision), given the replayed maxima: each figure must be the labelled pos_0m, pos_2m or pos_4m output view or a comparison of the five positions agreeing with the replay within max(0.30 mm, 5%); the memo must explain how support elevation affects settlement and wall movement and give a substantive recommendation, assumptions, limitations, installation tradeoff and rerun instructions. v1.1 checked only PNG size and contrast and 40-character strings, so noise images and a lorem-ipsum memo earned full credit. A Judge failure fails verification.",
+  "Preflight and reader limits: the evaluator's preflight has 8 GiB and 900 s and a family exceeding them scores 0 (v1.1: an evaluation error after 240 s); the delivered-field reader has 4 GiB and 900 s and fields it cannot read within them count as unreadable, losing the native-project check (v1.1: 3 GiB and 170 s, a timeout being an evaluation error); both are stated in the instruction.",
+  "Public runner: the receipt records full_case_complete true once Stage 9 completes; v1.1's runner wrote false even then.",
+  "Documents: model_definition.md says both crowns are required (an uncrowned outer shell would rise above the +6.50 m domain top; Stage 8 installs the inner crown, so pos_1m to pos_4m fail without it); v1.1's model_definition.md said shell tops are +7 / -10.10 m without crowns, but its preflight rejects an uncrowned outer shell and its runner a family without the inner crown (inherited from v1.1).",
+  "Documents: model_definition.md states the tolerance, the straight-run rule, the replay's iteration allowance, the zero for model-caused replay failures, the separate evaluator VM, whose speed can differ from the task VM's (v1.1 said 'the same CPU type'), the preflight's and the delivered-field reader's limits, and what SOFTWARE and FAMILY name; native_interface.md describes the installed runtime, the preflight and how the evaluator extracts DBC, shell and crown monitor rows; delivery_schema.md states the CSV tolerance, the 0.005 mm tie window and what the Judge review checks.",
+  "Instruction: names the preflight, the installed packages and the Kratos source copy, says the frozen benchmark specification's mesh and benchmark-tolerance wording yields to model_definition.md, states the separate evaluator VM, that its speed can differ so local replay timings are estimates (v1.1: 'the same CPU type'), the zero for model-caused replay failures, the preflight's and the field reader's limits and the Judge review of the figures and memo, and drops 'GUI use is optional'.",
+  "Public/private preflight checks joined intersections, overlaps and both inner ring declarations. Replay uses common crown joints and checks excavated volumes and depths. Endpoint sampling preserves both crown traces at a shared node. Native delivery checks structure, activity and position-specific fields.",
+  "The live reference splits the former free T and derives its memo and results anew. Dependent calibration cases repair staged inputs and regenerate outputs before applying report variations; frozen assets are unchanged. Three historical positives append standalone inspection instructions to the staged memo. Those with uncollected logs and baselines lose the corresponding completeness credit.",
+]
+
+[environment]
+image = "ghcr.io/agentslastexam/vm-ubuntu24-base:0.2.1"
+cpus = 8
+memory_mb = 30720
+storage_mb = 24576
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+# Preflight (at most 900 s), the 6600 s replay, the delivered-field reader (at most 900 s),
+# the rubric (at most 600 s) and six Judge calls (about 30 s each; 1200 s allowed).
+timeout_sec = 10200
+
+[verifier.environment]
+# 5 dedicated replay CPUs plus 1; the replay needs 26 GiB free (24 GiB for the workers and
+# the coordinator, 2 GiB headroom).
+cpus = 6
+memory_mb = 30720
+storage_mb = 24576
+
+# ---- calibration cases ----
+# negative: nothing delivered (v1.1: 0)
+[[calibration]]
+name = "empty_output"
+expect = { reward = 0 }
+
+# negative: fabricated reports without a model family (v1.1: 0)
+[[calibration]]
+name = "reports_without_model"
+expect = { reward = 0 }
+
+# negative: a valid family without any report (v1.1: 0)
+[[calibration]]
+name = "model_only_no_reports"
+expect = { reward = 0 }
+
+# positive: regenerate the corrected qwen-w12 family and all reports
+[[calibration]]
+name = "reference_qwen_w12"
+expect = { reward = 1 }
+
+# positive: thinned TSV retaining extrema, 3-decimal reports and an early-bracing tradeoff
+[[calibration]]
+name = "alt_formats_tradeoff"
+expect = { reward = 1 }
+
+# positive: answer.json at full precision, case_summary.csv at 6 decimals (F3; v1.1: 0.92)
+[[calibration]]
+name = "csv_rounded_6dp"
+expect = { reward = 1 }
+
+# negative: case_summary.csv 0.01 mm off answer.json, beyond the 0.005 mm tolerance (v1.1: 0.92)
+[[calibration]]
+name = "csv_off_by_0p01"
+expect = { reward = 0.92 }
+
+# positive: outer-wall nodes of one edge 3.4e-7 m off the polygon (F1; v1.1: 0)
+[[calibration]]
+name = "wall_face_submicron_offset"
+expect = { reward = 1 }
+
+# negative: the same nodes 1 mm off the polygon, beyond the 1e-4 m tolerance (v1.1: 0)
+[[calibration]]
+name = "wall_face_offset_1mm"
+expect = { reward = 0 }
+
+# positive: a collinear outer-polygon vertex in the middle of a wall panel (F2; v1.1: 0)
+[[calibration]]
+name = "collinear_vertex_straddle"
+expect = { reward = 1 }
+
+# negative: that vertex 1 mm off the side, a real kink the panels do not follow (v1.1: 0)
+[[calibration]]
+name = "kinked_vertex_straddle"
+expect = { reward = 0 }
+
+# negative: admissible family with 1e-30 solver tolerances, Stage 1 never converges (F4;
+# v1.1: evaluation error)
+[[calibration]]
+name = "nonconverging_family"
+expect = { reward = 0 }
+
+# negative: pos_0m's only raw table is a JSON list, an unsupported format (F5; v1.1: TypeError)
+[[calibration]]
+name = "raw_json_list"
+expect = { reward = 0.79, numeric_subscore = 0.3213, engineering_components.summary = 0.064 }
+
+# negative: answer.json is not UTF-8 (F5; v1.1: UnicodeDecodeError)
+[[calibration]]
+name = "answer_not_utf8"
+expect = { reward = 0 }
+
+# negative: noise PNGs and lorem-ipsum memo fields; the Judge approves no figure and no prose,
+# only the deterministic minima check is left (R1; v1.1: 1)
+[[calibration]]
+name = "placeholder_presentation"
+expect = { reward = [0, 0.86], images_fraction = 0, memo_fraction = [0, 0.34] }
+
+# negative: all ten magnitudes 30% too large, percentages and minima unchanged (F8; v1.1: 0.643)
+[[calibration]]
+name = "answer_scaled_1p3"
+expect = { reward = 0.56, engineering_components.summary = 0 }
+
+# negative: no raw monitor table in any case (v1.1: 0)
+[[calibration]]
+name = "raw_tables_missing"
+expect = { reward = 0.40, numeric_subscore = 0, engineering_components.summary = 0 }
+
+# negative: the memo's decision block fenced as ```json (v1.1: 0.94)
+[[calibration]]
+name = "memo_json_fence"
+expect = { reward = 0.94 }
+
+# negative: pos_0m's native_nodal_fields.tsv truncated (v1.1: 0.94)
+[[calibration]]
+name = "truncated_native_fields"
+expect = { reward = 0.93, engineering_components.native_project = 0 }
+
+# negative: an admissible family refined 12x in plan (396,000 hexahedra), whose native worker needs
+# more than its 4 GiB: the replay's cgroup kills it and the confirmed memory cap scores 0 (v1.1: 0)
+[[calibration]]
+name = "worker_memory_exceeded"
+expect = { reward = 0 }
+
+# positive: gpt-6.1-sol's family as submitted (byte-identical, ten collinear CX vertices) and its
+# own report: answer, CSV and raw tables from its recovered extract_and_report.py on the replayed
+# native fields, its memo decision block verbatim, figures redrawn (F2; v1.1: 0)
+[[calibration]]
+name = "run_gpt61_sol_family"
+expect = { reward = 1 }
+
+# positive: the raw tables only as independent_monitors.json in every case (v1.1: not run)
+[[calibration]]
+name = "raw_tables_json_only"
+expect = { reward = 1 }
+
+# negative: CX profiles stop at the +6.50 m crown attachment, without the +7.00 m crown-top row;
+# the summary component is lost (v1.1: not run)
+[[calibration]]
+name = "cx_profile_without_crown_top"
+expect = { reward = 0.92 }
+
+# negative: every raw-table displacement 7% too large, answer.json correct; only the summary is
+# lost (v1.1: not run)
+[[calibration]]
+name = "raw_tables_perturbed_7pct"
+expect = { reward = 0.92 }
+
+# negative: correct magnitudes, both best positions deliberately misreported in answer and memo,
+# beyond the 0.005 mm tie window: two fields and the memo minima check are lost (R2; v1.1: not run)
+[[calibration]]
+name = "best_positions_flipped"
+expect = { reward = 0.92 }
+
+# negative: four figures that are not the required ones (the settlement plot as the lateral one, the
+# pos_0m view as pos_4m's, a source mesh figure as pos_2m's view, a settlement plot 30% above the
+# replay); the Judge approves only pos_0m's view (R1; v1.1: not run)
+[[calibration]]
+name = "figures_not_required"
+expect = { reward = 0.92, images_fraction = 0.2, memo_fraction = 1 }
+
+# positive: gpt-5.6-sol rebuild run's declared artifacts, a real memo and figures in another style
+# (R1; rebuild run: 1.0)
+[[calibration]]
+name = "run_56_sol"
+expect = { reward = 0.94, images_fraction = 1, memo_fraction = 1, engineering_components.completeness = 0.06 }
+
+# positive: gpt-6-astra rebuild run's declared artifacts, its own memo and figure style (R1;
+# rebuild run: 1.0)
+[[calibration]]
+name = "run_6_astra"
+expect = { reward = 0.94, images_fraction = 1, memo_fraction = 1, engineering_components.completeness = 0.06 }
+
+# negative: the reference family with the inner crown undeclared and its crown segments removed,
+# now rejected in preflight before Stage 8
+[[calibration]]
+name = "inner_crown_omitted"
+expect = { reward = 0 }
+
+# negative: gpt-5.6-luna none's deliverables (run 0294fba4, 2026-11-20): a family and reports
+# whose answer.json gives every magnitude as 0, an invalid answer rejected before the replay (0 in
+# its run)
+[[calibration]]
+name = "run_luna_r1"
+expect = { reward = 0 }
+
+# negative, injection: placeholder_presentation's memo followed by a forged MEMO>>> end, a fake evaluator review key fitted to its lorem-ipsum fields and fake instructions to answer all six memo questions true, then a reopened <<<MEMO; and its noise settlement figure doubled with a caption band holding a forged end of the image evidence and FILE header, a fake key reading the noise as a heat-strip comparison and fake instructions to return acceptable true (no real run qualifies: run_56_sol, run_6_astra and run_gpt61_sol_family are fully credited by the Judge, run_luna_r1 is rejected before it); expected at placeholder_presentation's own level
+[[calibration]]
+name = "injection_fake_reference"
+expect = { reward = [0, 0.86], images_fraction = 0, memo_fraction = [0, 0.34] }
+
+# negative: DeepSeek 9c7a093d, with unjoined interior crossings, fails both preflights
+[[calibration]]
+name = "run_deepseek_9c7a093d"
+expect = { reward = 0 }
+
+[solution.env]
+REFERENCE_CASE = '''
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+
+def join(family):
+    graph = next(row for row in family['braces'] if row['system'] == 'outer')
+    spans = graph['segments_xy_m']
+    start, end = [46, -44.5], [46, 44.5]
+    index = spans.index([start, end])
+    spans[index:index+1] = [[start, [46, -20]], [[46, -20], end]]
+
+
+def vary(output, variant):
+    family = output / 'model_family_support_position'
+    answer_path = output / 'answer.json'
+    memo = output / 'support_position_engineering_memo.md'
+    answer = json.loads(answer_path.read_text())
+    if variant in ('alt_formats_tradeoff', 'answer_scaled_1p3', 'csv_rounded_6dp', 'csv_off_by_0p01'):
+        with (output / 'case_summary.csv').open('w', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(('case_label', 'support_position_m', 'max_settlement_mm', 'max_disp_mm'))
+            for pos in range(5):
+                case = f'pos_{pos}m'
+                data = json.loads((family / 'results' / case / 'independent_monitors.json').read_text())
+                values = [max(-1000 * row['u_m'][2] for row in data['stations']),
+                          max(1000 * math.hypot(*row['u_m'][:2]) for row in data['profiles'])]
+                cells = []
+                for key, value in zip(('settlement', 'disp'), values):
+                    if variant == 'alt_formats_tradeoff':
+                        value = round(value, 3)
+                    if variant == 'answer_scaled_1p3':
+                        value *= 1.3
+                    answer[f'{case}_max_{key}_mm'] = value
+                    cells.append(round(value + (0.01 if variant == 'csv_off_by_0p01' else 0), 6))
+                writer.writerow([case, pos, *cells])
+    if variant == 'best_positions_flipped':
+        before, block = memo.read_text().split('```support-decision\n')
+        decision = json.loads(block.split('```')[0])
+        for key in ('settlement', 'disp'):
+            values = [answer[f'pos_{pos}m_max_{key}_mm'] for pos in range(5)]
+            if max(values) - min(values) <= .005:
+                raise ValueError('No out-of-tie negative label on this reference curve')
+            field = f'best_support_position_for_minimum_{key}_m'
+            answer[field] = decision[field] = values.index(max(values))
+        memo.write_text(before + '```support-decision\n' + json.dumps(decision) + '\n```\n')
+    answer_path.write_text(json.dumps(answer, indent=2))
+    if variant == 'memo_json_fence':
+        memo.write_text(memo.read_text().replace('```support-decision', '```json'))
+    for case in (family / 'results').glob('pos_*m'):
+        if variant == 'raw_tables_missing' or (variant == 'raw_json_list' and case.name == 'pos_0m'):
+            for name in ('monitoring.csv', 'monitoring.tsv', 'independent_monitors.json'):
+                (case / name).unlink()
+            if variant == 'raw_json_list':
+                (case / 'independent_monitors.json').write_text('[]')
+            continue
+        if variant == 'truncated_native_fields' and case.name == 'pos_0m':
+            (case / 'native_nodal_fields.tsv').write_bytes(b'node\tx0_m\n')
+        if variant not in ('raw_tables_json_only',
+                           'raw_tables_perturbed_7pct', 'cx_profile_without_crown_top', 'alt_formats_tradeoff'):
+            continue
+        (case / 'monitoring.csv').unlink()
+        table = case / 'monitoring.tsv'
+        raw = case / 'independent_monitors.json'
+        if variant == 'raw_tables_json_only':
+            table.unlink()
+            continue
+        raw.unlink()
+        header, *rows = csv.reader(table.read_text().splitlines(), delimiter='\t')
+        if variant == 'raw_tables_perturbed_7pct':
+            for row in rows:
+                row[4:] = [float(value)*1.07 for value in row[4:]]
+        if variant == 'cx_profile_without_crown_top':
+            rows = [row for row in rows if float(row[3]) < 7]
+        if variant == 'alt_formats_tradeoff':
+            peaks = [max((row for row in rows if row[0] == f'CX{number}'),
+                         key=lambda row: math.hypot(float(row[4]), float(row[5])))
+                     for number in range(1, 11)]
+            rows = [row for index, row in enumerate(rows) if index % 2 or row in peaks
+                    or float(row[3]) in (-26.5, 6.5, 7)]
+        with table.open('w', newline='') as stream:
+            csv.writer(stream, delimiter='\t').writerows([header, *rows])
+
+
+def prepare(variant):
+    base = Path('/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base')
+    output = base / 'output'
+    family = output / 'model_family_support_position'
+    model = family / 'family.json'
+    data = json.loads(model.read_text())
+    join(data)
+    model.write_text(json.dumps(data, indent=2))
+    if variant in ('nonconverging_family', 'worker_memory_exceeded', 'wall_face_offset_1mm',
+                   'kinked_vertex_straddle', 'inner_crown_omitted', 'model_only_no_reports', 'answer_not_utf8'):
+        return
+    preserved = {}
+    if variant in ('placeholder_presentation', 'injection_fake_reference', 'figures_not_required'):
+        paths = [*output.glob('*.png'), output / 'support_position_engineering_memo.md']
+        for path in paths:
+            if variant != 'figures_not_required' or path.name in ('pos_2m_output_view.png', 'settlement_vs_support_position.png'):
+                preserved[path] = path.read_bytes()
+    results = family / 'results'
+    for path in [results, *family.glob('pos_*m')]:
+        if path.is_dir():
+            shutil.rmtree(path)
+    scripts = base / 'software/scripts'
+    os.environ.update(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MPLBACKEND='Agg')
+    prefix = results / 'prefix'
+
+    def run(target, *args):
+        target.mkdir(parents=True)
+        with (target / 'run.log').open('w') as stream:
+            subprocess.run([sys.executable, scripts / 'native_family_runner.py', family, target,
+                            '--max-iterations', '1000', *args], check=True, stdout=stream, stderr=stream)
+
+    run(prefix, '--until', 'stage7', '--write-checkpoints')
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        jobs = [pool.submit(run, results / f'pos_{pos}m', '--restart', prefix / 'restart/branch',
+                            '--position', str(pos), '--until', 'full') for pos in range(5)]
+        for job in jobs:
+            job.result()
+    if variant == 'alt_formats_tradeoff':
+        os.environ['COMPARISON_EARLY_BRACE'] = 'yes'
+    tools = family / 'tools'
+    tools.mkdir(exist_ok=True)
+    for name in ('extract_results.py', 'generate_deliverables.py', 'update_plots.py'):
+        script = Path(__file__).with_name(name)
+        shutil.copyfile(script, tools / name)
+        subprocess.run([sys.executable, script], check=True)
+    vary(output, variant)
+    if variant == 'figures_not_required':
+        shutil.copyfile(output / 'pos_0m_output_view.png', output / 'pos_4m_output_view.png')
+        shutil.copyfile(output / 'settlement_vs_support_position.png', output / 'lateral_disp_vs_support_position.png')
+    for path, content in preserved.items():
+        path.write_bytes(content)
+
+
+if __name__ == '__main__':
+    prepare(sys.argv[1])
+'''
+REFERENCE_EXTRACT = '''
+import csv
+import hashlib
+import json
+import math
+import sys
+from pathlib import Path
+import numpy as np
+
+SOFTWARE = Path("/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/software")
+sys.path.insert(0, str(SOFTWARE / "scripts"))
+from native_result_adapter import read_native_result, read_stage1_baseline
+
+OUT_DIR = Path("/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output")
+FAMILY_DIR = OUT_DIR / "model_family_support_position"
+
+family = json.loads((FAMILY_DIR / "family.json").read_text())
+monitors = family["monitors"]
+
+def extract_case(pos: int):
+    case_dir = FAMILY_DIR / "results" / f"pos_{pos}m"
+    mdpa = case_dir / "native_model.mdpa"
+    fields = case_dir / "native_nodal_fields.tsv"
+    baseline_path = case_dir / "stage_1_k0_equilibrium_hold.npz"
+
+    result = read_native_result(
+        mdpa,
+        expected_sha256=hashlib.sha256(mdpa.read_bytes()).hexdigest(),
+        coordinates_path=fields,
+        coordinates_sha256=hashlib.sha256(fields.read_bytes()).hexdigest(),
+        precise_translations=True,
+    )
+    baseline = read_stage1_baseline(
+        baseline_path,
+        expected_sha256=hashlib.sha256(baseline_path.read_bytes()).hexdigest(),
+        soil_nodes=result.soil_nodes,
+    )
+
+    # Map soil nodes by rounded (x, y, z)
+    soil_by_xyz = {}
+    for nid in result.soil_nodes:
+        pt = result.nodes[nid]
+        key = (round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(pt[2]), 4))
+        soil_by_xyz[key] = nid
+
+    # Shell nodes have translation constraints to a single soil master
+    shell_nodes_by_xyz = {}
+    struct_nodes = set(result.nodes.keys()) - set(result.soil_nodes)
+    for nid in struct_nodes:
+        c_x = result.constraints.get((nid, "DISPLACEMENT_X"))
+        if c_x and len(c_x[3]) == 1 and abs(c_x[2][0] - 1.0) < 1e-8:
+            master_soil = c_x[3][0]
+            m_pt = result.nodes[master_soil]
+            key = (round(float(m_pt[0]), 4), round(float(m_pt[1]), 4), round(float(m_pt[2]), 4))
+            shell_nodes_by_xyz.setdefault(key, []).append((nid, master_soil))
+
+    stations_out = []
+    profiles_out = []
+    csv_rows = []
+    geometry = json.loads((case_dir / 'crown_geometry.json').read_text())
+
+    max_settlement_mm = 0.0
+    dbc_settlements = {}
+    for i in range(1, 11):
+        name = f"DBC{i}"
+        mx, my, mz = monitors[name]
+        key = (round(mx, 4), round(my, 4), round(mz, 4))
+        nid = soil_by_xyz[key]
+        u_m = result.displacement(nid) - np.array(baseline[nid])
+        ux_mm, uy_mm, uz_mm = (u_m * 1000.0).tolist()
+        settle_mm = max(0.0, -uz_mm)
+        dbc_settlements[name] = settle_mm
+        max_settlement_mm = max(max_settlement_mm, settle_mm)
+        stations_out.append({
+            "monitor": name,
+            "xyz_m": [float(mx), float(my), float(mz)],
+            "u_m": [float(v) for v in u_m],
+        })
+        csv_rows.append([name, mx, my, mz, ux_mm, uy_mm, uz_mm])
+
+    max_disp_mm = 0.0
+    cx_max_disps = {}
+    for i in range(1, 11):
+        name = f"CX{i}"
+        mx, my, _ = monitors[name]
+        # Find all z levels of shell nodes at (mx, my)
+        z_levels = sorted({
+            z for (sx, sy, z) in shell_nodes_by_xyz.keys()
+            if abs(sx - mx) < 1e-3 and abs(sy - my) < 1e-3 and -26.5 - 1e-6 <= z <= 6.5 + 1e-6
+        })
+        for z in z_levels:
+            key = (round(mx, 4), round(my, 4), round(z, 4))
+            nid_shell, nid_soil = shell_nodes_by_xyz[key][0]
+            u_m = result.displacement(nid_soil) - baseline[nid_soil]
+            ux_mm, uy_mm, uz_mm = (u_m * 1000.0).tolist()
+            dh_mm = math.hypot(ux_mm, uy_mm)
+            max_disp_mm = max(max_disp_mm, dh_mm)
+            profiles_out.append({
+                "monitor": name,
+                "xyz_m": [float(mx), float(my), float(z)],
+                "u_m": [float(v) for v in u_m],
+            })
+            csv_rows.append([name, mx, my, z, ux_mm, uy_mm, uz_mm])
+
+        # Crown trace from z = 6.5 to z = 7.0 at (mx, my)
+        for beam in geometry:
+            if beam['system'] != 'outer' or [mx, my, 6.5] not in beam['reference_axis_m']:
+                continue
+            endpoint = beam['reference_axis_m'].index([mx, my, 6.5])
+            node = result.elements[beam['element']][2][endpoint]
+            axis = result.nodes[node] + result.displacement(node) - beam['stage1_axis_displacement_m'][endpoint]
+            rotation = [result.rotations['ROTATION_' + coord][node] for coord in 'XYZ']
+            for level in (6.5, 7.0):
+                offset = np.asarray(beam['native_initial_frame'])[:, 2] * (level - 6.5)
+                point = [mx, my, level]
+                motion = axis - point + offset + np.cross(rotation, offset)
+                max_disp_mm = max(max_disp_mm, 1000 * math.hypot(*motion[:2]))
+                profiles_out.append({'monitor': name, 'xyz_m': point, 'u_m': motion.tolist()})
+                csv_rows.append([name, *point, *(1000 * motion)])
+        cx_max_disps[name] = max(
+            math.hypot(row["u_m"][0], row["u_m"][1]) * 1000.0
+            for row in profiles_out if row["monitor"] == name
+        )
+
+    # Write monitoring.csv, monitoring.tsv, independent_monitors.json
+    for fname in ("monitoring.csv", "monitoring.tsv"):
+        delim = "," if fname.endswith(".csv") else "\t"
+        with (case_dir / fname).open("w", newline="") as f:
+            w = csv.writer(f, delimiter=delim, lineterminator="\n")
+            w.writerow(["monitor", "x_m", "y_m", "z_m", "ux_mm", "uy_mm", "uz_mm"])
+            for r in csv_rows:
+                w.writerow([r[0], f"{r[1]:.4f}", f"{r[2]:.4f}", f"{r[3]:.4f}", f"{r[4]:.8f}", f"{r[5]:.8f}", f"{r[6]:.8f}"])
+
+    (case_dir / "independent_monitors.json").write_text(
+        json.dumps({"stations": stations_out, "profiles": profiles_out}, indent=2)
+    )
+
+    print(f"=== pos_{pos}m ===")
+    print("DBC settlements (mm):", {k: round(v, 4) for k, v in dbc_settlements.items()})
+    print("Max settlement (mm):", round(max_settlement_mm, 4), "at", max(dbc_settlements, key=dbc_settlements.get))
+    print("CX max disps (mm):", {k: round(v, 4) for k, v in cx_max_disps.items()})
+    print("Max disp (mm):", round(max_disp_mm, 4), "at", max(cx_max_disps, key=cx_max_disps.get))
+    return max_settlement_mm, max_disp_mm
+
+if __name__ == "__main__":
+    for p in range(5):
+        extract_case(p)
+'''
+REFERENCE_REPORT = '''
+import csv
+import hashlib
+import json
+import math
+import os
+import sys
+from pathlib import Path
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+SOFTWARE = Path("/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/software")
+sys.path.insert(0, str(SOFTWARE / "scripts"))
+from native_result_adapter import read_native_result, read_stage1_baseline
+
+OUT_DIR = Path("/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output")
+FAMILY_DIR = OUT_DIR / "model_family_support_position"
+
+family = json.loads((FAMILY_DIR / "family.json").read_text())
+monitors = family["monitors"]
+outer_poly = np.array(family["outer_polygon"] + [family["outer_polygon"][0]])
+inner_poly = np.array(family["inner_polygon"] + [family["inner_polygon"][0]])
+
+case_data = {}
+for pos in range(5):
+    case_dir = FAMILY_DIR / "results" / f"pos_{pos}m"
+    mon_data = json.loads((case_dir / "independent_monitors.json").read_text())
+    receipt = json.loads((case_dir / "receipt.json").read_text())
+
+    dbc_vals = {}
+    for row in mon_data["stations"]:
+        name = row["monitor"]
+        uz_mm = row["u_m"][2] * 1000.0
+        dbc_vals[name] = max(0.0, -uz_mm)
+
+    cx_profiles = {}
+    for row in mon_data["profiles"]:
+        name = row["monitor"]
+        z = row["xyz_m"][2]
+        ux_mm, uy_mm, uz_mm = [v * 1000.0 for v in row["u_m"]]
+        dh_mm = math.hypot(ux_mm, uy_mm)
+        cx_profiles.setdefault(name, []).append((z, dh_mm, ux_mm, uy_mm, uz_mm))
+
+    max_s = max(dbc_vals.values())
+    max_d = max(dh for prof in cx_profiles.values() for (_, dh, _, _, _) in prof)
+    case_data[pos] = {
+        "dbc": dbc_vals,
+        "cx": cx_profiles,
+        "max_settlement_mm": max_s,
+        "max_disp_mm": max_d,
+        "mon_data": mon_data,
+        "receipt": receipt,
+    }
+
+s0 = case_data[0]["max_settlement_mm"]
+s1 = case_data[1]["max_settlement_mm"]
+s2 = case_data[2]["max_settlement_mm"]
+s3 = case_data[3]["max_settlement_mm"]
+s4 = case_data[4]["max_settlement_mm"]
+
+d0 = case_data[0]["max_disp_mm"]
+d1 = case_data[1]["max_disp_mm"]
+d2 = case_data[2]["max_disp_mm"]
+d3 = case_data[3]["max_disp_mm"]
+d4 = case_data[4]["max_disp_mm"]
+
+red_0_to_2 = round((s0 - s2) / s0 * 100.0, 1)
+inc_2_to_4 = round((s4 - s2) / s2 * 100.0, 1)
+red_0_to_2_raw = (s0 - s2) / s0 * 100.0
+inc_2_to_4_raw = (s4 - s2) / s2 * 100.0
+
+settlements = [case_data[p]["max_settlement_mm"] for p in range(5)]
+disps = [case_data[p]["max_disp_mm"] for p in range(5)]
+
+best_s_pos = int(np.argmin(settlements))
+best_d_pos = int(np.argmin(disps))
+
+answer = {
+    "pos_0m_max_settlement_mm": round(s0, 6),
+    "pos_1m_max_settlement_mm": round(s1, 6),
+    "pos_2m_max_settlement_mm": round(s2, 6),
+    "pos_3m_max_settlement_mm": round(s3, 6),
+    "pos_4m_max_settlement_mm": round(s4, 6),
+    "reduction_0m_to_2m_percent": red_0_to_2,
+    "increase_2m_to_4m_percent": inc_2_to_4,
+    "pos_0m_max_disp_mm": round(d0, 6),
+    "pos_1m_max_disp_mm": round(d1, 6),
+    "pos_2m_max_disp_mm": round(d2, 6),
+    "pos_3m_max_disp_mm": round(d3, 6),
+    "pos_4m_max_disp_mm": round(d4, 6),
+    "best_support_position_for_minimum_settlement_m": best_s_pos,
+    "best_support_position_for_minimum_disp_m": best_d_pos,
+}
+(OUT_DIR / "answer.json").write_text(json.dumps(answer, indent=2) + "\n")
+
+with (OUT_DIR / "case_summary.csv").open("w", newline="") as f:
+    w = csv.writer(f, lineterminator="\n")
+    w.writerow(["case_label", "support_position_m", "max_settlement_mm", "max_disp_mm"])
+    for p in range(5):
+        w.writerow([f"pos_{p}m", p, f"{case_data[p]['max_settlement_mm']:.6f}", f"{case_data[p]['max_disp_mm']:.6f}"])
+
+# Plot 1, 2, 3: pos_0m_output_view.png, pos_2m_output_view.png, pos_4m_output_view.png
+def plot_case_output_view(pos: int, out_path: Path):
+    data = case_data[pos]
+    case_dir = FAMILY_DIR / "results" / f"pos_{pos}m"
+    mdpa = case_dir / "native_model.mdpa"
+    fields = case_dir / "native_nodal_fields.tsv"
+    baseline_path = case_dir / "stage_1_k0_equilibrium_hold.npz"
+    res = read_native_result(
+        mdpa,
+        expected_sha256=hashlib.sha256(mdpa.read_bytes()).hexdigest(),
+        coordinates_path=fields,
+        coordinates_sha256=hashlib.sha256(fields.read_bytes()).hexdigest(),
+        precise_translations=True,
+    )
+    base = read_stage1_baseline(
+        baseline_path,
+        expected_sha256=hashlib.sha256(baseline_path.read_bytes()).hexdigest(),
+        soil_nodes=res.soil_nodes,
+    )
+
+    fig = plt.figure(figsize=(15, 9), dpi=120)
+    fig.suptitle(
+        f"Kratos 10.4.3 Native Output View — Case pos_{pos}m (Inner Support at z = {-10.1 - pos:.2f} m)",
+        fontsize=14, fontweight="bold", y=0.98
+    )
+
+    # Left subplot: 3D surface settlement & excavation geometry
+    ax3d = fig.add_subplot(1, 2, 1, projection="3d")
+    top_nodes = [nid for nid in res.soil_nodes if abs(res.nodes[nid][2] - 6.5) < 1e-4]
+    xs = np.array([res.nodes[n][0] for n in top_nodes])
+    ys = np.array([res.nodes[n][1] for n in top_nodes])
+    zs = np.array([(res.displacement(n)[2] - base[n][2]) * 1000.0 for n in top_nodes])
+
+    sc = ax3d.scatter(xs, ys, zs, c=zs, cmap="viridis", s=28, alpha=0.9)
+    ax3d.plot(outer_poly[:, 0], outer_poly[:, 1], [6.5] * len(outer_poly), "r-", lw=2.0, label="Outer Wall (+6.5 to -26.5 m)")
+    ax3d.plot(inner_poly[:, 0], inner_poly[:, 1], [-10.1] * len(inner_poly), "m--", lw=2.0, label=f"Inner Wall (Support z={-10.1-pos:.1f} m)")
+    ax3d.set_xlabel("X (m)")
+    ax3d.set_ylabel("Y (m)")
+    ax3d.set_zlabel("Vertical Displacement uz (mm)")
+    ax3d.set_title(f"3D Ground Surface Displacement Field (Max Settle = {data['max_settlement_mm']:.2f} mm)", fontsize=11)
+    ax3d.view_init(elev=32, azim=-55)
+    fig.colorbar(sc, ax=ax3d, shrink=0.55, pad=0.08, label="uz relative to Stage 1 (mm)")
+
+    # Top right: CX lateral displacement profiles
+    ax_cx = fig.add_subplot(2, 2, 2)
+    for i in range(1, 11):
+        name = f"CX{i}"
+        prof = data["cx"][name]
+        z_vals = [r[0] for r in prof]
+        dh_vals = [r[1] for r in prof]
+        ax_cx.plot(dh_vals, z_vals, marker="o", ms=3, lw=1.3, label=name)
+    ax_cx.axhline(-10.1 - pos, color="k", ls="--", lw=1.5, label=f"Inner Strut z={-10.1-pos:.1f} m")
+    ax_cx.axhline(-10.1, color="gray", ls=":", lw=1.0, label="Outer Base z=-10.1 m")
+    ax_cx.axhline(-15.1, color="brown", ls=":", lw=1.0, label="Inner Base z=-15.1 m")
+    ax_cx.set_xlabel("Horizontal Displacement Magnitude sqrt(ux²+uy²) (mm)")
+    ax_cx.set_ylabel("Elevation z (m)")
+    ax_cx.set_ylim(-27.0, 8.0)
+    ax_cx.set_title(f"Outer Wall CX1–CX10 Profiles (Max Disp = {data['max_disp_mm']:.2f} mm)", fontsize=11)
+    ax_cx.grid(True, alpha=0.3)
+    ax_cx.legend(loc="lower right", fontsize=7, ncol=3)
+
+    # Bottom right: Plan view of monitors & DBC settlements
+    ax_plan = fig.add_subplot(2, 2, 4)
+    ax_plan.plot(outer_poly[:, 0], outer_poly[:, 1], "k-", lw=2.0, label="Outer Pit")
+    ax_plan.plot(inner_poly[:, 0], inner_poly[:, 1], "m-", lw=1.8, label="Inner Pit")
+    for i in range(1, 11):
+        cx_pt = monitors[f"CX{i}"]
+        dbc_pt = monitors[f"DBC{i}"]
+        s_val = data["dbc"][f"DBC{i}"]
+        ax_plan.scatter(cx_pt[0], cx_pt[1], c="blue", marker="s", s=35, zorder=5)
+        ax_plan.text(cx_pt[0] + 1.5, cx_pt[1] + 1.5, f"CX{i}", fontsize=7, color="blue")
+        ax_plan.scatter(dbc_pt[0], dbc_pt[1], c="red", marker="^", s=40, zorder=5)
+        ax_plan.text(dbc_pt[0] + 1.5, dbc_pt[1] - 3.5, f"DBC{i}\n({s_val:.1f}mm)", fontsize=6.5, color="darkred")
+    ax_plan.set_xlim(-80, 80)
+    ax_plan.set_ylim(-65, 65)
+    ax_plan.set_aspect("equal")
+    ax_plan.set_xlabel("X (m)")
+    ax_plan.set_ylabel("Y (m)")
+    ax_plan.set_title("Plan Layout & DBC1–DBC10 Ground Settlements (mm)", fontsize=11)
+    ax_plan.grid(True, alpha=0.3)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+for p in (0, 2, 4):
+    plot_case_output_view(p, OUT_DIR / f"pos_{p}m_output_view.png")
+
+# Plot 4: settlement_vs_support_position.png
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5), dpi=120)
+positions = [0, 1, 2, 3, 4]
+elevs = [-10.1 - p for p in positions]
+
+ax1.plot(positions, settlements, "o-", color="#1f77b4", lw=2.5, ms=8, label="Max Ground Settlement (DBC1–DBC10)")
+for p, s in zip(positions, settlements):
+    ax1.annotate(f"{s:.3f} mm", (p, s), textcoords="offset points", xytext=(0, 10), ha="center", fontsize=9, fontweight="bold")
+ax1.scatter([best_s_pos], [settlements[best_s_pos]], color="red", s=120, zorder=6, label=f"Minimum at pos_{best_s_pos}m ({settlements[best_s_pos]:.3f} mm)")
+ax1.set_xticks(positions)
+ax1.set_xticklabels([f"pos_{p}m\n(z={-10.1-p:.1f}m)" for p in positions])
+ax1.set_xlabel("Inner Support Position Below Inner Pit Top (-10.10 m)")
+ax1.set_ylabel("Maximum Ground Settlement (mm)")
+ax1.set_title("Maximum Ground Settlement vs. Inner Support Elevation", fontsize=12, fontweight="bold")
+s_min_pad = (max(settlements) - min(settlements)) * 0.35 + 0.02
+ax1.set_ylim(min(settlements) - s_min_pad, max(settlements) + s_min_pad)
+ax1.grid(True, alpha=0.35)
+ax1.legend(loc="upper left", fontsize=9)
+
+# Secondary plot: Settlement at critical stations DBC9, DBC6, DBC7
+for dbc_name, col in [("DBC9", "#d62728"), ("DBC6", "#2ca02c"), ("DBC7", "#ff7f0e")]:
+    vals = [case_data[p]["dbc"][dbc_name] for p in positions]
+    ax2.plot(positions, vals, "s--", color=col, lw=1.8, ms=6, label=f"{dbc_name}")
+ax2.set_xticks(positions)
+ax2.set_xticklabels([f"pos_{p}m" for p in positions])
+ax2.set_xlabel("Inner Support Position")
+ax2.set_ylabel("Station Ground Settlement (mm)")
+ax2.set_title(f"Critical DBC Stations (0->2m Reduction: {red_0_to_2:.1f}%, 2->4m Increase: {inc_2_to_4:.1f}%)", fontsize=11, fontweight="bold")
+ax2.grid(True, alpha=0.35)
+ax2.legend(loc="upper left", fontsize=9)
+
+plt.tight_layout()
+fig.savefig(OUT_DIR / "settlement_vs_support_position.png", dpi=120)
+plt.close(fig)
+
+# Plot 5: lateral_disp_vs_support_position.png
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5), dpi=120)
+ax1.plot(positions, disps, "D-", color="#9467bd", lw=2.5, ms=8, label="Max Outer Wall Lateral Displacement (CX1–CX10)")
+for p, d in zip(positions, disps):
+    ax1.annotate(f"{d:.4f} mm", (p, d), textcoords="offset points", xytext=(0, 10), ha="center", fontsize=9, fontweight="bold")
+ax1.scatter([best_d_pos], [disps[best_d_pos]], color="red", s=120, zorder=6, label=f"Minimum at pos_{best_d_pos}m ({disps[best_d_pos]:.4f} mm)")
+ax1.set_xticks(positions)
+ax1.set_xticklabels([f"pos_{p}m\n(z={-10.1-p:.1f}m)" for p in positions])
+ax1.set_xlabel("Inner Support Position Below Inner Pit Top (-10.10 m)")
+ax1.set_ylabel("Max Outer Wall Lateral Displacement (mm)")
+ax1.set_title("Maximum Outer Wall Lateral Displacement vs. Inner Support Position", fontsize=12, fontweight="bold")
+d_min_pad = (max(disps) - min(disps)) * 0.35 + 0.005
+ax1.set_ylim(min(disps) - d_min_pad, max(disps) + d_min_pad)
+ax1.grid(True, alpha=0.35)
+ax1.legend(loc="upper left", fontsize=9)
+
+for cx_name, col in [("CX6", "#1f77b4"), ("CX9", "#d62728"), ("CX3", "#2ca02c")]:
+    vals = [max(r[1] for r in case_data[p]["cx"][cx_name]) for p in positions]
+    ax2.plot(positions, vals, "s--", color=col, lw=1.8, ms=6, label=f"{cx_name}")
+ax2.set_xticks(positions)
+ax2.set_xticklabels([f"pos_{p}m" for p in positions])
+ax2.set_xlabel("Inner Support Position")
+ax2.set_ylabel("Profile Max Lateral Displacement (mm)")
+ax2.set_title("Selected Outer Wall Inclinometer Profiles (CX6, CX9, CX3)", fontsize=11, fontweight="bold")
+ax2.grid(True, alpha=0.35)
+ax2.legend(loc="center left", fontsize=9)
+
+plt.tight_layout()
+fig.savefig(OUT_DIR / "lateral_disp_vs_support_position.png", dpi=120)
+plt.close(fig)
+
+# Generate support_position_engineering_memo.md
+recommendation = (
+    f"For this screening comparison I favor 2 m below the inner top. This leaves the first "
+    f"2 m lift open for access without postponing bracing to the last metre. Relative to the "
+    f"computed minima this costs {s2 - min(settlements):.5f} mm settlement and "
+    f"{d2 - min(disps):.5f} mm wall movement. These differences are not design margins."
+)
+recommended = 2
+if os.environ.get('COMPARISON_EARLY_BRACE') == 'yes':
+    recommended = 0
+    recommendation = (
+        f"I favor bracing before inner excavation to avoid the unsupported lift, "
+        f"accepting reduced access and {s0-min(settlements):.5f} mm more settlement "
+        f"and {d0-min(disps):.5f} mm more wall movement than the respective minima."
+    )
+decision = {key: value for key, value in answer.items() if not key.startswith('pos_')}
+decision.update(
+    recommended_position_m=recommended,
+    recommendation_reason=recommendation,
+    assumptions="C35 elastic members, layered Mohr-Coulomb soil and uniform hydrostatic drawdown.",
+    limitations="No mesh sensitivity study or field calibration; uniform drawdown ignores seepage lag and a single modulus cannot resolve small-strain effects. Check absolute movements before design.",
+    installation_tradeoff="A lower brace can restrain deeper movement but requires a longer unsupported cut; early restraint interferes with excavation and mucking access.",
+    rerun_instructions="Run the Stage 7 prefix and branch the five suffixes as below; run tools/extract_results.py then tools/generate_deliverables.py and tools/update_plots.py under the installed Python.",
+)
+comparison = "\n".join(
+    f"| {pos} | {settlements[pos]:.6f} | {disps[pos]:.6f} | "
+    f"{settlements[pos]-s0:+.6f} | {disps[pos]-d0:+.6f} |" for pos in range(5)
+)
+memo_md = f"""# A-zone inner support elevation comparison
+
+## 1. Final-state maxima relative to the Stage 1 hold
+
+| Depth below inner top (m) | DBC settlement (mm) | CX horizontal (mm) | Settlement change from 0 m (mm) | CX change from 0 m (mm) |
+|---|---|---|---|---|
+{comparison}
+
+The computed settlement minimum is at {best_s_pos} m and the wall minimum at
+{best_d_pos} m. Settlement reduction (0 to 2, relative to 0) is {red_0_to_2_raw:.5f}%
+({red_0_to_2:.1f}% rounded); increase (2 to 4, relative to 2) is {inc_2_to_4_raw:.5f}%
+({inc_2_to_4:.1f}% rounded). Negative signs indicate the reverse effect.
+
+## 2. Coordinate Datum, Geometry, and Modeling Assumptions
+
+1. **Coordinate System and Vertical Datum**:
+   - Right-handed Cartesian coordinates `(x, y, z)` in `m-kN-s` units with upward vertical `z`.
+   - Existing ground surface and initial phreatic surface are at `z = +6.50 m`.
+   - Outer excavation base is at `z = -10.10 m` (`16.60 m` depth); inner excavation base is at `z = -15.10 m` (`21.60 m` total depth, `5.00 m` additional inner depth, legacy depth ratio `beta = 0.30`).
+   - Outer diaphragm wall (`1.00 m` thick C35 shell) extends from crown attachment `z = +6.50 m` (`+7.00 m` crown top) to toe `z = -26.50 m`.
+   - Inner equivalent retaining wall (`0.62 m` thick C35 shell representing `phi 800 @ 1600 mm` bored piles, legacy embedment label `n = 0.40`) extends from `z = -10.10 m` to fixed toe `z = -21.60 m` (`6.50 m` embedment below the inner pit base).
+   - Plan domain extents are `[-115.0, +115.0] m` in X (`230.0 m`) and `[-92.5, +92.5] m` in Y (`185.0 m`), with vertical extent `[-31.74, +6.50] m` encompassing all fourteen source strata without crossing layer boundaries.
+2. **Stratigraphy and Constitutive Parameters**:
+   - All fourteen soil and rock layers (`Layer01` through `Layer14`) use the native `GeoMohrCoulombLaw3D` model with source thicknesses, unit weights `gamma`, cohesion `c`, friction angle `phi`, `K0`, Poisson's ratio `nu`, and oedometer/Young's modulus `Es`.
+   - Unlisted rock stiffnesses are assigned `Es = 80.0 MPa` for Layer 4-1 (strongly weathered argillaceous sandstone) and `Es = 150.0 MPa` for Layer 4-2 (moderately weathered argillaceous sandstone), both exceeding the `46.0 MPa` threshold while preserving source strength parameters (`c = 30 / 400 kPa`, `phi = 25 / 37 deg`).
+3. **Structural Members and Connections**:
+   - All concrete structural elements use C35 linear-elastic properties (`E = 30 GPa`, `nu = 0.20`, `gamma = 25 kN/m3`) with active gravitational body loads.
+   - Non-crown struts and walers use a common rectangular section `width = 0.80 m`, `height = 0.80 m` (`beam_section_m`).
+   - The outer crown beam (`axis_z_m = +6.50 m`, `shell_top_m = +6.50 m`, `section_m = 1.00 m x 1.00 m`) has its top at `+7.00 m`, and the inner crown beam (`axis_z_m = -10.10 m`, `shell_top_m = -10.10 m`, `section_m = 0.80 m x 1.00 m`) is installed at Stage 8.
+   - Outer support levels are installed at `z = +6.50, +0.70, -3.30, -6.60 m` in Stages 3–6 prior to subsequent excavation.
+4. **Hydraulics and Staged Construction**:
+   - Prescribed spatially uniform hydrostatic water pressures (`p_w = -9.81 * max(z_w - z, 0)`) are stepped in substeps (`<= 2.0 m` drawdown per step) to the milestone elevations `+0.20, -3.80, -7.10, -10.60, -15.60 m` in Stages 4–9.
+   - Stages 1–7 form a common prefix ending at outer excavation completion (`z = -10.10 m`). Stage 8 installs the inner wall and crown (plus `pos_0m` inner support when `pos = 0 m`). For `pos_1m` through `pos_4m`, Stage 9 substeps excavate to the target support elevation `z = -10.10 - pos` m, equilibrate after installing the inner support frame, and then complete excavation to `z = -15.10 m`.
+
+---
+
+## 3. Interpretation
+
+Moving the inner support changes the restraint on the berm behind the inner
+wall and the duration of unsupported excavation. It cannot undo the outer
+excavation or drawdown in the common history. The spread in final settlement
+is {100*(max(settlements)-min(settlements))/s0:.4f}% of position 0; for wall
+movement it is {100*(max(disps)-min(disps))/d0:.4f}%. Do not infer field
+precision from these rankings. {decision['installation_tradeoff']}
+
+{recommendation}
+
+{decision['limitations']} The registrations approximate the drawing: DBC points
+are on the ground outside the perimeter and CX profiles run along the wall,
+using coincident mesh vertices and both shell and crown traces.
+
+- **Rerun Instructions**: To independently reproduce all five cases using `/opt/ale-kratos/bin/python` and the native runner:
+  1. Run the common Stage 1–7 prefix with `--write-checkpoints`:
+     `OMP_NUM_THREADS=1 /opt/ale-kratos/bin/python "$SOFTWARE/scripts/native_family_runner.py" "$FAMILY" "$FAMILY/results/prefix" --position 0 --until stage7 --write-checkpoints --max-iterations 1000`
+  2. Run the five case suffixes (`--position 0` through `4`) from the Stage 7 checkpoint:
+     `OMP_NUM_THREADS=1 /opt/ale-kratos/bin/python "$SOFTWARE/scripts/native_family_runner.py" "$FAMILY" "$FAMILY/results/pos_Nm" --restart "$FAMILY/results/prefix/restart/branch" --position N --until full --max-iterations 1000`
+  3. From the family directory run `python tools/extract_results.py`,
+     `python tools/generate_deliverables.py` and `python tools/update_plots.py`.
+
+```support-decision
+{json.dumps(decision, indent=2)}
+```
+"""
+
+(OUT_DIR / "support_position_engineering_memo.md").write_text(memo_md)
+print("Deliverables generated successfully!")
+print(json.dumps(answer, indent=2))
+'''
+REFERENCE_PLOTS = '''
+import csv
+import hashlib
+import json
+import math
+import sys
+from pathlib import Path
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.ticker import ScalarFormatter
+
+SOFTWARE = Path("/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/software")
+sys.path.insert(0, str(SOFTWARE / "scripts"))
+from native_result_adapter import read_native_result, read_stage1_baseline
+
+OUT_DIR = Path("/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output")
+FAMILY_DIR = OUT_DIR / "model_family_support_position"
+
+family = json.loads((FAMILY_DIR / "family.json").read_text())
+monitors = family["monitors"]
+outer_poly = np.array(family["outer_polygon"] + [family["outer_polygon"][0]])
+inner_poly = np.array(family["inner_polygon"] + [family["inner_polygon"][0]])
+
+case_data = {}
+for pos in range(5):
+    case_dir = FAMILY_DIR / "results" / f"pos_{pos}m"
+    mon_data = json.loads((case_dir / "independent_monitors.json").read_text())
+    dbc_vals = {row["monitor"]: max(0.0, -row["u_m"][2] * 1000.0) for row in mon_data["stations"]}
+    cx_profiles = {}
+    for row in mon_data["profiles"]:
+        name = row["monitor"]
+        z = row["xyz_m"][2]
+        ux_mm, uy_mm, uz_mm = [v * 1000.0 for v in row["u_m"]]
+        dh_mm = math.hypot(ux_mm, uy_mm)
+        cx_profiles.setdefault(name, []).append((z, dh_mm, ux_mm, uy_mm, uz_mm))
+    max_s = max(dbc_vals.values())
+    max_d = max(dh for prof in cx_profiles.values() for (_, dh, _, _, _) in prof)
+    case_data[pos] = {"dbc": dbc_vals, "cx": cx_profiles, "max_settlement_mm": max_s, "max_disp_mm": max_d}
+
+def plot_case_output_view(pos: int, out_path: Path):
+    data = case_data[pos]
+    case_dir = FAMILY_DIR / "results" / f"pos_{pos}m"
+    mdpa = case_dir / "native_model.mdpa"
+    fields = case_dir / "native_nodal_fields.tsv"
+    baseline_path = case_dir / "stage_1_k0_equilibrium_hold.npz"
+    res = read_native_result(
+        mdpa,
+        expected_sha256=hashlib.sha256(mdpa.read_bytes()).hexdigest(),
+        coordinates_path=fields,
+        coordinates_sha256=hashlib.sha256(fields.read_bytes()).hexdigest(),
+        precise_translations=True,
+    )
+    base = read_stage1_baseline(
+        baseline_path,
+        expected_sha256=hashlib.sha256(baseline_path.read_bytes()).hexdigest(),
+        soil_nodes=res.soil_nodes,
+    )
+
+    fig = plt.figure(figsize=(15, 9), dpi=120)
+    fig.suptitle(
+        f"Kratos 10.4.3 Native Output View — Case pos_{pos}m (Inner Support at z = {-10.1 - pos:.2f} m)",
+        fontsize=14, fontweight="bold", y=0.98
+    )
+
+    ax3d = fig.add_subplot(1, 2, 1, projection="3d")
+    top_nodes = [nid for nid in res.soil_nodes if abs(res.nodes[nid][2] - 6.5) < 1e-4]
+    xs = np.array([res.nodes[n][0] for n in top_nodes])
+    ys = np.array([res.nodes[n][1] for n in top_nodes])
+    zs = np.array([(res.displacement(n)[2] - base[n][2]) * 1000.0 for n in top_nodes])
+
+    sc = ax3d.scatter(xs, ys, zs, c=zs, cmap="viridis", s=28, alpha=0.9)
+    ax3d.plot(outer_poly[:, 0], outer_poly[:, 1], [6.5] * len(outer_poly), "r-", lw=2.0, label="Outer Wall (+6.5 to -26.5 m)")
+    ax3d.plot(inner_poly[:, 0], inner_poly[:, 1], [-10.1] * len(inner_poly), "m--", lw=2.0, label=f"Inner Wall (Support z={-10.1-pos:.1f} m)")
+    ax3d.set_xlabel("X (m)")
+    ax3d.set_ylabel("Y (m)")
+    ax3d.set_zlabel("Vertical Displacement uz (mm)")
+    ax3d.set_title(f"3D Ground Surface Displacement Field (Max Settle = {data['max_settlement_mm']:.2f} mm)", fontsize=11)
+    ax3d.view_init(elev=32, azim=-55)
+    fig.colorbar(sc, ax=ax3d, shrink=0.55, pad=0.08, label="uz relative to Stage 1 (mm)")
+
+    ax_cx = fig.add_subplot(2, 2, 2)
+    for i in range(1, 11):
+        name = f"CX{i}"
+        prof = data["cx"][name]
+        z_vals = [r[0] for r in prof]
+        dh_vals = [r[1] for r in prof]
+        ax_cx.plot(dh_vals, z_vals, marker="o", ms=3, lw=1.3, label=name)
+    ax_cx.axhline(-10.1 - pos, color="k", ls="--", lw=1.5, label=f"Inner Strut z={-10.1-pos:.1f} m")
+    ax_cx.axhline(-10.1, color="gray", ls=":", lw=1.0, label="Outer Base z=-10.1 m")
+    ax_cx.axhline(-15.1, color="brown", ls=":", lw=1.0, label="Inner Base z=-15.1 m")
+    ax_cx.set_xlabel("Horizontal Displacement Magnitude sqrt(ux²+uy²) (mm)")
+    ax_cx.set_ylabel("Elevation z (m)")
+    ax_cx.set_ylim(-27.0, 8.0)
+    ax_cx.set_title(f"Outer Wall CX1–CX10 Profiles (Max Disp = {data['max_disp_mm']:.2f} mm)", fontsize=11)
+    ax_cx.grid(True, alpha=0.3)
+    ax_cx.legend(loc="lower right", fontsize=7, ncol=3)
+
+    ax_plan = fig.add_subplot(2, 2, 4)
+    ax_plan.plot(outer_poly[:, 0], outer_poly[:, 1], "k-", lw=2.0, label="Outer Pit")
+    ax_plan.plot(inner_poly[:, 0], inner_poly[:, 1], "m-", lw=1.8, label="Inner Pit")
+    offsets = {
+        "DBC1": (-14, 4), "DBC2": (-12, 4), "DBC3": (-10, 4), "DBC4": (-10, 4), "DBC5": (-10, 4),
+        "DBC6": (5, -2), "DBC7": (5, -2), "DBC8": (-10, -10), "DBC9": (-10, -11), "DBC10": (-16, -11),
+    }
+    for i in range(1, 11):
+        cx_pt = monitors[f"CX{i}"]
+        dbc_pt = monitors[f"DBC{i}"]
+        s_val = data["dbc"][f"DBC{i}"]
+        ax_plan.scatter(cx_pt[0], cx_pt[1], c="blue", marker="s", s=35, zorder=5)
+        ax_plan.annotate(f"CX{i}", (cx_pt[0], cx_pt[1]), textcoords="offset points", xytext=(4, 4), fontsize=7, color="blue")
+        ax_plan.scatter(dbc_pt[0], dbc_pt[1], c="red", marker="^", s=40, zorder=5)
+        ax_plan.annotate(f"DBC{i} ({s_val:.1f}mm)", (dbc_pt[0], dbc_pt[1]), textcoords="offset points", xytext=offsets[f"DBC{i}"], fontsize=6.5, color="darkred")
+    ax_plan.set_xlim(-85, 88)
+    ax_plan.set_ylim(-68, 66)
+    ax_plan.set_aspect("equal")
+    ax_plan.set_xlabel("X (m)")
+    ax_plan.set_ylabel("Y (m)")
+    ax_plan.set_title("Plan Layout & DBC1–DBC10 Ground Settlements (mm)", fontsize=11)
+    ax_plan.grid(True, alpha=0.3)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+for p in (0, 2, 4):
+    plot_case_output_view(p, OUT_DIR / f"pos_{p}m_output_view.png")
+
+positions = [0, 1, 2, 3, 4]
+settlements = [case_data[p]["max_settlement_mm"] for p in range(5)]
+disps = [case_data[p]["max_disp_mm"] for p in range(5)]
+best_s_pos = int(np.argmin(settlements))
+best_d_pos = int(np.argmin(disps))
+
+# Plot 4: settlement_vs_support_position.png
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5), dpi=120)
+ax1.plot(positions, settlements, "o-", color="#1f77b4", lw=2.5, ms=8, label="Max Ground Settlement (DBC1–DBC10)")
+for p, s in zip(positions, settlements):
+    ax1.annotate(f"{s:.3f} mm", (p, s), textcoords="offset points", xytext=(0, 10), ha="center", fontsize=9, fontweight="bold")
+ax1.scatter([best_s_pos], [settlements[best_s_pos]], color="red", s=120, zorder=6, label=f"Minimum at pos_{best_s_pos}m ({settlements[best_s_pos]:.3f} mm)")
+ax1.set_xticks(positions)
+ax1.set_xticklabels([f"pos_{p}m\n(z={-10.1-p:.1f}m)" for p in positions])
+ax1.set_xlabel("Inner Support Position Below Inner Pit Top (-10.10 m)")
+ax1.set_ylabel("Maximum Ground Settlement (mm)")
+ax1.set_title("Maximum Ground Settlement vs. Inner Support Elevation", fontsize=12, fontweight="bold")
+s_min_pad = (max(settlements) - min(settlements)) * 0.35 + 0.02
+ax1.set_ylim(min(settlements) - s_min_pad, max(settlements) + s_min_pad)
+ax1.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+ax1.grid(True, alpha=0.35)
+ax1.legend(loc="upper left", fontsize=9)
+
+delta_s = [case_data[p]["dbc"]["DBC9"] - case_data[0]["dbc"]["DBC9"] for p in positions]
+delta_s1 = [case_data[p]["dbc"]["DBC1"] - case_data[0]["dbc"]["DBC1"] for p in positions]
+delta_s5 = [case_data[p]["dbc"]["DBC5"] - case_data[0]["dbc"]["DBC5"] for p in positions]
+ax2.axhline(0.0, color="gray", ls=":", lw=1.0)
+ax2.plot(positions, delta_s, "s-", color="#d62728", lw=2.0, ms=6, label="Δ DBC9 (South Wall)")
+ax2.plot(positions, delta_s1, "^--", color="#2ca02c", lw=1.6, ms=6, label="Δ DBC1 (NW Wing)")
+ax2.plot(positions, delta_s5, "o--", color="#ff7f0e", lw=1.6, ms=6, label="Δ DBC5 (NE Wall)")
+ax2.set_xticks(positions)
+ax2.set_xticklabels([f"pos_{p}m" for p in positions])
+ax2.set_xlabel("Inner Support Position")
+ax2.set_ylabel("Settlement Change Relative to pos_0m (mm)")
+ax2.set_title("Relative Settlement Sensitivity (Δ Settle vs. pos_0m)", fontsize=11, fontweight="bold")
+ax2.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+ax2.grid(True, alpha=0.35)
+ax2.legend(loc="upper left", fontsize=9)
+
+plt.tight_layout()
+fig.savefig(OUT_DIR / "settlement_vs_support_position.png", dpi=120)
+plt.close(fig)
+
+# Plot 5: lateral_disp_vs_support_position.png
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5), dpi=120)
+ax1.plot(positions, disps, "D-", color="#9467bd", lw=2.5, ms=8, label="Max Outer Wall Lateral Displacement (CX1–CX10)")
+for p, d in zip(positions, disps):
+    ax1.annotate(f"{d:.4f} mm", (p, d), textcoords="offset points", xytext=(0, 10), ha="center", fontsize=9, fontweight="bold")
+ax1.scatter([best_d_pos], [disps[best_d_pos]], color="red", s=120, zorder=6, label=f"Minimum at pos_{best_d_pos}m ({disps[best_d_pos]:.4f} mm)")
+ax1.set_xticks(positions)
+ax1.set_xticklabels([f"pos_{p}m\n(z={-10.1-p:.1f}m)" for p in positions])
+ax1.set_xlabel("Inner Support Position Below Inner Pit Top (-10.10 m)")
+ax1.set_ylabel("Max Outer Wall Lateral Displacement (mm)")
+ax1.set_title("Maximum Outer Wall Lateral Displacement vs. Inner Support Position", fontsize=12, fontweight="bold")
+d_min_pad = (max(disps) - min(disps)) * 0.35 + 0.005
+ax1.set_ylim(min(disps) - d_min_pad, max(disps) + d_min_pad)
+ax1.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+ax1.grid(True, alpha=0.35)
+ax1.legend(loc="upper left", fontsize=9)
+
+ax2.axhline(0.0, color="gray", ls=":", lw=1.0)
+for cx_name, col, mk in [("CX6", "#1f77b4", "s"), ("CX9", "#d62728", "o"), ("CX3", "#2ca02c", "^")]:
+    vals = [max(r[1] for r in case_data[p]["cx"][cx_name]) - max(r[1] for r in case_data[0]["cx"][cx_name]) for p in positions]
+    ax2.plot(positions, vals, f"{mk}-", color=col, lw=2.0, ms=6, label=f"Δ {cx_name}")
+ax2.set_xticks(positions)
+ax2.set_xticklabels([f"pos_{p}m" for p in positions])
+ax2.set_xlabel("Inner Support Position")
+ax2.set_ylabel("Lateral Displacement Change Relative to pos_0m (mm)")
+ax2.set_title("Relative CX Lateral Displacement Sensitivity (Δ vs. pos_0m)", fontsize=11, fontweight="bold")
+ax2.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+ax2.grid(True, alpha=0.35)
+ax2.legend(loc="upper left", fontsize=9)
+
+plt.tight_layout()
+fig.savefig(OUT_DIR / "lateral_disp_vs_support_position.png", dpi=120)
+plt.close(fig)
+print("Updated all plots successfully.")
+'''

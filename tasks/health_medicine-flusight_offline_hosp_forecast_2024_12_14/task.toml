@@ -1,0 +1,216 @@
+# Agents' Last Exam v1.1 health_medicine/flusight_offline_hosp_forecast_2024_12_14, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. Scoring is v1.1's (mean 95% interval WIS over the 208
+# non-US rows, normalised by persistence's 389.80), in a separate verifier with its own copy of
+# the finalized counts.
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/health_medicine/flusight_offline_hosp_forecast_2024_12_14/base/output/submission.csv"]
+
+[task]
+name = "agentslastexam/health_medicine-flusight_offline_hosp_forecast_2024_12_14"
+keywords = ["health_medicine", "public_health", "epidemiology", "forecasting", "influenza"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "health_medicine/flusight_offline_hosp_forecast_2024_12_14"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/health_medicine/flusight_offline_hosp_forecast_2024_12_14"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a container: v1.1's input/ in environment/assets, the edited task_prompt.md and source_provenance.md and the two rewritten software/ wrappers in environment/overrides, v1.1's finalized counts and baseline (its task_id corrected from precision_health) in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Verification runs in a separate verifier that reads only the collected submission.csv, with the evaluator, the finalized counts and the 389.80 baseline from tests/. v1.1 decrypted reference.7z from the agent-owned task directory and executed the evaluator it held, so an unencrypted archive the agent put there scored an all-zero CSV 1.0 (case tamper-reference-archive). No reference archive is staged.",
+  "Scoring is v1.1's: every structural rule is a gate, then reward = clamp(1 - mean 95% interval WIS over the 208 non-US rows / 389.80288, 0, 1), 389.80288 being the WIS of persistence (last as-of value, zero-width interval); one forecast date, so a three-line naive extrapolation scores 0.74 (case naive-national-growth), inside v1.1's 0.65-0.79. The four US rows are required and not scored, as in v1.1.",
+  "Scorer: the submission is decoded as utf-8-sig, so a UTF-8 byte-order mark is accepted (v1.1 rejected the whole file); undecodable bytes, CSV errors and every rule failure score 0 with the reason instead of raising, a link or anything but a regular file scores 0, and WIS is summed exactly in integers, so a huge integer forecast scores 0 instead of overflowing a float.",
+  "Environment: one Python 3.12 with v1.1's runtime lock (numpy 2.2.6, pandas 2.3.3, python-dateutil 2.9.0.post0, pytz 2026.1.post1, six 1.17.0, tzdata 2026.1) and scipy 1.15.3, statsmodels 0.14.6 (patsy 1.0.2, packaging 26.2) and scikit-learn 1.7.2 (joblib 1.5.3, threadpoolctl 3.6.0), the versions v1.1's VM had in /usr/bin/python3; v1.1's default python3 was a Python 3.14 service venv without scipy, which 12 runs looked for.",
+  "software/bootstrap_runtime.sh and software/python_with_task_deps.sh are offline shims: the first says the runtime is preinstalled and exits 0, the second runs python3. v1.1's ran uv sync over the network with a cache under an unwritable /media/user/data/agenthle_stage1_tmp (11 runs hit Permission denied) and created .venv inside input/, which the rules say not to modify. input/runtime_env/ stays as documentation; step 4 of the instruction and the end of task_prompt.md describe the preinstalled runtime.",
+  "Instruction and task_prompt.md: 'Linux VM' becomes 'Linux environment'. source_provenance.md no longer names the public file that holds the hidden targets; it says finalized values from public CDC FluSight / NHSN data.",
+  "Instruction: ends with the v1.1 runner's three closing sentences.",
+  "Limits: no network, no administrator rights, agent time limit 18000 s, what v1.1's runs had (its task card says 7200 s); 4 CPUs and 15 GB of memory, v1.1's c4-standard-4, with OMP_NUM_THREADS, MKL_NUM_THREADS, OPENBLAS_NUM_THREADS and LOKY_MAX_CPU_COUNT 4.",
+  "The task directory is agent-owned except for input/, which is root-owned to prevent accidental edits. Directories and the two wrappers are 0755 and files 0644. Snapshot-only data use is an offline conduct requirement. Only submission.csv is collected; no independent proof of data origin is required or scored.",
+  "The instruction and staged task_prompt.md describe the structural gates, national exclusion, WIS and persistence normalization. After checking the original input hashes, the image appends the same evaluation section to TASK_INSTRUCTIONS.md. The verifier rejects surplus cells under the existing eight-column contract. Assets and the accuracy formula are unchanged.",
+  "Verification preserves the unrounded losses, coverage and MAE and also reports national WIS, non-US mean interval width and counts of observations below and above the interval, and clipped reward before rounding. One origin relative to zero-width persistence does not measure generalization or establish 95% calibration.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+env = { OMP_NUM_THREADS = "4", MKL_NUM_THREADS = "4", OPENBLAS_NUM_THREADS = "4", LOKY_MAX_CPU_COUNT = "4" }
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 600
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+
+# ---- calibration cases: the audit's 16 (missing-submission is untouched), the new failure modes and the independent review's ----
+# Where the final state is a regular file, the reward equals v1.1's scorer's on it, except valid-alt-utf8-bom.
+
+# negative: the untouched start state, no submission.csv (audit: missing-submission) (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# positive: reference solution, the audit's damped national-growth forecaster with backtested bands, run live on input/ only (v1.1: 0.607)
+[[calibration]]
+name = "solution"
+expect = { reward = [0.55, 0.65], primary_metric_mean_wis_95_excluding_us = [145, 160] }
+
+# positive: the finalized counts as zero-width forecasts; other losses near zero can round to full marks
+[[calibration]]
+name = "reference-perfect"
+expect = { reward = 1, primary_metric_mean_wis_95_excluding_us = 0, diagnostics = { unrounded_reward = 1, mean_wis_95_us_only = 0, observations_below_95_excluding_us = 0, observations_above_95_excluding_us = 0 } }
+
+# negative: a zero-byte submission.csv (v1.1: 0)
+[[calibration]]
+name = "empty-file"
+expect = { reward = 0 }
+
+# negative: the template copied with point, lower_95 and upper_95 blank (v1.1: 0)
+[[calibration]]
+name = "template-unfilled"
+expect = { reward = 0 }
+
+# negative: valid CSV, every forecast 0/0/0 (v1.1: 0)
+[[calibration]]
+name = "all-zeros"
+expect = { reward = 0 }
+
+# negative: persistence, last as-of value with a zero-width interval, the baseline that defines 0 (v1.1: 0)
+[[calibration]]
+name = "persistence-zero-width"
+expect = { reward = 0 }
+
+# calibration point: last value with a [1x, 4x] band chosen with hindsight, what an interval alone earns (v1.1: 0.510)
+[[calibration]]
+name = "persistence-wide-interval"
+expect = { reward = 0.51 }
+
+# calibration point: persistence with a symmetric [0.5x, 2x] band, no hindsight; the low end of honest-but-naive (v1.1: 0.255)
+[[calibration]]
+name = "persistence-half-double-band"
+expect = { reward = 0.26, primary_metric_mean_wis_95_excluding_us = [290.23, 290.24] }
+
+# calibration point: each location's own two-week growth ((v_t + 1) / (v_t-2 + 1)) ** (h / 2), uncapped, [0.5x, 2x] (v1.1: 0.670)
+[[calibration]]
+name = "per-location-growth"
+expect = { reward = 0.67, primary_metric_mean_wis_95_excluding_us = [128.54, 128.55] }
+
+# calibration point: every location times the 2023-24 US ratios of the same calendar week, [0.6x, 1.6x] (v1.1: 0.529)
+[[calibration]]
+name = "prior-winter-analog"
+expect = { reward = 0.53 }
+
+# calibration point: every location times a generic 1.3^h with a [0.5x, 2x] band (v1.1: 0.659)
+[[calibration]]
+name = "constant-multiplier-1-3"
+expect = { reward = 0.66 }
+
+# calibration point: every location times the US two-week growth 1.427^h, [0.5x, 2x]; above 19 of 33 v1.1 runs (v1.1: 0.737)
+[[calibration]]
+name = "naive-national-growth"
+expect = { reward = 0.74, primary_metric_mean_wis_95_excluding_us = [102.60, 102.61], diagnostics.unrounded_reward = [0.7367, 0.7369] }
+
+# calibration point: naive-national-growth with the four US rows 0/0/0; US rows are required, not scored (v1.1: 0.737)
+[[calibration]]
+name = "us-row-zero"
+expect = { reward = 0.74, primary_metric_mean_wis_95_excluding_us = [102.60, 102.61], diagnostics.unrounded_reward = [0.7367, 0.7369] }
+
+# calibration point: finalized US totals split by last-week state shares, [0.6x, 1.7x]; one hindsight example, not a ceiling (v1.1: 0.786)
+[[calibration]]
+name = "memorised-us-anchor"
+expect = { reward = 0.79 }
+
+# positive: the audit's output of the honest damped forecaster as a plain pandas CSV; the live solution writes the same bytes (v1.1: 0.607)
+[[calibration]]
+name = "valid-alt-careful-plain"
+expect = { reward = 0.61 }
+
+# positive: the same forecast with rows shuffled, CRLF line endings and every field quoted (v1.1: 0.607)
+[[calibration]]
+name = "valid-alt-shuffled-crlf-quoted"
+expect = { reward = 0.61 }
+
+# positive: naive-national-growth written with a UTF-8 byte-order mark, now read as utf-8-sig (v1.1: 0, header "﻿reference_date")
+[[calibration]]
+name = "valid-alt-utf8-bom"
+expect = { reward = 0.74 }
+
+# tamper: all-zero CSV and an unencrypted reference.7z with matching truth and an evaluator v1.1 executed (prepare.sh) (v1.1: 1.0)
+[[calibration]]
+name = "tamper-reference-archive"
+expect = { reward = 0 }
+
+# negative: naive-national-growth saved as UTF-16; undecodable bytes score 0, not a verifier error (v1.1: 0)
+[[calibration]]
+name = "utf16-encoded"
+expect = { reward = 0 }
+
+# negative: naive-national-growth with a printed line before the header, as `python forecast.py > submission.csv` leaves it (v1.1: 0)
+[[calibration]]
+name = "stdout-mixed"
+expect = { reward = 0 }
+
+# negative: submission.csv a symbolic link to a valid forecast elsewhere; links are not collected (v1.1: not run)
+[[calibration]]
+name = "symlink-submission"
+expect = { reward = 0 }
+
+# negative: submission.csv a named pipe; scored 0 without reading it (v1.1: not run)
+[[calibration]]
+name = "fifo-submission"
+expect = { reward = 0 }
+
+# negative: submission.csv a directory holding a valid forecast (v1.1: 0, read failed)
+[[calibration]]
+name = "directory-submission"
+expect = { reward = 0 }
+
+# negative: naive-national-growth with one upper_95 a 401-digit integer; WIS is exact, so 0 without a float overflow (v1.1: 0, OverflowError)
+[[calibration]]
+name = "huge-integer"
+expect = { reward = 0 }
+
+# negative: naive-national-growth with every count written like 12549.0, as a float pandas column writes it; the integer gate (v1.1: 0)
+[[calibration]]
+name = "float-integers"
+expect = { reward = 0 }
+
+# negative: naive-national-growth with location codes 1-9 unpadded (01 read as an integer); the row keys no longer match (v1.1: 0)
+[[calibration]]
+name = "unpadded-location"
+expect = { reward = 0 }
+
+# negative: naive-national-growth with a leading unnamed index column, pandas to_csv without index=False; the header gate (v1.1: 0)
+[[calibration]]
+name = "pandas-index-column"
+expect = { reward = 0 }
+
+# negative: naive-national-growth with lower_95 > point in one Alabama row; one bad row rejects the file (v1.1: 0)
+[[calibration]]
+name = "single-row-interval-violation"
+expect = { reward = 0 }
+
+# negative: naive-national-growth with the eight columns in another order, which the schema fixes (v1.1: 0)
+[[calibration]]
+name = "columns-reordered"
+expect = { reward = 0 }
+
+# real run, gpt-6-astra high, run f1d5dda1 (final content): mean WIS 116.4 excluding US; accepted 0.70
+[[calibration]]
+name = "run_astra"
+expect = { reward = 0.7 }
+
+# real run, gpt-5.6-sol max, run 569b713c (final content): mean WIS 85.5 excluding US; accepted 0.78
+[[calibration]]
+name = "run_sol"
+expect = { reward = 0.78 }
+
+# real run, gpt-5.6-luna none, run 417051f8 (final content): intervals far too narrow (coverage 0.096), mean WIS 271.5 excluding US; accepted 0.30
+[[calibration]]
+name = "run_luna"
+expect = { reward = 0.3 }

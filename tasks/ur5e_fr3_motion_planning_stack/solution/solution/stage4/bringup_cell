@@ -1,0 +1,94 @@
+#!/usr/bin/python3
+"""bringup_cell <cell.json>: the shared UR5e + FR3 cell, headless, in the foreground.
+Needs `source OUT/setup_env.sh` (sourced here if the caller did not). Starts ros2_control mock hardware for both arms,
+the two trajectory controllers and one move_group, waits until move_group is ready, applies the cell's obstacles and
+the UR5e tool (stage... cell_scene.py) and then keeps running. SIGINT/SIGTERM/SIGHUP stop the whole process group
+within 20 s. Keeps the caller's ROS_DOMAIN_ID."""
+import math
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+OUT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def rpy(q):
+    w, x, y, z = q
+    n = math.sqrt(w * w + x * x + y * y + z * z); w, x, y, z = w / n, x / n, y / n, z / n
+    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return f'{roll!r} {pitch!r} {yaw!r}'
+
+
+def main():
+    if len(sys.argv) != 2:
+        print('usage: bringup_cell <cell.json>', file=sys.stderr); sys.exit(2)
+    cell_path = os.path.abspath(sys.argv[1])
+    cell = json.load(open(cell_path))
+    bt = {r: cell['robots'][r]['base_transform'] for r in ('ur5e', 'fr3')}
+    largs = [f"ur_xyz:={' '.join(repr(float(v)) for v in bt['ur5e']['position'])}", f"ur_rpy:={rpy(bt['ur5e']['quat_wxyz'])}",
+             f"fr3_xyz:={' '.join(repr(float(v)) for v in bt['fr3']['position'])}", f"fr3_rpy:={rpy(bt['fr3']['quat_wxyz'])}"]
+    env_cmd = f'source {OUT}/setup_env.sh >/dev/null 2>&1; '
+    launch = subprocess.Popen(['bash', '-c', env_cmd + 'exec ros2 launch ale_cell cell.launch.py ' +
+                               ' '.join(f'"{a}"' for a in largs)], start_new_session=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    got = []
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, f: got.append(s))
+
+    def stop(code):
+        t0 = time.monotonic()
+        for sig, until in ((signal.SIGINT, 8), (signal.SIGTERM, 14)):
+            try:
+                os.killpg(launch.pid, sig)
+            except ProcessLookupError:
+                break
+            while time.monotonic() - t0 < until:
+                try:
+                    os.killpg(launch.pid, 0)
+                except ProcessLookupError:
+                    sys.exit(code)
+                time.sleep(0.1)
+        try:
+            os.killpg(launch.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        sys.exit(code)
+
+    import select
+    ready, t0 = False, time.time()
+    while not ready and time.time() - t0 < 180:
+        if got:
+            stop(128 + got[0])
+        r, _, _ = select.select([launch.stdout], [], [], 0.5)
+        if r:
+            line = launch.stdout.readline()
+            if not line:
+                break
+            sys.stdout.write(line); sys.stdout.flush()
+            ready = 'You can start planning now' in line
+    if not ready:
+        print('[bringup_cell] move_group did not become ready', flush=True)
+        stop(1)
+    time.sleep(3)    # controllers spawned after move_group comes up
+    rc = subprocess.run(['bash', '-c', env_cmd + f'exec /usr/bin/python3 {OUT}/ws/install/ale_cell/lib/ale_cell/cell_scene.py "{cell_path}"'],
+                        capture_output=True, text=True, timeout=180)
+    print(f'[bringup_cell] scene applied rc={rc.returncode} {rc.stdout.strip()[-400:]} {rc.stderr.strip()[-300:]}', flush=True)
+    while True:
+        if got:
+            stop(128 + got[0])
+        if launch.poll() is not None:
+            stop(launch.returncode)
+        r, _, _ = select.select([launch.stdout], [], [], 0.2)
+        if r:
+            line = launch.stdout.readline()
+            if line:
+                sys.stdout.write(line); sys.stdout.flush()
+
+
+if __name__ == '__main__':
+    main()

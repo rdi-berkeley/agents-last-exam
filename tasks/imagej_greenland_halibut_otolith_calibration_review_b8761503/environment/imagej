@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec java -Xmx2048m -jar /home/user/otolith_inputs/tools/ij.jar "$@"

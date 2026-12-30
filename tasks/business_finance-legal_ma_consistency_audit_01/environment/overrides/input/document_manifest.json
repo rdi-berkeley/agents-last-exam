@@ -1,0 +1,43 @@
+{
+  "task_id": "business_finance/legal_ma_consistency_audit_01",
+  "variant_name": "base",
+  "expected_output": "output/audit_report.md",
+  "documents": [
+    {
+      "doc_id": "announcement",
+      "label": "Document 1 (Announcement)",
+      "english_name": "Announcement",
+      "original_filename": "新华百货：银川新华百货商业集团股份有限公司关于公司股东协议转让股份的公告.pdf",
+      "source_document_path": "input/source_documents/announcement.pdf",
+      "extracted_text_path": "input/extracted_text/announcement.txt",
+      "page_count": 16
+    },
+    {
+      "doc_id": "buyer1_report",
+      "label": "Document 2 (Buyer 1 Report)",
+      "english_name": "Buyer 1 Report",
+      "original_filename": "新华百货：银川新华百货商业集团股份有限公司简式权益变动报告书（受让方1）.pdf",
+      "source_document_path": "input/source_documents/buyer1_report.pdf",
+      "extracted_text_path": "input/extracted_text/buyer1_report.txt",
+      "page_count": 21
+    },
+    {
+      "doc_id": "buyer2_report",
+      "label": "Document 3 (Buyer 2 Report)",
+      "english_name": "Buyer 2 Report",
+      "original_filename": "新华百货：银川新华百货商业集团股份有限公司简式权益变动报告书（受让方2）.pdf",
+      "source_document_path": "input/source_documents/buyer2_report.pdf",
+      "extracted_text_path": "input/extracted_text/buyer2_report.txt",
+      "page_count": 20
+    },
+    {
+      "doc_id": "seller_report",
+      "label": "Document 4 (Seller Report)",
+      "english_name": "Seller Report",
+      "original_filename": "新华百货：银川新华百货商业集团股份有限公司简式权益变动报告书（转让方）.pdf",
+      "source_document_path": "input/source_documents/seller_report.pdf",
+      "extracted_text_path": "input/extracted_text/seller_report.txt",
+      "page_count": 33
+    }
+  ]
+}

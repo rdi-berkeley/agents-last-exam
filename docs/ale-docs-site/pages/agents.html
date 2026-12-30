@@ -66,7 +66,7 @@
     </p>
 
     <p>
-      <a href="https://github.com/rdi-berkeley/agents-last-exam/tree/main/ale_run/agents/muse_code">Muse Code</a>
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/tree/v1.1/ale_run/agents/muse_code">Muse Code</a>
       runs its pinned official CLI natively on Linux and Windows. Select
       <code>configs/agents/muse_code.yaml</code> and set <code>META_API_KEY</code>.
       It uses the same required CUA GUI bridge and pixel coordinates as the
@@ -75,7 +75,7 @@
     </p>
 
     <p>
-      <a href="https://github.com/rdi-berkeley/agents-last-exam/tree/main/ale_run/agents/qwen_code">Qwen Code</a>
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/tree/v1.1/ale_run/agents/qwen_code">Qwen Code</a>
       runs its pinned official CLI on Linux and native Windows with the required
       CUA GUI bridge. Use <code>configs/agents/qwen_code.yaml</code> with
       <code>QWEN_API_KEY</code>, or <code>configs/agents/qwen_code_openai.yaml</code>
@@ -91,14 +91,14 @@
       runs inside, it reaches in through two MCP bridges: a CLI bridge for the
       shell and files, and the GUI bridge. Its memory, sub-agents, and context
       management stay outside with it, never entering the sandbox.
-      <a href="https://github.com/rdi-berkeley/agents-last-exam/tree/main/ale_run/agents/ale_claw">ALE-Claw</a> is
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/tree/v1.1/ale_run/agents/ale_claw">ALE-Claw</a> is
       the in-tree reference.
     </p>
 
     <h2>The deployer: what to do</h2>
     <p>
       Whichever shape, an agent is added as a <strong>deployer</strong>, a small
-      Python class (<a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/ale_run/base_interface/agent_deployer.py"><code>BaseAgentDeployer</code></a>) with three methods:
+      Python class (<a href="https://github.com/rdi-berkeley/agents-last-exam/blob/v1.1/ale_run/base_interface/agent_deployer.py"><code>BaseAgentDeployer</code></a>) with three methods:
     </p>
     <ul>
       <li><code>install()</code>: stage the agent <em>and apply its configuration</em>: fetch or locate its CLI, wire in the model and tool knobs from the agent config, set up its MCP servers, check the API key.</li>
@@ -113,7 +113,7 @@
 
     <h2>The executor: where it runs</h2>
     <p>
-      The <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/ale_run/base_interface/executor.py">executor</a> is that handle. It carries the work dir, the sandbox
+      The <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/v1.1/ale_run/base_interface/executor.py">executor</a> is that handle. It carries the work dir, the sandbox
       coordinates, the agent's config, and its environment, and runs the deployer
       on the substrate that matches the agent's shape:
     </p>

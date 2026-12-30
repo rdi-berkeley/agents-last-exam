@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export DISPLAY="${DISPLAY:-:1}"
+export ELECTRON_DISABLE_SANDBOX=1
+exec /opt/apps/lceda-pro/lceda-pro "$@"

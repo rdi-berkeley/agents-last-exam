@@ -1,0 +1,25 @@
+# Academic database reconstruction and release
+
+The registrar must upgrade a populated academic-affairs database without losing identities, enrollment, approval history, provenance or committed request outcomes. Reconcile the two legacy models with the deployed schema and approved regulations, and deliver executable Release 2.0 and 2.1 packages.
+
+## Inputs and environment
+
+Read `/home/user/input/01_task_description/public_output_contract.md`, `/home/user/input/01_task_description/candidate_adapter.md`, and `/home/user/input/platform_contract.md`. Business rules, native source models, deployed and historical SQL, approved requests, the original snapshot, manifests and incremental events are under `/home/user/input/02_input_materials/`. They are read-only source material. Make working copies; do not alter the originals.
+
+This Linux container has **4 CPUs and 8192 MiB RAM**, MySQL 8.0, Python, PyMySQL, lxml, Graphviz and desktop screenshot tools. Network access is disabled. PowerDesigner is not available. Use the supplied open XML model tool (`python3 /opt/edu/modeltool.py --help`) or an equivalent object-level XML workflow in place of the proprietary desktop/COM workflow. Deliver editable native-format `.cdm` and `.pdm` XML, retain identities and relationships, and demonstrate model checking, conceptual-to-physical propagation and model-derived SQL using the available tools. Do not claim PowerDesigner was run. This substitution does not replace MySQL, business requirements, release continuity or the required models. The platform contract takes precedence only for software operation and delivery indexing.
+
+MySQL is already running locally; `source /home/user/work/mysql.env` sets connection variables. Use isolated databases with names beginning `edu_rem_`. The source export remains protected; databases installed from it are working copies. The business timezone is Asia/Shanghai, and the server uses case-insensitive table names for compatibility with the supplied deployment.
+
+## Required outcome
+
+- Reconcile conceptual, physical and deployed views by business meaning, stable codes and grain. Deliver drift decisions, object mapping and version lineage with persistent native ObjectIDs; retain unresolved conflicts for review.
+- Deliver editable CDM/PDM pairs for 2.0 and 2.1, model-check results without unresolved errors, generation/update evidence, and approved physical assets and compatibility behavior. Preserve identities or document verifiable continuation.
+- Deliver `create_2_0.sql`, `create_2_1.sql`, `upgrade_1_0_to_2_0.sql` and `upgrade_2_0_to_2_1.sql`, plus runnable snapshot loading, replay, recovery and maintenance entries and an execution/dependency guide.
+- Run one traceable deployed 1.0-plus-hotfix → populated 2.0 → populated 2.1 chain. Complete the published first replay phase at 2.0, commit legal business operations there, upgrade that state, recover committed outcomes by original request ID without rewriting, and continue replay. Use that persisted state for history, GPA and graduation results. Compare with an independent direct 2.1 installation using equivalent history and operations.
+- Implement the published live-database read/write adapter, independent valid/known time semantics, incremental transaction replay and quarantine, grade and graduation rules, and the enrollment, grade, history, migration and graduation state machines. Legal previously unseen contract inputs must work. Preserve committed academic facts and allow read-only recovery of their original committed request results after upgrade, before retries or event redelivery.
+- Apply the declared nullable course-version maintenance attribute to a populated database through the model workflow; retain old rows and approved objects and run regression.
+- Deliver the source reconciliation, replay/recovery and checkpoint reports, dual-time query results, graduation witnesses, concurrency/regression evidence, maintenance evidence and ordered screenshots or a recording of the operations and visible results, as described in the public contracts. Screenshots do not replace executable entries and logs.
+
+## Delivery
+
+Put all deliverables under `/home/user/output/`. Include `delivery.json` with the exact indexing and independent SQL-observation schema in `/home/user/input/platform_contract.md`. The indexed folders contain the two release model pairs, the four named SQL files, an adapter folder containing `candidate_manifest.json`, a Markdown execution guide, reconciliation/mapping/lineage files, evidence reports and visuals, and `maintenance_probe/` with the files listed in the maintenance contract. Report layouts, local folder names and explanatory prose are otherwise yours; machine interfaces follow the supplied contracts. Equivalent schema layouts, identity mappings, legal row orderings, graduation allocations and concurrent histories are permitted. Outputs may not contain symbolic links; copy every needed file into the output tree. Do not submit a linked virtual environment or depend on files outside the submitted delivery, except the documented input and installed tools.

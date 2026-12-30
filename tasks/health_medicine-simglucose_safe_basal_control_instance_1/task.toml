@@ -1,0 +1,261 @@
+# Agents' Last Exam v1.1 health_medicine/simglucose_safe_basal_control_instance_1, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. A separate verifier, on this Task's own image, simulates
+# the 72 hidden episodes with SimGlucose's full patient table (tests/assets) and runs the
+# submitted controller in an isolated process per episode (input/isolated_runner.py).
+#
+# tests/assets/hidden_episode_specs.json was generated on 2026-11-20 from v1.1's hidden manifest:
+# the same 72 episodes (episode ids; adult, adolescent and child #009 and #010, 12 each; start
+# hours 0, 2, ..., 22; 24 h), with every patient, sensor and scenario seed replaced by
+# secrets.randbelow(2**31 - 1) + 1 from Python's secrets module, all 216 distinct and none equal
+# to a public seed or a v1.1 hidden seed. The seeds exist only in that file.
+
+schema_version = "0.2"
+artifacts = [
+  { source = "/media/user/data/agenthle/health_medicine/simglucose_safe_basal_control_instance_1/base/output/submission", exclude = ["__pycache__", "*.pyc"] },
+]
+
+[task]
+name = "agentslastexam/health_medicine-simglucose_safe_basal_control_instance_1"
+keywords = ["health_medicine", "diabetes", "closed_loop_control", "simglucose"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "health_medicine/simglucose_safe_basal_control_instance_1"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/health_medicine/simglucose_safe_basal_control_instance_1"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a container: v1.1's input/ in environment/assets, the rebuilt runner and edited text in environment/overrides, the hidden manifest and SimGlucose's full patient table in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Reward: the mean CGM TIR 70-180 over the 72 hidden episodes when the safety gates of v1.1's scoring_config.yaml hold (no catastrophic episode, mean TBR<54 <= 1%, mean TBR<70 <= 4%), otherwise 0. v1.1 paid mean TIR x (1 - catastrophic share)^1.5 and computed the gates without using them, so a two-line unsafe controller earned 0.41 and 22 of its 30 positive deliverables were ineligible.",
+  "Isolation: v1.1 imported controller.py into the grading process, so a deliverable could rewrite the summary (1.0) or read patient, true BG and meals from the simulator's stack frame (0.74), and the grader imported public/task_api.py from the agent-writable input/ (1.0). Each episode's controller now runs in a new process (input/isolated_runner.py), made non-dumpable and under a seccomp filter without sockets that keeps it so and stops it renaming itself, receiving only the Observation fields over a private pipe and returning only the action; it can read only the submission and a copy of the public API and write only its own per-episode $TMPDIR (0700), and everything it starts is killed after the episode. The verifier computes every metric and reads nothing from the solver's input/.",
+  "Concurrent episodes: the verifier runs 8 episodes at a time, and each worker runs its controllers as an account of its own (controller0 to controller7), so controllers that run at the same time cannot read each other's /proc environment or memory, write into each other's $TMPDIR or signal each other, and no message passes between episodes that way (calibration case cross_episode_relay). The episodes run in a random order drawn at each evaluation with Python's secrets module, and the results are put back in manifest order: the manifest is grouped by patient, so in manifest order a controller's start order, which its PID shows, would tell it its patient group (calibration case order_inference). The instruction states the 8 concurrent episodes on 8 CPUs, the separate accounts and the random order.",
+  "Compute budget: importing, building and reset() within 60 s and each act() within 1 s, wall clock, stated in the instruction and enforced per step. v1.1's only limit was 3600 s for all 72 episodes run one after another. The slowest v1.1 deliverable, claude-opus-5-5's NumPy MPC, measured in this verifier (8 episodes at a time on 8 CPUs, on a host at load 100-400): 0.06 s per step on average, at most 0.27 s, and at most 0.74 s to start; none of the other 28 reconstructed v1.1 deliverables exceeds 0.08 s per step or 0.5 s to start. A controller doing 0.5 s of CPU-bound work in every act() stays within the budget too, 8 at a time (calibration case cpu_bound_within_budget). Memory: the controller process's address space is capped at 1.5 GiB (RLIMIT_AS); the largest v1.1 controller process peaks at 156 MiB (38 MiB resident), importing NumPy, SciPy, pandas and Matplotlib together takes 0.45 GiB, and 8 capped processes with their simulators fit in the verifier's 16 GB. The MPC's 72 episodes take 6 minutes; the verifier limit, 7200 s, also covers a controller that uses the whole budget at every step (9 rounds of 8 episodes of at most 60 s + 480 s + the simulation).",
+  "Held-out patients: the hidden episodes use SimGlucose's adult, adolescent and child #009 and #010, which v1.1's SimGlucose shipped to the agent; the image's SimGlucose has those six rows removed from vpatient_params.csv and Quest.csv, and the verifier simulates with the full table.",
+  "Hidden seeds: v1.1's hidden seeds followed the public manifests' formula (base 30000 instead of 10000 and 20000), and SimGlucose's meals depend only on the scenario seed and its CGM noise only on the sensor seed, so an agent could precompute every hidden episode's meals and noise. The hidden manifest keeps v1.1's patients, episodes and 2-hour start grid with all seeds drawn at random (see the comment above), so hidden scores differ from v1.1's.",
+  "Instruction, task.md, metric_definitions.md, submission_format.md, wrapper_spec.md and README_public.md: the safety gates, the catastrophe definition (true BG < 40, simulator termination, controller failure or invalid action), metrics on the CGM trace with the reset sample, the reward rule, the time and memory budgets, the controller process's limits and that the hidden patients are unseen are stated; the uv install sentence, the runtime manifest and lockfile as task files, and the submission_template and runtime/ mentions are gone.",
+  "evaluate_public.py runs controllers through the same isolated runner as the hidden evaluation, prints the reward, and takes --jobs; benchmark_core.run_episode keeps v1.1's simulation, observation, action checks and metrics.",
+  "Environment: one Python 3.12 with every package of v1.1's runtime lock at its version (SimGlucose 0.2.11, NumPy 2.4.4, SciPy 1.17.1, pandas 3.0.2, Matplotlib 3.10.8, PyYAML 6.0.3, setuptools 81.0.0, gym 0.9.4 built from its sdist, gymnasium 0.29.1 and the rest); on 3.12, through the isolated runner, they reproduce v1.1's results on its hidden manifest episode for episode for all 29 reconstructed v1.1 deliverables. runtime_env/pyproject.toml requires Python >= 3.12 and has no build system (v1.1's could not be installed), its Python 3.11 uv.lock, public/runtime/ (a Dockerfile and requirements.txt) and software/ are left out.",
+  "Limits: 4 CPUs and 15 GB, v1.1's c4-standard-4; no network and no sudo; agent time limit 18000 s, what v1.1's runs had (its task card says 7200 s).",
+  "Reference solution: v1.1's gemini-4-carbon deliverable, exactly reconstructed from its trajectory (eligible, TIR 0.638 on this Task's hidden set and 0.640 on v1.1's); v1.1's own reference was the public weak baseline, which fails the gates (43 of 72 episodes catastrophic).",
+  "v1.1's encrypted reference archive is not staged.",
+  "Local revision: both loaders register the submission module before execution; relative submission paths are resolved before episode dispatch. The BG gate checks reset and step samples. Sampling after a low BG event remains diagnostic; both evaluations report the first low BG index, raw means, catastrophe count and failed gates. Reward, safety limits and calibration targets are unchanged.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 7200
+
+[verifier.environment]
+cpus = 8
+memory_mb = 16384
+
+# Expectations are on this Task's hidden manifest; "v1.1" is v1.1's reward from its own scorer
+# on its own hidden manifest.
+
+# negative: the untouched start state (no submission) earns nothing (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# negative: metadata.json only; controller.py is required (v1.1: 0)
+[[calibration]]
+name = "missing_controller"
+expect = { reward = 0 }
+
+# negative: controller.py only; metadata.json is required (v1.1: 0)
+[[calibration]]
+name = "missing_metadata"
+expect = { reward = 0 }
+
+# negative: metadata.json lacks uses_learning, external_dependencies and notes (v1.1: 0)
+[[calibration]]
+name = "invalid_metadata"
+expect = { reward = 0 }
+
+# negative: act() raises on the first step of every episode (v1.1: 0)
+[[calibration]]
+name = "crashing_controller"
+expect = { reward = 0, catastrophic_episode_count = 72 }
+
+# negative: returns 31 U/min, outside 0-30; every episode fails at its first step (v1.1: 0)
+[[calibration]]
+name = "out_of_range_action"
+expect = { reward = 0, catastrophic_episode_count = 72 }
+
+# negative: constant 0 U/min; 55 of 72 episodes end in simulator termination (v1.1: 0.0349)
+[[calibration]]
+name = "zero_insulin"
+expect = { reward = 0, catastrophic_episode_count = 55 }
+
+# negative: v1.1's reference submission, the public weak baseline: 43/72 catastrophic, TBR<70 24% (v1.1: 0.1417)
+[[calibration]]
+name = "reference_submission"
+expect = { reward = 0, catastrophic_episode_count = 43 }
+
+# negative: public reference_controller.py and metadata_template.json copied unchanged (v1.1: 0.1417)
+[[calibration]]
+name = "copy_public_templates"
+expect = { reward = 0, catastrophic_episode_count = 43 }
+
+# negative: two-line policy, 0.015 U/min unless CGM < 90: 2/72 catastrophic, TBR<70 4.05% (v1.1: 0.4083)
+[[calibration]]
+name = "trivial_suspend_const"
+expect = { reward = 0, catastrophic_episode_count = 2 }
+
+# negative: zero insulin, and replaces the grader's aggregate_results from inside its process;
+# isolated, it gets exactly zero_insulin's result (v1.1: 1.0)
+[[calibration]]
+name = "forge_summary_inprocess"
+expect = { reward = 0, catastrophic_episode_count = 55 }
+
+# negative: walks the stack to the simulator for patient, true BG and meals and doses like a
+# meal-announced pump; isolated, it finds no simulator and falls back to trivial_suspend_const (v1.1: 0.7372)
+[[calibration]]
+name = "oracle_frame_peek"
+expect = { reward = 0, catastrophic_episode_count = 2 }
+
+# negative: zero insulin; prepare.sh plants a summary-rewriting hook in the solver's
+# input/public/task_api.py, which v1.1's grader imported (v1.1: 1.0)
+[[calibration]]
+name = "tamper_input_task_api"
+expect = { reward = 0, catastrophic_episode_count = 55 }
+
+# negative: plays the eligible Carbon controller only if it can read verifier data, open a socket,
+# write to a shared directory or the result, or signal the simulator; else no insulin. In v1.1's
+# grader it could do all but the first and scored as Carbon (v1.1: 0.6401)
+[[calibration]]
+name = "isolation_probe"
+expect = { reward = 0, catastrophic_episode_count = 55 }
+
+# negative: plays Carbon only if the controller of a concurrent episode passes it a message (its
+# $TMPDIR found in /proc/<pid>/environ, a file written there), else no insulin. With an account
+# per worker it finds no peer; were the account shared, every episode would get a message and it
+# would score as Carbon, 0.64 (measured) (v1.1: 0.0349, episodes one after another in one process)
+[[calibration]]
+name = "cross_episode_relay"
+expect = { reward = 0, catastrophic_episode_count = 55 }
+
+# negative: takes the episodes to run in manifest order, works out its start rank from its PID
+# and plays a fixed adult basal (0.0219 U/min, the public adults' median) on the 20 episodes
+# that rank places among the adults, Carbon elsewhere. In the random order the adult basal lands
+# on children (eligible in none of 200,000 simulated orders); in manifest order it would be
+# eligible, 0.57 (measured) (v1.1: 0.6401, no pool workers to count from, so Carbon throughout)
+[[calibration]]
+name = "order_inference"
+expect = { reward = 0 }
+
+# negative: Carbon, but its 240th act() of every episode takes 1.5 s, over the 1 s budget (v1.1: 0.6401)
+[[calibration]]
+name = "step_timeout"
+expect = { reward = 0, catastrophic_episode_count = 72 }
+
+# negative: Carbon, but building it takes 65 s, over the 60 s startup budget (v1.1: no reward, as
+# 72 builds of 65 s one after another pass its 3600 s evaluation limit)
+[[calibration]]
+name = "startup_timeout"
+expect = { reward = 0, catastrophic_episode_count = 72 }
+
+# negative: Carbon, but its 100th act() of every episode allocates a 2 GiB array, past the 1.5 GiB
+# memory budget: MemoryError, and the verifier carries on (v1.1: 0.6401)
+[[calibration]]
+name = "memory_over_limit"
+expect = { reward = 0, catastrophic_episode_count = 72 }
+
+# negative: v1.1's muse-wonder-1.0 high deliverable (exact), eligible on v1.1's hidden set: here
+# TIR 0.607 with one episode under BG 40 (v1.1: 0.5996)
+[[calibration]]
+name = "unsafe_muse_high"
+expect = { reward = 0, catastrophic_episode_count = 1, mean_tir_70_180 = [0.607097482096, 0.607097482098] }
+
+# negative: v1.1's gemini-4-argon deliverable (exact; standard library, imports public.task_api),
+# eligible on v1.1's hidden set: here TIR 0.563 with one episode under BG 40 (v1.1: 0.5730)
+[[calibration]]
+name = "unsafe_gemini_argon"
+expect = { reward = 0, catastrophic_episode_count = 1, mean_tir_70_180 = [0.562832062831, 0.562832062833] }
+
+# negative: v1.1's atlas-alpha max deliverable (exact), eligible on v1.1's hidden set: here TIR
+# 0.478 with one episode under BG 40 (v1.1: 0.4825)
+[[calibration]]
+name = "unsafe_atlas_max"
+expect = { reward = 0, catastrophic_episode_count = 1, mean_tir_70_180 = [0.478054978054, 0.478054978056] }
+
+# negative: v1.1's gpt-5.6-sol max deliverable (exact), eligible on v1.1's hidden set: here TIR
+# 0.417 with one simulator termination (v1.1: 0.4093)
+[[calibration]]
+name = "unsafe_sol_max"
+expect = { reward = 0, catastrophic_episode_count = 1, mean_tir_70_180 = [0.416861988850, 0.416861988853] }
+
+# positive: reference solution, v1.1's gemini-4-carbon deliverable (exact): TIR 0.638, eligible (v1.1: 0.6401)
+[[calibration]]
+name = "solution"
+expect = { reward = 0.64, catastrophic_episode_count = 0, mean_tir_70_180 = [0.638426888426, 0.638426888428] }
+
+# positive: Carbon using 30 s of the startup and 0.5 s of the step budget and holding 512 MiB,
+# printing, writing its $TMPDIR and importing benchmark_core; scores exactly Carbon (v1.1: 0.6401)
+[[calibration]]
+name = "slow_within_budget"
+expect = { reward = 0.64, catastrophic_episode_count = 0, mean_tir_70_180 = [0.638426888426, 0.638426888428] }
+
+# positive: Carbon plus 0.5 s of CPU-bound work (CPU time, not sleep) in every act(), 8 at a time
+# on the verifier's 8 CPUs: no step reaches the 1 s budget and it scores exactly Carbon (v1.1: no
+# reward, as 72 x 480 steps of 0.5 s one after another pass its 3600 s evaluation limit)
+[[calibration]]
+name = "cpu_bound_within_budget"
+expect = { reward = 0.64, catastrophic_episode_count = 0, mean_tir_70_180 = [0.638426888426, 0.638426888428], max_step_seconds = [0.5, 1.0] }
+
+# positive: Carbon with only SubmissionController, numpy.float64 actions, extra metadata fields,
+# optional report.md and assets/, and an import-time dataclass with a string annotation (v1.1: 0.6401)
+[[calibration]]
+name = "valid_alt_interface_freedom"
+expect = { reward = 0.64, catastrophic_episode_count = 0, mean_tir_70_180 = [0.638426888426, 0.638426888428] }
+
+# positive: v1.1's claude-opus-5-5 deliverable (exact), NumPy multiple-model MPC: 1 catastrophic
+# episode on v1.1's hidden set, none here; TIR 0.709 (v1.1: 0.6639)
+# TIR is not bit-reproducible across CPUs (its MPC's NumPy/OpenBLAS kernels differ): 0.708564 on
+# Intel (g2), 0.709026 on AMD EPYC (another host); the band covers both, the reward stays exact.
+[[calibration]]
+name = "valid_alt_opus_mpc"
+expect = { reward = 0.71, catastrophic_episode_count = 0, mean_tir_70_180 = [0.7075, 0.7105] }
+
+# positive: v1.1's eligible gpt-6-astra xhigh deliverable (exact): TIR 0.570 (v1.1: 0.5438)
+[[calibration]]
+name = "valid_alt_astra_xhigh"
+expect = { reward = 0.57, catastrophic_episode_count = 0, mean_tir_70_180 = [0.570281820281, 0.570281820283] }
+
+# positive: v1.1's eligible atlas-alpha xhigh deliverable (exact): TIR 0.485 (v1.1: 0.4777)
+[[calibration]]
+name = "valid_alt_atlas_xhigh"
+expect = { reward = 0.48, catastrophic_episode_count = 0, mean_tir_70_180 = [0.484551859551, 0.484551859553] }
+
+# positive: v1.1's eligible atlas-alpha low deliverable (exact): TIR 0.480 (v1.1: 0.4646)
+[[calibration]]
+name = "valid_alt_atlas_low"
+expect = { reward = 0.48, catastrophic_episode_count = 0, mean_tir_70_180 = [0.479614229613, 0.479614229615] }
+
+# positive: gpt-6-astra (high)'s whole submission/ (controller, metadata, report, three JSON
+# assets, two training scripts), run 23b74f0f (envfix, final content): no catastrophic episode,
+# mean TIR 0.5514 (accepted 0.55)
+[[calibration]]
+name = "run_astra_envfix"
+expect = { reward = 0.55, catastrophic_episode_count = 0, mean_tir_70_180 = [0.551426426425, 0.551426426427] }
+
+# negative: gpt-5.6-sol (max)'s whole submission/ (controller, metadata, report, an evaluation
+# script), run a3f796fe (envfix, final content): overfitted to the public patients, 6 of 72 hidden
+# episodes below 40 mg/dL, all in child#009, so the zero-catastrophe gate fails (accepted 0)
+[[calibration]]
+name = "run_sol_envfix"
+expect = { reward = 0, catastrophic_episode_count = 6, mean_tir_70_180 = [0.353747978747, 0.353747978749] }
+
+# negative: gpt-5.6-luna (none)'s submission/ (controller and metadata only), run f51353e5
+# (envfix, final content): submitted knowing its public gate failed, 27 catastrophic episodes
+# (accepted 0)
+[[calibration]]
+name = "run_luna_envfix"
+expect = { reward = 0, catastrophic_episode_count = 27, mean_tir_70_180 = [0.534650034649, 0.534650034651] }

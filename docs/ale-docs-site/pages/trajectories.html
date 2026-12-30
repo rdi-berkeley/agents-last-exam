@@ -22,7 +22,7 @@
     <p>
       ALE runs agents end to end, so it can't assume a shared step format. Each
       harness emits its own transcript. The common record is the
-      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/ale_run/base_interface/trajectory.py"><strong>trajectory</strong></a>, an ordered list
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/v1.1/ale_run/base_interface/trajectory.py"><strong>trajectory</strong></a>, an ordered list
       of <code>Step</code>s, each with:
     </p>
     <ul>
@@ -44,7 +44,7 @@
 
     <h2>How the normalization happens</h2>
     <p>
-      Each agent's <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/ale_run/base_interface/agent_deployer.py">deployer</a> owns the translation, in <code>parse_artifacts()</code>.
+      Each agent's <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/v1.1/ale_run/base_interface/agent_deployer.py">deployer</a> owns the translation, in <code>parse_artifacts()</code>.
       <code>claude_code</code>, for instance, reads its stream-JSON
       <code>transcript.jsonl</code> line by line: assistant events become agent
       steps carrying their tool calls, tool results become environment
@@ -108,7 +108,7 @@
       That is the architecture end to end. To launch a benchmark, start with
       <a href="/pages/providers.html">Run an experiment</a>. For a command-first
       Google Cloud setup, use the
-      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/main/docs/quickstart.md">quickstart</a>.
+      <a href="https://github.com/rdi-berkeley/agents-last-exam/blob/v1.1/docs/quickstart.md">quickstart</a>.
     </div>
   </article>
 

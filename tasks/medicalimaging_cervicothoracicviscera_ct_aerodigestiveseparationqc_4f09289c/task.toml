@@ -1,0 +1,36 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/medicalimaging_cervicothoracicviscera_ct_aerodigestiveseparationqc_4f09289c"
+keywords = ["medical-imaging", "segmentation", "slicer", "quantitative-qc"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 12288
+storage_mb = 12288
+
+[agent]
+user = "user"
+timeout_sec = 7200
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 1200
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 4
+memory_mb = 12288
+storage_mb = 12288
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

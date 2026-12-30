@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Magic Tower (mota-24.swf) - Ruffle 0.2.0</title>
+<script src="ruffle/ruffle.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  #game { position: fixed; inset: 0; }
+</style>
+</head>
+<body>
+<div id="game"></div>
+<script>
+  // Ruffle's own settings: start playing without a click, no "click to unmute" overlay over the
+  // game, the stage scaled to the window with black bars, and Ruffle's WebGL renderer. This
+  // machine has no GPU; with the default (wgpu) renderer Ruffle then covers the game with a
+  // notice to enable hardware acceleration at the first mouse-over.
+  window.RufflePlayer = window.RufflePlayer || {};
+  window.RufflePlayer.config = {
+    autoplay: "on", unmuteOverlay: "hidden", letterbox: "on", preferredRenderer: "webgl",
+  };
+  window.addEventListener("load", () => {
+    const player = window.RufflePlayer.newest().createPlayer();
+    player.style.width = "100%";
+    player.style.height = "100%";
+    document.getElementById("game").appendChild(player);
+    player.load("input/mota-24.swf");
+    player.focus();
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.8)
+project(ale_cell)
+find_package(ament_cmake REQUIRED)
+install(DIRECTORY urdf config launch DESTINATION share/${PROJECT_NAME})
+install(PROGRAMS scripts/cell_scene.py scripts/gen_moveit_config.py DESTINATION lib/${PROJECT_NAME})
+ament_package()

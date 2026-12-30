@@ -1,0 +1,4 @@
+cwbRotatingCylinderFvPatchVectorField.C
+cwbControlInterface.C
+
+LIB = $(CWB_LIBDIR)/libcwbControl

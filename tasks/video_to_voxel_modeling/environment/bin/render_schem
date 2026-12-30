@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/voxel-venv/bin/python /opt/voxel-tools/render_schem.py "$@"

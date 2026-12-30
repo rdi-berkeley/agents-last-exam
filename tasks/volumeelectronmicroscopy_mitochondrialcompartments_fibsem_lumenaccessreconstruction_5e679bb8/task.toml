@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/workspace/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/volumeelectronmicroscopy_mitochondrialcompartments_fibsem_lumenaccessreconstruction_5e679bb8"
+keywords = ["bioinformatics", "volume-electron-microscopy", "3d-slicer", "public-benchmark"]
+
+[environment]
+os = "linux"
+cpus = 8
+memory_mb = 24576
+storage_mb = 20480
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 5400
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 1800
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 8
+memory_mb = 24576
+storage_mb = 20480
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

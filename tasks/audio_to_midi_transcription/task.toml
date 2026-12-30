@@ -1,0 +1,35 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/audio_to_midi_transcription"
+keywords = ["audio", "music", "transcription", "midi"]
+
+[environment]
+os = "linux"
+cpus = 8
+memory_mb = 32768
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 172800
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 1800
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 2
+memory_mb = 4096
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

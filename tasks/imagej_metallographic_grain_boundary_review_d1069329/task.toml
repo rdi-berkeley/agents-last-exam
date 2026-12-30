@@ -1,0 +1,36 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/submission",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/imagej_metallographic_grain_boundary_review_d1069329"
+keywords = ["materials-science", "imagej", "microscopy", "instance-segmentation"]
+
+[environment]
+os = "linux"
+cpus = 2
+memory_mb = 4096
+storage_mb = 4096
+
+[agent]
+user = "user"
+timeout_sec = 4500
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 300
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 2
+memory_mb = 4096
+storage_mb = 4096
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

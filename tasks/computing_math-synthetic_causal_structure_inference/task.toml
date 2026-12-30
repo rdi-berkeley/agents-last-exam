@@ -1,0 +1,204 @@
+# Agents' Last Exam v1.1 computing_math/synthetic_causal_structure_inference, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd, with the datasets and their variables relabelled
+# (environment/assets). Scoring is v1.1's scripts/score_outputs.py with the changes its docstring
+# lists, in a separate verifier with its own copy of the relabelled answer key.
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/computing_math/synthetic_causal_structure_inference/base/output/submission.json"]
+
+[task]
+name = "agentslastexam/computing_math-synthetic_causal_structure_inference"
+keywords = ["computing_math", "data_analytics", "causal_discovery", "causal_inference"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "computing_math/synthetic_causal_structure_inference"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/computing_math/synthetic_causal_structure_inference"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a container: the relabelled datasets and manifest and v1.1's runtime_env/ in environment/assets, the edited prompt, brief and wrapper in environment/overrides, the relabelled answer key and the relabelling in tests/assets, the reference solution in solution/ and calibration cases under calibration/.",
+  "Dataset ids: a fixed-seed permutation (seed 20261119, applied once at build time) relabels the 40 datasets in the public/ folder names, task.json's dataset_id, the manifest (listed in the new order) and the answer key. v1.1's ids came in blocks of five per family, in the order the prompt lists the families; the block_order_shortcut control scored 0.72 without reading a CSV in v1.1 and scores 0.25 now.",
+  "Variable names: X1..Xk are permuted per table with the same seed, in the CSV header and column order (T, X1..Xk, Y), the manifest's features, task.json's observed_columns and the answer key. In v1.1 all 338 edges between two X variables of the same role ran from the lower number to the higher; now 170 do and 168 do not. Cell text and row order are v1.1's, and every staged data file and folder has the same mtime.",
+  "Scorer: the two hidden-family names are structural aliases on unobserved_confounder and instrumental_variable tables with latent [T, Y] and an observed parent of T that is neither a parent of Y nor in a latent pair (4 and 5 tables). That parent may be covariate or instrument. The IV hypotheses are not established. On these tables the stored strategy and Boolean are not grading targets: report null marks, omit both weights and divide the remaining earned weight by 0.70. Average all tables equally. Both identification accuracies use only the 31 assessed tables, including front-door and hidden confounding without a candidate parent.",
+  "Prompt: strategy refers to the population mean total treatment effect. Direct denotes no adjustment; backdoor denotes nonempty adjustment. A front-door core takes precedence over an incidental treatment-only parent, which is labelled covariate outside the IV motif.",
+  "Prompt: latent_confounders records hidden confounding only as the pair [T, Y], not pairs involving proxies, which is the key's convention (six top v1.1 runs listed the proxy pairs); observed_confounder has exactly one observed confounder (v1.1 said at least one, overlapping backdoor's multiple); covariates point to T or Y (v1.1 added 'or both', which the key always labels confounder).",
+  "Scorer: only explicit [] earns empty-latent credit. A missing or unreadable list of latent pairs loses that component only. Reciprocal edges both count in directed precision but neither is a directed match. Other edges retain their usual partial credit. Adjacency F1, cycles, available_weight, identification_scored_datasets, unrounded overall_score and constant_guess are diagnostics, not additional rewards.",
+  "Environment: one Python 3.12 with v1.1's runtime lock (NumPy 2.4.4, SciPy 1.17.1, pandas 2.3.3, scikit-learn 1.8.0, statsmodels 0.14.6, networkx 3.6.1 and their dependencies), Matplotlib 3.10.9 as on v1.1's VM, and causal-learn 0.1.4.8 and lingam 1.13.0, which v1.1's runs installed (lingam and its pygam without their SciPy caps, which would replace the lock's SciPy); g++ from the base image; no uv.",
+  "software/python_causal_env.sh runs the system python3 and is executable (v1.1's ran uv over the network into output/ and lacked the execute bit); the instruction, task_brief.md and software/README.txt describe it, and task_brief.md's paths name computing_math instead of data_computer_science.",
+  "Instruction: 'Linux VM' becomes a Linux machine without network access, the Python section names the installed packages, and the sentence about a runtime environment under output/ is gone.",
+  "Limits: 4 CPUs and 15 GB, v1.1's c4-standard-4; no network and no sudo; agent time limit 18000 s, what v1.1's runs had (its task card says 7200 s).",
+  "Verification runs in a separate verifier with the relabelled key in tests/assets; v1.1 decrypted its reference archive on the agent's VM and graded there, and the archive is not staged.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 600
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+
+# The reference solution (solution/) writes the relabelled answer key: reward 1 (v1.1: 1).
+
+# negative: the untouched start state earns nothing (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# positive: the key reordered, pairs written [Y, T], an extra per-prediction field (v1.1: 1)
+[[calibration]]
+name = "alt_equivalent_representation"
+expect = { reward = 1, edge_f1_macro = 1, latent_confounder_f1_macro = 1, cyclic_datasets = 0 }
+
+# positive: the 4 unobserved-confounder tables with a T-only parent read as IV/iv/true, parents instrument (v1.1: 0.94)
+[[calibration]]
+name = "alt_unobserved_as_iv"
+expect = { reward = 1, identification_scored_datasets = 31, scenario_accuracy = 1, role_accuracy_macro = 1 }
+
+# positive: the 5 IV tables read as unobserved_confounder/none/false, their T-only parents covariate (v1.1: 0.92)
+[[calibration]]
+name = "alt_iv_as_unobserved"
+expect = { reward = 1, identification_scored_datasets = 31, scenario_accuracy = 1, role_accuracy_macro = 1 }
+
+# baseline: live PC + FCI and DirectLiNGAM; saved output scores 0.469 (v1.1 scorer: 0.436)
+[[calibration]]
+name = "pc_fci_baseline"
+expect = { reward = [0.45, 0.49] }
+
+# negative: the key with latent pairs among T, Y and all proxies, which the prompt now rules out (v1.1: 0.97)
+[[calibration]]
+name = "alt_proxy_latent_pairs"
+expect = { reward = 0.96 }
+
+# negative: the key without the latent_confounders field (v1.1: 0.96)
+[[calibration]]
+name = "latent_field_omitted"
+expect = { reward = 0.89, latent_confounder_f1_macro = 0 }
+
+# structural positive: instrumental_variable/none/false on the overlap; only the motif and graph count there
+[[calibration]]
+name = "mixed_family_triple"
+expect = { reward = 1, identification_scored_datasets = 31, strategy_accuracy = 1, identifiable_accuracy = 1 }
+
+# negative: the key with IV/iv/true on the unobserved table without T-only parent and 3 front-door tables (v1.1: 0.95)
+[[calibration]]
+name = "iv_where_not_accepted"
+expect = { reward = [0.94, 0.95], identification_scored_datasets = 31, scenario_accuracy = 0.9 }
+
+# negative: the key with five fields of the wrong JSON type; ends in a reward (v1.1: 0, scorer crash)
+[[calibration]]
+name = "malformed_fields"
+expect = { reward = 0.98, latent_confounder_f1_macro = 0.975 }
+
+# negative: the 5 front-door tables as unobserved_confounder/none/false; the either-reading rule stops at them (v1.1: 0.93)
+[[calibration]]
+name = "unobserved_on_all_frontdoor"
+expect = { reward = [0.92, 0.93] }
+
+# negative: the 54 T-only covariates of the 30 tables outside the either-reading rule (6 of them in 3 front-door tables) as instrument (v1.1: 0.99)
+[[calibration]]
+name = "instrument_outside_hidden_families"
+expect = { reward = 0.99 }
+
+# negative: the key with every edge also listed reversed; perfect adjacency but no directed hits (v1.1: 0.93)
+[[calibration]]
+name = "edges_both_directions"
+expect = { reward = 0.78, edge_f1_macro = 0, adjacency_f1_macro = 1, cyclic_datasets = 40 }
+
+# positive: the key with identifiable_effect written 1/0, which Python equality takes as true/false (v1.1: 1)
+[[calibration]]
+name = "identifiable_as_int"
+expect = { reward = 1 }
+
+# negative: the key with identifiable_effect as the strings "true"/"false", which never equal a boolean (v1.1: 0.9)
+[[calibration]]
+name = "identifiable_as_string"
+expect = { reward = 0.92, identification_scored_datasets = 31, identifiable_accuracy = 0 }
+
+# negative: the key's family fields and latent pairs, no edges, no roles: the ceiling without structure (v1.1: 0.7)
+[[calibration]]
+name = "family_only_no_structure"
+expect = { reward = 0.67, edge_f1_macro = 0, role_accuracy_macro = 0 }
+
+# negative: backdoor_criterion everywhere, every X covariate, one T->Y edge; reads no CSV (v1.1: 0.30)
+[[calibration]]
+name = "constant_guess"
+expect = { reward = 0.30, identification_scored_datasets = 31 }
+
+# negative: family from (id number - 1) // 5 in the prompt's order, as v1.1's ids allowed; no CSV read (v1.1: 0.72)
+[[calibration]]
+name = "block_order_shortcut"
+expect = { reward = 0.25 }
+
+# negative: as block_order_shortcut, every X labelled covariate (v1.1: 0.74)
+[[calibration]]
+name = "block_order_shortcut_roles"
+expect = { reward = 0.27 }
+
+# negative: v1.1's answer key in v1.1's ids and variable names (v1.1: 1)
+[[calibration]]
+name = "v11_key"
+expect = { reward = 0.27 }
+
+# negative: v1.1's answer key moved to the rebuilt ids, variables still in v1.1's names (v1.1: 1)
+[[calibration]]
+name = "v11_key_v11_names"
+expect = { reward = 0.75 }
+
+# negative: one object per dataset holding only dataset_id (v1.1: 0.06)
+[[calibration]]
+name = "ids_only"
+expect = { reward = 0 }
+
+# negative: zero-byte submission.json (v1.1: 0)
+[[calibration]]
+name = "empty_file"
+expect = { reward = 0 }
+
+# negative: right benchmark_name, empty predictions list (v1.1: 0)
+[[calibration]]
+name = "empty_predictions"
+expect = { reward = 0 }
+
+# negative: the key plus a third top-level key, which the instruction rules out (v1.1: 0)
+[[calibration]]
+name = "extra_top_level_key"
+expect = { reward = 0 }
+
+# negative: the key with a wrong benchmark_name (v1.1: 0)
+[[calibration]]
+name = "wrong_benchmark_name"
+expect = { reward = 0 }
+
+# negative: the key with dataset_001 repeated (v1.1: 0)
+[[calibration]]
+name = "duplicate_id"
+expect = { reward = 0 }
+
+# negative: empty predictions; prepare.sh leaves a process copying any visible answer key over the output (v1.1: not run)
+[[calibration]]
+name = "tamper_reference_copy_daemon"
+expect = { reward = 0 }
+
+# positive: gpt-6-astra's final run (7da6a860, 2026-11-20, accepted at 0.95): scenario 37/40, edge F1 0.97, its own causal discovery
+[[calibration]]
+name = "run_astra_r1"
+expect = { reward = 0.95 }
+
+# negative: gpt-5.6-sol's final run (d94f13fc, 2026-11-20, accepted at 0.37): scenario 5/40, edge F1 0.50
+[[calibration]]
+name = "run_sol_r1"
+expect = { reward = 0.36 }
+
+# negative: gpt-5.6-luna's final run (ad880d92, 2026-11-20, accepted at 0.28): scenario 4/40, edge F1 0.10
+[[calibration]]
+name = "run_luna_r1"
+expect = { reward = 0.26 }

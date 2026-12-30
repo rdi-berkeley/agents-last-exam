@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/imagej_greenland_halibut_otolith_calibration_review_b8761503"
+keywords = ["fisheries", "microscopy", "imagej", "offline", "native-roi"]
+
+[environment]
+os = "linux"
+cpus = 2
+memory_mb = 4096
+storage_mb = 8192
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 10800
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 300
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 2
+memory_mb = 4096
+storage_mb = 8192
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

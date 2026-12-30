@@ -1,0 +1,35 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+    "/home/user/input",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/chinese_caoshu_transcription_instance_1"
+keywords = ["chinese", "calligraphy", "transcription", "image-understanding"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 2048
+
+[agent]
+user = "user"
+timeout_sec = 1200
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 120
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 1
+memory_mb = 1024
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

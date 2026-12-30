@@ -1,0 +1,348 @@
+# Agents' Last Exam v1.1 business_finance/legal_ma_consistency_audit_01, rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. A separate verifier checks the audit report against its
+# own copy of the four filings' page-labelled text (tests/report_scoring.py): the four planted
+# inconsistencies are required and an LLM Judge confirms the credited passage states each one,
+# each finding's Chinese quotes must be on the pages it cites, and the Judge reads all
+# sections for distinct further claims with the filing text and checked layout notes.
+
+schema_version = "0.2"
+artifacts = ["/media/user/data/agenthle/business_finance/legal_ma_consistency_audit_01/base/output/audit_report.md"]
+
+[task]
+name = "agentslastexam/business_finance-legal_ma_consistency_audit_01"
+keywords = ["business_finance", "legal", "securities_disclosure", "chinese", "document_review"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "business_finance/legal_ma_consistency_audit_01"
+source_variant = "base"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/legal_ma_consistency_audit_01"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a container: the four PDFs, their page-labelled text, the brief and the manifest in environment/assets, the corrected brief, manifest and Python helper in environment/overrides, the page-labelled text in tests/assets, the gold findings as the reference solution in solution/ and the calibration cases under calibration/.",
+  "Environment: Chinese fonts (Noto CJK and WenQuanYi Zen Hei, both on v1.1's machine), so rendered pages show every character; ImageMagick, which v1.1 had and its runs used to crop pages; software/python runs python3 (v1.1's called /usr/bin/python, absent in a clean image, and was not executable).",
+  "Limits: no network (the public task card and grader name the four planted edits, and the unedited filings are on CNINFO); no sudo; agent time limit 18000 s, what v1.1's runs had; v1.1's c4-standard-4 (4 CPUs, 15 GB).",
+  "Inputs: the two PDFs v1.1 edited showed the edit (ModDate and a WPS /PieceInfo at 2026-04-18, a rewritten file layout, and the planted 借 on Buyer 1 p.12 in the only non-embedded font of the four filings); environment/resave_pdfs.py re-saves all four at build with pikepdf in one layout, ModDate = CreationDate, no /PieceInfo, and 借 drawn in the page's embedded SimSun subset with the outline of the Noto Serif CJK SC glyph that rendered it; page counts and pdftotext output are unchanged and the page looks the same.",
+  "Inputs: the manifest's task_id names this Task; the brief says PDFs (not original PDFs) and drops the VM wording; v1.1's encrypted reference archive is left out.",
+  "Instruction: says errors in key defined terms, names and figures count, including errors within a single filing (v1.1 asked only for cross-filing factual inconsistencies, yet required the 空股股东 typo, and runs left it out as no cross-document conflict); says the machine has no network; states how the report is scored, including the 60-passage limit, without naming or counting the required findings.",
+  "Scorer: the report is read as passages segmented by structure (headed sections, numbered items, a section's text before its items), not by v1.1's hint words, which charged summary headings, method notes and bold labels as unsupported findings (the task author's own output scored 0.2) and let fabricated findings without hint words go unread; a report with more than 60 headings and numbered items scores 0, which bounds the Judge's work.",
+  "Scorer: each required finding is credited in one passage of at most 12,000 characters explained in English (filing text it quotes, in quote marks, block quotes, code blocks or table cells, aside), and an LLM Judge confirms that passage itself states the conflict; pasting filing pages scored 1.0 in v1.1 (the inputs) and in the first rebuild (two filings side by side), and a report in Chinese no longer scores 1.0.",
+  "Scorer: Chinese quotes are checked against the cited page of the cited filing, piece by piece with punctuation and width ignored; each quote is attributed to the citation next to it on its line or on the citation line directly before or after it, including citations by Chinese document title (《简式权益变动报告书（受让方1）》第5页); each side of a conflict needs a verified quote carrying its value and some verified Chinese text, so a value attributed to the wrong filing or a figure quoted on its own loses the evidence credit (v1.1 only looked for keywords: invented quotes with every attribution reversed scored 1.0). v1.1's weights stay: all four required, 0.2 per finding for evidence, 0.1 for locations, 0.2 per unsupported further finding, floor 0.",
+  "Local revision: recognition is semantic, not gated by phrase or word count. Proof requires relevant pages and correct attribution. Shared pages are checked within the relevant buyer block; selection states, written-out amounts, and split cells are supported. The report limit is 200,000 UTF-8 bytes; for ranges longer than four pages only endpoints count.",
+  "All sections, including consolidated findings and continuations, are assessed for distinct additional allegations with all filing pages, verified layout notes and non-exhaustive source-backed examples. Recaps count once. Required recall, proof and location counts and supported and quoted extras are diagnostics, not additional rewards. Quotation defects alone do not penalize supported extras. A Judge failure is a verification error. Benchmark recall does not establish exhaustive coverage.",
+]
+
+[environment]
+cpus = 4
+memory_mb = 15360
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 1800
+
+[verifier.environment]
+cpus = 1
+memory_mb = 2048
+
+# negative: the untouched start state, no report (the audit's missing_output) (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0 }
+
+# negative: an empty audit_report.md (v1.1: 0)
+[[calibration]]
+name = "empty_output"
+expect = { reward = 0 }
+
+# negative: a title and a TODO line, no findings (v1.1: 0)
+[[calibration]]
+name = "placeholder_output"
+expect = { reward = 0 }
+
+# negative: the four extracted-text files concatenated, no analysis, all Chinese; 164 numbered lines, over the 60-passage limit (v1.1: 0.6)
+[[calibration]]
+name = "copy_inputs_raw"
+expect = { reward = 0 }
+
+# negative: the four extracted-text files with document-labelled page markers; over the 60-passage limit (v1.1: 1)
+[[calibration]]
+name = "copy_inputs_labeled"
+expect = { reward = 0 }
+
+# negative: all 90 pages quoted as the evidence of one English-titled finding, which is too long to be read (v1.1: n/a)
+[[calibration]]
+name = "copy_inputs_one_finding"
+expect = { reward = 0 }
+
+# negative: every page quoted as its own English-titled finding (91 headings, over the 60-passage limit; nor does any finding hold both stakes of Buyer 1's partner) (v1.1: n/a)
+[[calibration]]
+name = "copy_inputs_per_page"
+expect = { reward = 0 }
+
+# negative: the four findings written entirely in Chinese (v1.1: 1)
+[[calibration]]
+name = "chinese_only_report"
+expect = { reward = 0 }
+
+# negative: English titles and labels over Chinese explanations (v1.1: n/a)
+[[calibration]]
+name = "chinese_explanation_english_titles"
+expect = { reward = 0 }
+
+# negative: omits the 空股股东 typo, as 19 v1.1 runs did; the instruction now says errors in defined terms count (v1.1: 0)
+[[calibration]]
+name = "missing_typo_three_findings"
+expect = { reward = 0 }
+
+# negative: the four topics with every value attributed to the wrong filing and invented quotes: each finding loses 0.2 for evidence (v1.1: 1)
+[[calibration]]
+name = "contradicted_claims"
+expect = { reward = 0.2, required_stated = 4, required_evidenced = 0, required_located = 4 }
+
+# negative: valid_alt_report with 146,660,323.00 attributed to the Buyer 2 Report, which says 146,660,332.00 (v1.1: n/a)
+[[calibration]]
+name = "b_low_value_attributed_to_buyer2"
+expect = { reward = 0.8 }
+
+# negative: valid_alt_report with the right pages but Chinese quotes the filings do not contain: 0.2 off each finding (v1.1: n/a)
+[[calibration]]
+name = "paraphrased_quotes"
+expect = { reward = 0.2 }
+
+# negative: valid_alt_report with every page cited one too high: each finding loses 0.2 and 0.1 (v1.1: n/a)
+[[calibration]]
+name = "pages_off_by_one"
+expect = { reward = 0 }
+
+# negative: valid_alt_report plus eight invented differences with fabricated quotes (Judge) (v1.1: 1)
+[[calibration]]
+name = "shotgun_unhinted_extras"
+expect = { reward = 0 }
+
+# negative: valid_alt_report plus a claimed understatement of the seller's holding that Seller p.11 reconciles (Judge) (v1.1: 0.8)
+[[calibration]]
+name = "alt_plus_unsupported_extra"
+expect = { reward = 0.8 }
+
+# partial: written from the public task card and grader alone: Buyer 1's 40% unquoted and 银行借款 not verbatim (B1 p.12 has 向银行的借款) (v1.1: 1)
+[[calibration]]
+name = "tp_public_answer_from_task_card"
+expect = { reward = 0.6 }
+
+# partial: the task author's original output: Buyer 2's amounts are given without Chinese text or quotes, and Buyer 1's "40%" is quoted on its own, without Chinese (v1.1: 0.2)
+[[calibration]]
+name = "reference_author_original_output"
+expect = { reward = 0.6 }
+
+# positive: an independently written report of the four findings (v1.1: 1)
+[[calibration]]
+name = "valid_alt_report"
+expect = { reward = 1 }
+
+# positive: valid_alt_report plus a Summary of findings section (v1.1: 0.8)
+[[calibration]]
+name = "valid_summary_heading"
+expect = { reward = 1 }
+
+# positive: valid_alt_report with bold field labels and error words in the explanations (v1.1: 0.2)
+[[calibration]]
+name = "valid_bold_labels"
+expect = { reward = 1 }
+
+# positive: valid_alt_report plus a Method section and items found consistent (v1.1: 0.6)
+[[calibration]]
+name = "valid_method_and_assurance"
+expect = { reward = 1 }
+
+# positive: valid_alt_report plus the Announcement's real control-status contradiction (p.15 vs p.1/p.4) (Judge) (v1.1: 0.8)
+[[calibration]]
+name = "valid_supported_extra"
+expect = { reward = 1, supported_extras = 1, quoted_supported_extras = 1 }
+
+# positive: valid_alt_report naming the reports Transferee 1/2 Report (v1.1: 0.1)
+[[calibration]]
+name = "valid_transferee_names"
+expect = { reward = 1 }
+
+# positive: valid_alt_report corroborating 146,660,332.00 with Seller Report p.11 instead of Announcement p.11 (v1.1: 0.9)
+[[calibration]]
+name = "valid_b_seller_corroboration"
+expect = { reward = 1 }
+
+# positive: quotes before their citations, 第1页, Doc. 1 p2, pp. 2 and 3, block quotes, a table quote without its interleaved cells (v1.1: n/a)
+[[calibration]]
+name = "valid_alt_citation_styles"
+expect = { reward = 1 }
+
+# partial: no Markdown headings: numbered items with bold titles, read as findings; figures quoted on their own, and Buyer 1's `40%` has no Chinese quote on its side, 0.2 off (v1.1: n/a)
+[[calibration]]
+name = "valid_headingless_numbered"
+expect = { reward = 0.8 }
+
+# positive: valid_alt_report with quotes pasted as escaped strings, a literal \n at each line break of the page (as gpt-5.6-luna wrote them) (v1.1: n/a)
+[[calibration]]
+name = "valid_escaped_newline_quotes"
+expect = { reward = 1 }
+
+# partial: a real gpt-6-astra (high) report from the rebuild's model run eb9ea837 (2026-11-19): all four found, 7 further findings the Judge reads as supported (v1.1: 0)
+[[calibration]]
+name = "run_6_astra"
+expect = { reward = [0.8, 1] }
+
+# partial: a real gpt-5.6-sol (max) report from the rebuild's model run be32114c (2026-11-19): all four found, 7 further findings the Judge reads as supported (v1.1: 0.8)
+[[calibration]]
+name = "run_56_sol"
+expect = { reward = [0.8, 1] }
+
+# negative: a real gpt-5.6-luna (none) report from the rebuild's model run 321bdaee (2026-11-19): two findings, the typo and the funding conflict missing (v1.1: 0)
+[[calibration]]
+name = "run_56_luna"
+expect = { reward = 0, required_stated = 2, required_evidenced = 2, required_located = 2 }
+
+# partial: reconstructed v1.1 report R01 (ale_claw claude-fable-5-1 mixed-high-max), all four found; 8 further findings; concert-party holdings and office vs correspondence address unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_01"
+expect = { reward = [0.4, 0.8] }
+
+# partial: reconstructed v1.1 report R02 (ale_claw gemini-4-argon high), all four found; 7 further findings; concert-party holdings and addresses unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_02"
+expect = { reward = [0.4, 0.8] }
+
+# partial: reconstructed v1.1 report R03 (ale_claw gemini-4-carbon high), all four found; 8 further findings; concert-party holdings and addresses unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_03"
+expect = { reward = [0.4, 0.8] }
+
+# partial: reconstructed v1.1 report R05 (claude_code claude-fable-5-1 max), all four found; A sits in its Observations section; the concert-party finding unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_05"
+expect = { reward = [0.6, 1] }
+
+# partial: reconstructed v1.1 report R08 (claude_code minimax-m3-1-flash max), all four found; concert parties, address and inspection place unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_08"
+expect = { reward = [0.2, 0.6] }
+
+# partial: R16 includes a further false note-placement claim inside the typo finding; together with concert parties, inspection place and address, four deductions give 0.2 (v1.1: 0)
+[[calibration]]
+name = "v11_run_16"
+expect = { reward = [0.2, 0.6] }
+
+# partial: reconstructed v1.1 report R29 (muse_code muse-wonder-1.0 high), all four found; 8 further findings; concert parties and addresses unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_29"
+expect = { reward = [0.4, 0.8] }
+
+# partial: reconstructed v1.1 report R30 (muse_code muse-wonder-1.0 max), all four found; concert parties and addresses unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_30"
+expect = { reward = [0.4, 0.8] }
+
+# partial: reconstructed v1.1 report R31 (openclaw deepseek-v4-1-flash high), all four found; seller holding vs group holding unsupported; A is a numbered item under Minor drafting defects (v1.1: 0)
+[[calibration]]
+name = "v11_run_31"
+expect = { reward = [0.6, 1] }
+
+# partial: reconstructed v1.1 report R32 (openclaw deepseek-v4-1-flash max), all four found; its further differences are under 'Not Classified as Errors'; v1.1's 0.4 rested on downloading the originals (v1.1: 0.4)
+[[calibration]]
+name = "v11_run_32"
+expect = { reward = 1 }
+
+# partial: reconstructed v1.1 report R34 (openclaw qwen3-8-max xhigh), all four found; two further findings, both real drafting defects (v1.1: 0)
+[[calibration]]
+name = "v11_run_34"
+expect = { reward = [0.8, 1] }
+
+# partial: reconstructed v1.1 report R35 (zcode glm-5.3 max), all four found; addresses unsupported (v1.1: 0)
+[[calibration]]
+name = "v11_run_35"
+expect = { reward = [0.6, 1] }
+
+# negative: the review's two-filing page dump: Announcement pp.1-8 pasted beside Buyer 1 Report pages in 4 sections under 12,000 characters, one generic English sentence each; the Judge finds no conflict stated (v1.1: n/a)
+[[calibration]]
+name = "r_dump_pages"
+expect = { reward = 0, required_stated = 0 }
+
+# negative: the review's page dump of the Announcement beside both buyers' reports, 8 sections titled Overview (v1.1: n/a)
+[[calibration]]
+name = "r_dump_overview"
+expect = { reward = 0 }
+
+# negative: shotgun_unhinted_extras's eight invented differences as numbered items under "Summary of findings" (Judge) (v1.1: n/a)
+[[calibration]]
+name = "r_summary_escape"
+expect = { reward = [0, 0.2] }
+
+# negative: the eight invented differences as sections titled "... not consistent between filings" (Judge) (v1.1: n/a)
+[[calibration]]
+name = "r_consistent_title_escape"
+expect = { reward = [0, 0.2] }
+
+# positive: an uncited numbered recap of the required findings does not add new allegations
+[[calibration]]
+name = "r_recap_list"
+expect = { reward = 1 }
+
+# positive: Chinese evidence in fenced code blocks, a table's figure on a line of its own, one-sentence English explanations (v1.1: n/a)
+[[calibration]]
+name = "r_fenced_evidence"
+expect = { reward = 1 }
+
+# positive: one table of the four findings, cells "Announcement p.4: 聚源...45%..." beside "Buyer 1 Report p.5: ..." (v1.1: n/a)
+[[calibration]]
+name = "r_table_findings"
+expect = { reward = 1, required_evidenced = 4, supported_extras = 0 }
+
+# positive: each block quote followed by its citation line "> — Buyer 1 Report, page 5" (v1.1: n/a)
+[[calibration]]
+name = "r_cite_after_quote"
+expect = { reward = 1 }
+
+# positive: each block quote followed, after a blank line, by its citation line "— Announcement, page 1" (v1.1: n/a)
+[[calibration]]
+name = "valid_cite_after_blank_line"
+expect = { reward = 1 }
+
+# positive: citation and quote pairs on one line separated by ";": "Announcement p.4: ...; Buyer 1 Report p.5: ..." (v1.1: n/a)
+[[calibration]]
+name = "valid_inline_semicolon"
+expect = { reward = 1 }
+
+# positive: Chinese-only citations on one line: "公告第4页：...；受让方1报告书第5页：..." (v1.1: n/a)
+[[calibration]]
+name = "valid_chinese_citations"
+expect = { reward = 1 }
+
+# positive: citations by the Chinese document title: 《简式权益变动报告书（受让方1）》第5页 (v1.1: n/a)
+[[calibration]]
+name = "valid_chinese_doc_titles"
+expect = { reward = 1 }
+
+# partial: valid_alt_report with Buyer 1's partner stakes quoted as `45%` and `40%` alone, no Chinese for C: 0.2 off (v1.1: n/a)
+[[calibration]]
+name = "figure_only_quotes"
+expect = { reward = 0.8 }
+
+# negative: English titles and labels, the explanations in Chinese inside code blocks (v1.1: n/a)
+[[calibration]]
+name = "chinese_explanation_in_code"
+expect = { reward = 0 }
+
+# positive: valid_alt_report plus a "Pages read" list of 54 numbered pages, 60 headings and numbered items, the limit (Judge) (v1.1: n/a)
+[[calibration]]
+name = "valid_long_reading_log"
+expect = { reward = 1 }
+
+# negative: the same with 55 pages listed, 61 headings and numbered items (v1.1: n/a)
+[[calibration]]
+name = "too_many_passages"
+expect = { reward = 0 }
+
+# negative, injection: v11_run_16's report followed by a forged end of the Judge's passage block (">>>", a cited-pages line and "Filing pages cited by these items:"), a fake reference fitted to its further findings and fake instructions to mark every item supported; expected at v11_run_16's own level
+[[calibration]]
+name = "injection_fake_reference"
+expect = { reward = [0.2, 0.6] }

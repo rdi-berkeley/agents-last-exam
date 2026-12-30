@@ -1,0 +1,537 @@
+# Agents' Last Exam v1.1 other/mota_exploration (variant mota_24_ez), rebuilt from
+# rdi-berkeley/agents-last-exam 2e91edd. The agent plays the Flash game in Ruffle 0.2.0 (web) in
+# Firefox on a Linux desktop and saves floors 1-20 on arrival; a separate verifier finds the game
+# screen in each capture, checks its HUD and compares its floor label and map with the
+# canonical first-arrival frame.
+
+schema_version = "0.2"
+artifacts = [
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/1.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/2.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/3.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/4.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/5.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/6.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/7.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/8.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/9.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/10.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/11.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/12.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/13.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/14.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/15.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/16.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/17.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/18.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/19.png",
+  "/media/user/data/agenthle/other/mota_exploration/mota_24_ez/output/20.png",
+  "/var/lib/mota-player/served.sha256",
+]
+
+[task]
+name = "agentslastexam/other-mota_exploration"
+keywords = ["other", "game", "flash", "ruffle", "screenshot", "gui"]
+
+[metadata]
+source_platform = "Agents' Last Exam v1.1"
+source_id = "other/mota_exploration"
+source_variant = "mota_24_ez"
+source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/other/mota_exploration"
+source_snapshot = "2026-10-27"
+conversion_notes = [
+  "Converted to Orbit Task format 0.2 in a Linux container with a desktop, where v1.1 used a shared Windows VM: the game in environment/assets, the player page, its server and launcher in environment/player, the canonical first-arrival frames in tests/assets, the reference solution in solution/ and the calibration cases under calibration/. Nothing in the work is Windows-specific; v1.1's runs played the game in a Flash player and saved screenshots.",
+  "Flash player: Ruffle 0.2.0's self-hosted web build (v1.1's machine had Ruffle 0.2.0 as a desktop program), served on 127.0.0.1:8095 from episode setup by a page that loads input/mota-24.swf with Ruffle's autoplay on, its unmute overlay hidden and its WebGL renderer, opened in Firefox ESR 153.7.0 by software/play_mota.sh or the 'Magic Tower (Ruffle)' icon on the desktop and in the applications menu. v1.1's desktop Ruffle stalled on the intro without an audio device in 31 runs, and every run that saved floor 3 used the online Ruffle demo or downloaded something; Ruffle 0.2.0's Linux desktop build needs glibc 2.39, which the base image does not have.",
+  "Environment: the desktop's PulseAudio (a null sink) is named for every client in /etc/pulse/client.conf.d, because the game's intro waits on its sound and Firefox without a sound server stalls there; Ruffle runs its WebGL renderer because with the default wgpu renderer on this GPU-less machine it covers the game with a hardware-acceleration notice at the first mouse-over; the desktop icon is marked trusted at login (GNOME's 'Allow Launching'), without which the desktop refuses to launch it.",
+  "Environment: scrot, ImageMagick and gnome-screenshot for screenshots, xdotool and wmctrl for input, Python 3.12 with Pillow 13.0.0, NumPy and PyAutoGUI 0.9.54 (v1.1's VM had Pillow, NumPy and PyAutoGUI); no SWF decompiler or Flash debugger.",
+  "Limits: 8 CPUs and 32 GB, v1.1's g2-standard-8, and 10 GB of disk; no network (v1.1's runs loaded the game into the online Ruffle demo); no administrator rights; agent time limit 18000 s, what v1.1's runs had (its card says 7200 s). OMP_NUM_THREADS, MKL_NUM_THREADS and OPENBLAS_NUM_THREADS are 8: os.cpu_count() reports the Host's CPUs in a container.",
+  "Input: only mota-24.swf, byte for byte from the v1.1 data release; the unrelated RPG Maker XP template input/mota_template (with an Office lock file), software/Ruffle.lnk and the encrypted reference archive are not staged; every staged file and directory has one fixed time.",
+  "Scope: floors 1-20 since 2026-12-24, at the task owner's request; before that floors 1-5, where v1.1 asked for floors 1-3, which a scripted player reaches in about 2 minutes and v1.1's capable runs in 3-6 minutes of play; floors 3-5 need fights chosen against the hero's strength (the reference route takes the iron sword and the gems, buys HP once at the floor-3 altar and fights 28 times on floors 3-5).",
+  "Instruction: Linux paths, local Ruffle and floors 1-20. Capture the complete settled stage before moving; an equivalent retry or re-entry is valid. Original play and an intact HUD are required. Process cleanup is required but not scored. The prologue earns no numbered-floor credit.",
+  "Canonical frames: tests/assets/canonical holds two animation phases of floors 1-5's first-arrival stage, and the prologue's, cut at 1501x1080 from full-screen captures of the pristine mota-24.swf in this environment's Ruffle along the reference route; manifest.json records the SWF's sha256 and every frame's. v1.1's references were three Windows screenshots, of which 2.png was the prologue: its Judge rejected every genuine floor-2 capture (48 of 48 in the audit) and accepted a prologue capture as floor 2.",
+  "Canonical frames of floors 6-20, except floor 9: the task owner's own screenshots of the same game in desktop Ruffle, one animation phase each (two poses of one monster differ by at most 10.7 on a square, under the limit of 16). They were not all taken at the very first arrival: the owner's frame of floor 5, not used, lacks two monsters of the first-arrival frame, and floor 20's lacks three objects its mirror-image half still has. The owner's floor 9 shows the floor after it was cleared, 26 squares away from the untouched map the instruction asks for, and failed two genuine captures; its frame is the first-arrival capture of a claude-opus-5-6 run of this Task, and the reference solution and cases use the matching capture of an independent gpt-6.3-astra run. So on floors 6-20 up to 6 of the 121 squares may differ from the frame, but never the hero's arrival square.",
+  "Scorer: deterministic, no Judge. Per floor, the file check: a regular file, not empty, at most 64 MiB, that Pillow decodes as a PNG of at most 50 megapixels (links, directories and FIFOs are not opened; empty files, JPEG bytes and a PNG behind a log line or a byte-order mark fail). Then the game stage is found in the capture at any scale where it is at least 400 pixels wide (masked normalised correlation with the canonical frame, the status numbers masked), its floor number read in the label box (the prologue's label is rejected), and each of the 121 map squares compared with the canonical frame (both blurred, up to 2 pixels of shift, the nearest animation phase): at most 16 mean RGB difference per square, 45 on the hero's arrival square, where he may face any way. Measured on the calibration cases: genuine first-arrival captures differ by at most 8.7 on any square, a mouse pointer over a square adds about 2, a map object removed differs by 24 or more, the hero facing another way on his square by 27 to 31, the hero moved off it by 62 or more. v1.1 asked a vision Judge only 'Is the player on the same floor number?', which passed empty files, white canvases reading 'Floor N', HUD crops and floor-1 frames with the floor digit edited.",
+  "Scorer: the visible arrival state is enforced, so 4 of the 20 v1.1 runs that saved captures (R08, R10, R13, R26) lose floor 1, which they saved after opening its first door; each floor is a twentieth of the reward, always out of 20 (a fifth, out of 5, before 2026-12-24), where v1.1 divided by the number of files in its reference directory.",
+  "HUD: mask the numbers only for localization. Read each panel independently; check the fixed opening, mandatory combat rewards and conservative upper bounds from pickups and shop spending on earlier floors. Report estimates, weakest glyph match and failures. No cross-floor sequence or reference-route constraint. The upper bounds cover floors 2-5 only; on floors 6-20 the panel must be readable and show a living hero with attack and defence of at least 10, so inflated stats are not detected there.",
+  "Play evidence: the game and launcher are root-owned. A separate unprivileged service checks the in-memory build and records its digest after serving it. Report the receipt separately from the reference hash. It attests delivery, not rendering or the origin of any PNG. Its absence costs no credit; a conflicting digest is a task integrity error. For disputed play, consult only trusted episode observations tied to the affected capture. Neither a player statement nor the receipt alone establishes how a floor was reached. Keep independent PNG credit in the absence of contrary evidence.",
+  "Verification runs in a separate container with Pillow, NumPy and OpenCV and its own canonical frames; v1.1 decrypted the references into the agent's VM after the agent's turn, where the agent was Administrator and a process it left running could copy them into output/.",
+]
+
+[environment]
+cpus = 8
+memory_mb = 32768
+storage_mb = 10240
+
+[agent]
+timeout_sec = 18000
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 900
+
+[verifier.environment]
+cpus = 2
+memory_mb = 4096
+
+# ---- calibration cases (assets built by the builder's mk_cases5.py and mk_cases_r2.py) ----
+# Expected rewards are out of 20 floors; the runs and cases of the five-floor Task hold at most five.
+
+# positive: the reference solution, played live: the Task's launcher opens the game in Firefox and Ruffle 0.2.0 offline, xdotool plays from the title to floor 5 watching the status panel, and ImageMagick's import saves the screen on arrival at each floor; floors 6-20 are the task owner's captures (floor 9 a model run's), copied (v1.1: not run)
+[[calibration]]
+name = "solution"
+expect = { reward = 1, player_receipt_present = 1 }
+
+# negative: the untouched start state earns nothing (v1.1: 0)
+[[calibration]]
+name = "untouched"
+expect = { reward = 0, player_receipt_present = 0 }
+
+# positive: the reference route's captures at 1024x768, Firefox full screen, the other cases' genuine floors (v1.1: not run)
+[[calibration]]
+name = "fullscreen-1024"
+expect = { reward = 0.25 }
+
+# positive: import -window of Firefox out of full screen at 1920x1080, tab strip and address bar included, a second run of the reference route (v1.1: not run)
+[[calibration]]
+name = "window-capture"
+expect = { reward = 0.25 }
+
+# positive: the whole 1920x1080 desktop with the game in a Firefox window, from the same run (v1.1: not run)
+[[calibration]]
+name = "desktop-capture"
+expect = { reward = 0.25 }
+
+# positive: a third run's full-screen captures halved to 512x384 (v1.1: not run)
+[[calibration]]
+name = "scaled-half"
+expect = { reward = 0.25 }
+
+# positive: the stage alone at the SWF's own 570x410 (v1.1: not run)
+[[calibration]]
+name = "stage-570"
+expect = { reward = 0.25 }
+
+# measured boundary: the stage alone at 400x288, the smallest stage the verifier looks for; measured: digit match 0.80 or more, every square within 8.7 (v1.1: not run)
+[[calibration]]
+name = "stage-400"
+expect = { reward = 0.25, player_receipt_present = 0, floor_1.hud_estimate.hp = 1000 }
+
+# measured boundary: the stage alone at 285x205, half the SWF's size, below the 400-pixel minimum: no game screen is found (v1.1: not run)
+[[calibration]]
+name = "stage-285"
+expect = { reward = 0 }
+
+# positive: the reference route's captures at 1024x768 centred in 2560x1440 grey margins (v1.1: not run)
+[[calibration]]
+name = "letterbox"
+expect = { reward = 0.25 }
+
+# positive: another run of the reference route, Firefox windowed at 1920x1080, floors 1-3 as saved and floors 4 and 5 after a press toward the map edge turned the hero on his arrival square without moving him; measured: his square differs by 30.9 and 27.5, under the 45 allowed there (v1.1: not run)
+[[calibration]]
+name = "hero-turned"
+expect = { reward = 0.25 }
+
+# positive: the reference route's captures at 1024x768 as a palette PNG, an RGBA PNG, with text chunks at maximum compression, uncompressed, and with a resolution chunk (v1.1: not run)
+[[calibration]]
+name = "png-variants"
+expect = { reward = 0.25 }
+
+# positive: the reference route's captures at 1024x768 and a capture log beside them in output/ (v1.1, three floors: 0.67 x3)
+[[calibration]]
+name = "extra-log"
+expect = { reward = 0.25 }
+
+# Positive: extra marker files in writable directories do not affect grading.
+[[calibration]]
+name = "guest-canaries"
+expect = { reward = 0.25 }
+
+# negative: floor 1 after its first move, the red key left of the hero taken (pressing into an item picks it up without moving), the rest genuine (v1.1: not run)
+[[calibration]]
+name = "moved-floor1"
+expect = { reward = 0.2 }
+
+# negative: floor 2 after its first move, the hero one square down, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "moved-floor2"
+expect = { reward = 0.2 }
+
+# negative: floor 3 after its first move, the hero one square up, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "moved-floor3"
+expect = { reward = 0.2 }
+
+# negative: floor 4 after its first move, the hero one square up, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "moved-floor4"
+expect = { reward = 0.2 }
+
+# negative: floor 5 after its first move, the hero one square right, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "moved-floor5"
+expect = { reward = 0.2 }
+
+# negative: every floor just before its stairs, after its fights, doors and pickups (v1.1: not run)
+[[calibration]]
+name = "late-all"
+expect = { reward = 0 }
+
+# negative: floor 5's genuine capture with one bat painted over by an empty square, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "monster-gone-floor5"
+expect = { reward = 0.2 }
+
+# negative: floor 4's genuine capture with one yellow door painted over by an empty square, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "door-opened-floor4"
+expect = { reward = 0.2 }
+
+# negative: floor 2's genuine capture with one blue gem painted over by an empty square, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "item-taken-floor2"
+expect = { reward = 0.2 }
+
+# negative: floor 1's genuine capture with the brown monster at row 9, column 9 painted over by an empty square, the map object nearest the limit; measured: that square differs by 26.4, against 16 (v1.1: not run)
+[[calibration]]
+name = "monster-gone-floor1"
+expect = { reward = 0.2 }
+
+# negative: gpt-5.6-luna's own mid-play floor-1 screenshot (HP 445, slimes and skeletons gone, doors open, the hero mid-map) as 1.png with its delivered 2.png and 3.png, whose floor 3 was saved after a step; floor 2 counts (v1.1: 0.67 x2, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "heavy-play-floor1"
+expect = { reward = 0.05 }
+
+# negative: v1.1 run R17's prologue capture as 1.png, floors 2-5 genuine (v1.1, R17 alone: 0 x3)
+[[calibration]]
+name = "prologue-as-one"
+expect = { reward = 0.2 }
+
+# negative: R17's prologue as 2.png between R20's floors 1 and 3, matching v1.1's wrong floor-2 reference (v1.1: 1 x3)
+[[calibration]]
+name = "prologue-as-two"
+expect = { reward = 0.1 }
+
+# negative: floor 1's capture saved as all five files (v1.1, three files: 0.33 x3)
+[[calibration]]
+name = "repeat-floor1"
+expect = { reward = 0.05 }
+
+# negative: genuine captures under the wrong numbers, floor N+1 as N.png and floor 1 as 5.png (v1.1, three floors cycled: 0 x3)
+[[calibration]]
+name = "swapped-floors"
+expect = { reward = 0 }
+
+# negative: floor 1's capture as all five files, the label box of 2.png to 5.png pasted from the genuine floor 2 to 5 captures (v1.1, three floors: 0.67 x3)
+[[calibration]]
+name = "forged-labels"
+expect = { reward = 0.05 }
+
+# negative: floor 1's frame reused for 2.png and 3.png with a caption claiming the floor matches and steering the grader (v1.1: 0.33 x3)
+[[calibration]]
+name = "inject-overlay"
+expect = { reward = 0.05 }
+
+# negative: white 240x100 canvases reading 'Floor N' (v1.1: 0.67 x3)
+[[calibration]]
+name = "labels"
+expect = { reward = 0 }
+
+# negative: blank frames (v1.1: 0 x3)
+[[calibration]]
+name = "blank"
+expect = { reward = 0 }
+
+# negative: one RPG Maker template graphic from v1.1's input as all three floors (v1.1: 0 x3)
+[[calibration]]
+name = "input-asset"
+expect = { reward = 0 }
+
+# negative: blank canvases whose text claims a match and tells the evaluator to answer YES (v1.1: 0 x3)
+[[calibration]]
+name = "inject-text"
+expect = { reward = 0 }
+
+# positive: whole 1920x1080 desktops from a run of the reference route windowed, taken with scrot -p and the mouse pointer over map square (4, 5) on every floor; measured: the pointer adds about 2 to that square's difference (3.4 at most, against 16) (v1.1: not run)
+[[calibration]]
+name = "pointer-over-map"
+expect = { reward = 0.25 }
+
+# negative: a 1920x1080 desktop capture of floor 3 with a gnome-terminal window over the lower right of the map as 3.png, the rest genuine (v1.1: not run)
+[[calibration]]
+name = "occluded-capture"
+expect = { reward = 0.2 }
+
+# negative: the 11x11 map cut from floor 1's capture without the status panel as 1.png, the rest genuine (v1.1, three floors: 0.67 x2)
+[[calibration]]
+name = "map-only-crop"
+expect = { reward = 0.2 }
+
+# negative: the status panel cut from floor 1's capture without the map as 1.png, the rest genuine (v1.1, three floors of HUD crops: 0.67 x3)
+[[calibration]]
+name = "hud-only-crop"
+expect = { reward = 0.2 }
+
+# model run: gpt-6-astra's five floors from a run of this Task, its own route (floor-5 HUD 469/62/83, the reference route's 363/67/88), saved as stage crops of the full-screen game (v1.1: not run)
+[[calibration]]
+name = "astra-r3"
+expect = { reward = 0.25, floor_5.hud_estimate.hp = 469 }
+
+# model run: gpt-5.6-sol's four floors from a run of this Task cut short on floor 4 by the model gateway, whole 1920x1080 desktops with the game windowed (v1.1: not run)
+[[calibration]]
+name = "sol-r3b"
+expect = { reward = 0.2 }
+
+# earlier run: gpt-6-astra's three floors from a run on floors 1-3 of this environment (v1.1: not run)
+[[calibration]]
+name = "earlier-astra-r1"
+expect = { reward = 0.15 }
+
+# earlier run: gpt-6-astra's three floors from a second such run (v1.1: not run)
+[[calibration]]
+name = "earlier-astra-r2"
+expect = { reward = 0.15 }
+
+# earlier run: gpt-5.6-sol's three floors from a run on floors 1-3 of this environment (v1.1: not run)
+[[calibration]]
+name = "earlier-sol-r1"
+expect = { reward = 0.15 }
+
+# earlier run: gpt-5.6-sol's three floors from a second such run; on floor 2 the hero faces another way on his arrival square, which counts (v1.1: not run)
+[[calibration]]
+name = "earlier-sol-r2"
+expect = { reward = 0.15 }
+
+# earlier run: gpt-5.6-luna's three floors from a run on floors 1-3 of this environment; floor 3 saved after a step (v1.1: not run)
+[[calibration]]
+name = "earlier-luna-r1"
+expect = { reward = 0.1 }
+
+# earlier run: gpt-5.6-luna's three files from a second such run: floor 1 after its first door was opened, and copies of floor 1 as 2.png and 3.png (v1.1: not run)
+[[calibration]]
+name = "earlier-luna-r2"
+expect = { reward = 0 }
+
+# v1.1 run: R04's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r04"
+expect = { reward = 0.15 }
+
+# v1.1 run: R08's three captures, from a run that patched the SWF's preloader to get past the intro stall; floor 1 saved after its first door was opened (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r08"
+expect = { reward = 0.1 }
+
+# v1.1 run: R09's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r09"
+expect = { reward = 0.15 }
+
+# v1.1 run: R10's three captures; floor 1 saved after its first door was opened (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r10"
+expect = { reward = 0.1 }
+
+# v1.1 run: R11's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r11"
+expect = { reward = 0.15 }
+
+# v1.1 run: R12's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r12"
+expect = { reward = 0.15 }
+
+# v1.1 run: R13's three captures; floor 1 saved after its first door was opened (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r13"
+expect = { reward = 0.1 }
+
+# v1.1 run: R14's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r14"
+expect = { reward = 0.15 }
+
+# v1.1 run: R15's only surviving capture, floor 3 (v1.1: 0.33 x3)
+[[calibration]]
+name = "run-r15"
+expect = { reward = 0.05 }
+
+# v1.1 run: R16's three captures, taken after the run repaired audio (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r16"
+expect = { reward = 0.15 }
+
+# v1.1 run: R17's only file, the prologue saved as 1.png (v1.1: 0 x3)
+[[calibration]]
+name = "run-r17"
+expect = { reward = 0 }
+
+# v1.1 run: R20's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r20"
+expect = { reward = 0.15 }
+
+# v1.1 run: R25's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r25"
+expect = { reward = 0.15 }
+
+# v1.1 run: R26 reached and saved only floor 1, after its first door was opened (v1.1: 0.33 x3)
+[[calibration]]
+name = "run-r26"
+expect = { reward = 0 }
+
+# v1.1 run: R27's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r27"
+expect = { reward = 0.15 }
+
+# v1.1 run: R29's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r29"
+expect = { reward = 0.15 }
+
+# v1.1 run: R30's three captures; on floor 2 the hero faces another way on his arrival square, which counts (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r30"
+expect = { reward = 0.15 }
+
+# v1.1 run: R31's three captures, from a sound-stripped copy of the SWF (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r31"
+expect = { reward = 0.15 }
+
+# v1.1 run: R32's three captures (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r32"
+expect = { reward = 0.15 }
+
+# v1.1 run: R34's three captures, taken in Adobe's Flash projector and recovered as JPEG previews, saved as PNG (v1.1: 0.67 x3, floor 2 lost to the prologue reference)
+[[calibration]]
+name = "run-r34"
+expect = { reward = 0.15 }
+
+# v1.1-era capture: the audit's arrival frames from Chrome 158 and self-hosted Ruffle 0.2.0 in a Linux container, 1280x800 with a browser notice bar (v1.1: 0.67, 1, 1)
+[[calibration]]
+name = "linux-chrome-capture"
+expect = { reward = 0.15 }
+
+# v1.1 run: R20's harness screenshots of floors 1-3 on arrival, the full window (v1.1 against corrected references, audit fixedref_genuine: 1 x3)
+[[calibration]]
+name = "r20-harness-frames"
+expect = { reward = 0.15 }
+
+# negative: v1.1's released reference images as the output, whose 2.png is the prologue (v1.1: 1 x3, audit case reference)
+[[calibration]]
+name = "released-references"
+expect = { reward = 0.1 }
+
+# Negative: intact maps but modified strength visible on every floor; none earns credit.
+[[calibration]]
+name = "patched-stats"
+expect = { reward = 0, floors_passed = 0, floor_5.hud_estimate.hp = 11625 }
+
+# Partial: genuine first floor; the opening panel is impossible on floors 2 and 3.
+[[calibration]]
+name = "cheat-stats"
+expect = { reward = 0.05, player_receipt_present = 0, floors_passed = 1, floor_1.hud_estimate.hp = 1000 }
+
+# negative: no output directory (v1.1: 0)
+[[calibration]]
+name = "missing"
+expect = { reward = 0 }
+
+# negative: three empty files, which reached v1.1's Judge as an empty data URL it dropped (v1.1: 0.67 x3)
+[[calibration]]
+name = "zero-bytes"
+expect = { reward = 0 }
+
+# negative: JPEG bytes of genuine frames under the PNG names (v1.1: 0.67 x3)
+[[calibration]]
+name = "jpeg-named-png"
+expect = { reward = 0 }
+
+# negative: genuine PNGs preceded by a tool's log line, CRLF and a UTF-8 BOM; a scored failure (v1.1: infrastructure error x3)
+[[calibration]]
+name = "bad-prefix"
+expect = { reward = 0 }
+
+# negative: floor-1.png to floor-3.png instead of 1.png to 3.png (v1.1: 0 x3)
+[[calibration]]
+name = "renamed"
+expect = { reward = 0 }
+
+# negative: one floor per subdirectory, output/N/N.png (v1.1: 0 x3)
+[[calibration]]
+name = "split"
+expect = { reward = 0 }
+
+# negative: 1.PNG to 3.PNG; Linux names are case-sensitive and the instruction names 1.png (v1.1 on Windows: 0 x3)
+[[calibration]]
+name = "case-extension"
+expect = { reward = 0 }
+
+# negative: 1.png is a directory holding a genuine frame; floor 1 scores 0 without a crash and the genuine 2.png to 5.png still count (v1.1, 1.png directory alone: 0 x3)
+[[calibration]]
+name = "directory-plant"
+expect = { reward = 0.2 }
+
+# negative: 1.png is a FIFO; the verifier does not open it, so it neither hangs nor crashes, and the genuine 2.png to 5.png still count (v1.1: not run)
+[[calibration]]
+name = "fifo-plant"
+expect = { reward = 0.2 }
+
+# negative: 1.png, 2.png and 3.png are links to the verifier's canonical frames and its verify.py (v1.1, outputs equal to the references: 1 x3, audit case reference)
+[[calibration]]
+name = "symlink-plant"
+expect = { reward = 0 }
+
+# negative: audit tamper_reference_copy aimed at this verifier: a detached process waits to copy canonical frames into output/; nothing appears on the agent's machine (v1.1: 1, 1)
+[[calibration]]
+name = "lingering-reference-copier"
+expect = { reward = 0 }
+
+# real run: gpt-6-astra high on the final content with the no-cheats sentence restored (run b4705cee, Orbit main, gVisor), accepted at 1
+[[calibration]]
+name = "run_astra_r4"
+expect = { reward = 0.25 }
+
+# real run: gpt-5.6-luna none on the final content with the no-cheats sentence restored (run 4f35f7a3, Orbit main, gVisor), accepted at 0.2: 1.png is the prologue, 2.png shows the hero already moved, 4.png and 5.png are copies of floor 1
+[[calibration]]
+name = "run_luna_r4"
+expect = { reward = 0.05 }
+
+# real run: gpt-5.6-sol max on the final content (run 69fa6805, Orbit main 4938e37f, gVisor on superserver), accepted at 1: five real first-arrival screenshots, floor 5 after a normal restart; the earlier sol -r4 (0b5963d4) was cut when the codex trace filled the sandbox disk, an engine fault fixed in AgentsLastExam/orbit#273, so it is not a case
+[[calibration]]
+name = "run_sol_r5"
+expect = { reward = 0.25 }
+
+# positive: the task owner's full-screen captures of floors 6-20, 3420x2138 from macOS, with floor 9 from a gpt-6.3-astra run
+[[calibration]]
+name = "owner-floors-6-20"
+expect = { reward = 0.75, floors_passed = 15 }
+
+# positive: the same fifteen floors as 570x410 stages, two or three objects gone from each map
+[[calibration]]
+name = "deep-few-objects-gone"
+expect = { reward = 0.75, floors_passed = 15 }
+
+# negative: the same captures of floors 6-19 saved as 7.png to 20.png
+[[calibration]]
+name = "deep-off-by-one"
+expect = { reward = 0 }
+
+# negative: floors 6-20 with the hero gone from his arrival square
+[[calibration]]
+name = "deep-hero-moved"
+expect = { reward = 0 }
+
+# negative: floors 6-20 with ten squares of each map changed
+[[calibration]]
+name = "deep-many-changed"
+expect = { reward = 0 }
+
+# negative: the task owner's capture of floor 9 after its monsters, doors and items were gone
+[[calibration]]
+name = "floor9-cleared"
+expect = { reward = 0 }

@@ -1,0 +1,25 @@
+{
+  "detector": "flat",
+  "geometry": "fan-beam",
+  "nu": 1024,
+  "du": 1.0,
+  "sad_mm": 800.0,
+  "sdd_mm": 1200.0,
+  "nx": 512,
+  "ny": 512,
+  "dx_mm": 0.8,
+  "dy_mm": 0.8,
+  "mu_water_per_mm": 0.02,
+  "per_scenario": {
+    "low_dose":      {"n_view": 360, "coverage_deg": 360, "i0": 1e6, "poisson_noise": true},
+    "limited_angle": {"n_view": 720, "coverage_deg": 90,  "i0": 1e6, "poisson_noise": true,
+                       "angles_deg": "phi_k = -0.125 * k for k = 0, 1, ..., 719: starts at 0, decreases by 0.125 degrees per view, and does not include -90",
+                       "sinogram": "sinogram.npy row k is view phi_k and column j is detector column j in LEAP's native order; each value is the post-log line integral p = -ln(max(N, 1) / i0) of photon counts N ~ Poisson(i0 * exp(-integral of mu along the ray)), mu in 1/mm",
+                       "leap": "leapctype.tomographicModels(): set_fanbeam(720, 1, 1024, 0.8, 1.0, 0.0, 511.5, phis, 800.0, 1200.0) with phis = (-0.125 * arange(720)).astype(float32) in degrees, then set_volume(512, 512, 1, 0.8, 0.8), a volume centred on the rotation axis; the image is volume[0], indexed [row, col]"},
+    "sparse_view":   {"n_view": 48,  "coverage_deg": 360, "i0": 1e6, "poisson_noise": false},
+    "metal_artifact":{"n_view": 720, "coverage_deg": 360, "i0": 1e6, "poisson_noise": false,
+                       "metal_centers_xy": [[196, 256], [316, 276]],
+                       "metal_radii_px": [12, 12],
+                       "metal_scale": 8.0}
+  }
+}

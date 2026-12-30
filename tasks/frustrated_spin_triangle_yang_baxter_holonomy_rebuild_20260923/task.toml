@@ -1,0 +1,34 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/output",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/frustrated_spin_triangle_yang_baxter_holonomy_rebuild_20260923"
+keywords = ["quantum-control", "numerical-optimization", "physics"]
+
+[environment]
+os = "linux"
+cpus = 4
+memory_mb = 16384
+
+[agent]
+user = "user"
+timeout_sec = 3600
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 300
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 2
+memory_mb = 2048
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

@@ -3,7 +3,7 @@ Creative Commons Attribution 4.0 International (CC BY 4.0)
 Copyright 2026 UC Berkeley RDI and RDI Foundation
 
 This license applies to the benchmark data in this repository, including
-`tasks/`, `selected_tasks/`, `sample_run/`, and related task content
+`tasks/`, `metadata/`, `archive/v1.1/tasks/`, and related task content
 (prompts, reference materials, evaluation inputs, and task metadata).
 
 You are free to:

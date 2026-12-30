@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+export ELECTRON_DISABLE_SANDBOX=1
+exec /opt/lceda/lceda-pro/lceda-pro "$@"

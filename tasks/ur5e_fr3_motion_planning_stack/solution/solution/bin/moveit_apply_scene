@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# moveit_apply_scene <model_id> <scene.json>: needs a running bringup_moveit (same ROS_DOMAIN_ID); system python + ROS
+OUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "${ALE_PROJECT_ROOT:-}" != "$OUT" ]; then set +u; source "$OUT/setup_env.sh" >/dev/null 2>&1 || exit 1; fi
+exec python3 "$OUT/stage3/tools/moveit_apply.py" "$@"

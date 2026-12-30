@@ -1,0 +1,105 @@
+{
+  "output_root": "output/",
+  "analysis": "Derive calls from the supplied fluorescence images and nuclear boundaries from DAPI. Starfish and Cellpose are optional. Use the provided scale factors as intensity divisors for their round/channel tiles and the full 16-component MHD4 codewords with 1-bit error correction.",
+  "files": [
+    {
+      "path": "decoded_transcripts.csv",
+      "format": "csv",
+      "required_columns": [
+        {
+          "name": "gene",
+          "dtype": "string"
+        },
+        {
+          "name": "x",
+          "dtype": "float"
+        },
+        {
+          "name": "y",
+          "dtype": "float"
+        },
+        {
+          "name": "is_exact",
+          "dtype": "bool"
+        },
+        {
+          "name": "total_magnitude",
+          "dtype": "float"
+        }
+      ],
+      "notes": "Report all retained calls across the full field using codebook target names and identical selection rules for genes and Blank controls. Coordinates are zero-based pixels (0 <= x, y < 2048 before rounding). Unknown targets and out-of-frame coordinates invalidate consistency and are excluded from measured summaries. is_exact: true for a zero-bit-error codeword match, false for a 1-bit-corrected one (True/False or 1/0). total_magnitude: finite, nonnegative brightness from scaled intensities before unit normalization; sums or means and common rescaling are acceptable if brightness differences are preserved."
+    },
+    {
+      "path": "segmentation.tiff",
+      "format": "tiff",
+      "dtype": "uint16",
+      "shape": [
+        2048,
+        2048
+      ],
+      "notes": "Labeled nuclear mask for the DAPI FOV. Background = 0, nuclei = distinct positive integers, not necessarily consecutive. Include each positive label exactly once in the matrix. Excess labeling beyond nuclear boundaries affects assignment credit."
+    },
+    {
+      "path": "cell_by_gene.csv",
+      "format": "csv",
+      "shape": [
+        -1,
+        131
+      ],
+      "column_rule": "leading column `cell_id` (int) then one column per real gene in the codebook (excluding the 10 Blank-* controls); column order must match codebook gene order.",
+      "notes": "Integer nuclear transcript counts. Row count equals the number of segmented nuclei. The filename and cell_id column retain their legacy names for compatibility."
+    },
+    {
+      "path": "quality_metrics.json",
+      "format": "json",
+      "required_keys": [
+        "total_decoded_transcripts",
+        "blank_rate",
+        "exact_match_fraction",
+        "n_cells",
+        "assigned_fraction",
+        "mean_transcripts_per_cell"
+      ],
+      "dtypes": {
+        "total_decoded_transcripts": "int",
+        "blank_rate": "float",
+        "exact_match_fraction": "float",
+        "n_cells": "int",
+        "assigned_fraction": "float",
+        "mean_transcripts_per_cell": "float"
+      },
+      "definitions": {
+        "total_decoded_transcripts": "rows of decoded_transcripts.csv, blanks included",
+        "blank_rate": "fraction of those rows that are Blank controls",
+        "exact_match_fraction": "fraction of rows with is_exact true",
+        "n_cells": "positive labels (nuclei) in segmentation.tiff",
+        "assigned_fraction": "fraction of decoded real-gene transcripts assigned to a nucleus",
+        "mean_transcripts_per_cell": "total count in cell_by_gene.csv divided by n_cells"
+      },
+      "notes": "Values must agree with the delivered files; values rounded to four decimal places are accepted."
+    }
+  ],
+  "reference_comparison_region": {
+    "x_min": 39,
+    "x_max": 2007,
+    "y_min": 39,
+    "y_max": 2007,
+    "bounds": "inclusive",
+    "coordinates": "original zero-based full-frame pixel coordinates",
+    "applies_to": [
+      "per_gene_correlation",
+      "real_transcript_count",
+      "spatial_concordance",
+      "matched_coverage",
+      "matched_spot_annotations"
+    ],
+    "notes": "Apply the same region to submitted and reference transcripts. The benchmark has no labels outside this region. Keep full-frame outputs; perimeter coverage is assessed for omissions only. Decoding credit requires at least a tenth of the reference interior real-gene count and grows with matched coverage across the interior as well as precision. Blank-rate credit requires at least 0.1% controls; report the observed rate even below this floor. Error flags and brightness are assessed separately from matrix and summary consistency."
+  },
+  "nuclear_assignment": {
+    "coordinates": "Original zero-based pixel coordinates; retain decoded x and y in the CSV.",
+    "rounding": "Round x and y independently to the nearest integer, with exact half-pixel ties to the even integer (2.5 becomes 2; 3.5 becomes 4).",
+    "mask_lookup": "segmentation[rounded y, rounded x]",
+    "extracellular": "A rounded pixel outside the FOV or with mask label 0 is excluded from the nucleus-by-gene matrix.",
+    "counts": "Count only real genes; exclude Blank controls."
+  }
+}

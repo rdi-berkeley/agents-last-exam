@@ -1,0 +1,9 @@
+{
+  "method_name": "bayesian_settle_bg_mpc",
+  "authoring_strategy": "hybrid",
+  "uses_learning": true,
+  "external_dependencies": [
+    "numpy"
+  ],
+  "notes": "Online Bayesian latent (basal, ISF) estimator coupled with a physiological Settle-BG Model Predictive Controller calibrated on public SimGlucose training dynamics, featuring remaining-effect IOB tracking, non-decelerating meal-onset detection, descent noise-hump rejection, and nadir-floor hypoglycemia safety gates."
+}

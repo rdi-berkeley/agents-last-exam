@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec sudo -n /opt/survey/bin/dev-trial "$@"

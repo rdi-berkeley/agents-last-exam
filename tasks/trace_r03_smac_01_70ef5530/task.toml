@@ -1,0 +1,37 @@
+schema_version = "0.2"
+artifacts = [
+    "/home/user/submission",
+]
+calibration = [
+    { name = "untouched", expect = { reward = 0 } },
+]
+
+[task]
+name = "agentslastexam/trace_r03_smac_01_70ef5530"
+keywords = ["ros2", "gazebo", "nav2", "articulated-vehicles", "scheduling"]
+
+[environment]
+os = "linux"
+cpus = 8
+memory_mb = 16384
+storage_mb = 20480
+gpus = 0
+
+[agent]
+user = "user"
+timeout_sec = 21600
+sudo = false
+network_mode = "no-network"
+
+[verifier]
+timeout_sec = 14400
+environment_mode = "separate"
+
+[verifier.environment]
+cpus = 16
+memory_mb = 32768
+storage_mb = 30720
+gpus = 0
+
+[metadata]
+suite = "ALE v1.5"

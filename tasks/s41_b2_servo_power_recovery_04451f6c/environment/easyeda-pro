@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$(id -u)" -eq 0 ]; then
+    exec runuser -u user -- "$0" "$@"
+fi
+binary=/opt/easyeda-pro/easyeda-pro
+if [ "$#" -eq 0 ]; then
+    exec "$binary" --no-sandbox --disable-gpu --disable-dev-shm-usage
+fi
+case "$1" in
+    --help|--search|doc) exec "$binary" "$@" --no-sandbox ;;
+esac
+runtime=/home/user/work/.easyeda-runtime
+mkdir -p "$runtime"
+(
+    flock 9
+    if ! test -s "$runtime/owner.pid" || ! kill -0 "$(cat "$runtime/owner.pid")" 2>/dev/null; then
+        "$binary" --no-sandbox --disable-gpu --disable-dev-shm-usage --owner 9>&- < /dev/null > "$runtime/owner.log" 2>&1 &
+        echo "$!" > "$runtime/owner.pid"
+        sleep 3
+    fi
+) 9> "$runtime/owner.lock"
+exec "$binary" "$@" --no-sandbox
