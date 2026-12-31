@@ -10,7 +10,12 @@ from pathlib import Path
 from native_input_adapter import read_json
 from native_replay_case import verify_review
 from native_parallel import NativeWorkers, file_digest, run_cases
-from native_resources import REPLAY_MAX_ITERATIONS, ModelReplayFailure, ReplayBudgetExceeded
+from native_resources import (
+    REPLAY_MAX_ITERATIONS,
+    REPLAY_WORKERS,
+    ModelReplayFailure,
+    ReplayBudgetExceeded,
+)
 
 
 def verify_common_stage7(family, checkpoint, review, output):
@@ -58,7 +63,7 @@ def replay_family(
     *,
     total_seconds=6600,
     max_iterations=REPLAY_MAX_ITERATIONS,
-    cpus=None,
+    worker_count=REPLAY_WORKERS,
     workers=None,
     case_script=None,
     common_checkpoint=None,
@@ -109,7 +114,7 @@ def replay_family(
         "runtime_budget_s": total_seconds,
         "prior_attempts": prior_attempts,
     }
-    workers = workers or NativeWorkers(cpus)
+    workers = workers or NativeWorkers(worker_count)
     try:
         deadline = started + total_seconds
         if completed_pos0 is not None:
@@ -232,7 +237,7 @@ if __name__ == "__main__":
     parser.add_argument("review")
     parser.add_argument("--total-seconds", type=int, default=6600)
     parser.add_argument("--max-iterations", type=int, default=REPLAY_MAX_ITERATIONS)
-    parser.add_argument("--cpus", type=int, nargs="+")
+    parser.add_argument("--workers", type=int, default=REPLAY_WORKERS)
     parser.add_argument("--common-checkpoint")
     parser.add_argument("--completed-pos0")
     parser.add_argument("--prior-ledger")
@@ -246,7 +251,7 @@ if __name__ == "__main__":
                 arguments.review,
                 total_seconds=arguments.total_seconds,
                 max_iterations=arguments.max_iterations,
-                cpus=arguments.cpus,
+                worker_count=arguments.workers,
                 common_checkpoint=arguments.common_checkpoint,
                 completed_pos0=arguments.completed_pos0,
                 prior_ledger=arguments.prior_ledger,

@@ -1,51 +1,47 @@
-"""Infrastructure probe, run by verify.py before any replay inside a transient systemd unit
-with Delegate=yes, as the replay account: the Kratos runtime the replay uses, the packages the
-scorer uses, and a writable delegated cgroup with the cpu and memory controllers that
-native_parallel.NativeWorkers needs. Any failure here is the evaluator's, not the submission's.
+"""Infrastructure probe, run by verify.py before any replay, as the replay account: the Kratos
+runtime the replay uses, the packages the scorer uses, and the worker memory cap, which must end
+a process that passes it and leave alone one that does not. Any failure here is the evaluator's,
+not the submission's.
 """
 
 import importlib.metadata
 import json
-import os
+import sys
+import tempfile
 from pathlib import Path
 
-record = {}
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
 import KratosMultiphysics  # noqa: E402,F401
 import KratosMultiphysics.GeoMechanicsApplication  # noqa: E402,F401
 import KratosMultiphysics.LinearSolversApplication  # noqa: E402,F401
 import KratosMultiphysics.StructuralMechanicsApplication  # noqa: E402,F401
 import numpy  # noqa: E402
 import PIL  # noqa: E402
+from native_parallel import NativeWorkers  # noqa: E402
 
-record["kratos"] = importlib.metadata.version("KratosMultiphysics")
+record = {
+    "kratos": importlib.metadata.version("KratosMultiphysics"),
+    "numpy": numpy.__version__,
+    "pillow": PIL.__version__,
+}
 if record["kratos"] != "10.4.3":
     raise SystemExit(f"Kratos {record['kratos']} installed, the replay needs 10.4.3")
-record["numpy"] = numpy.__version__
-record["pillow"] = PIL.__version__
-relative = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1]
-root = Path("/sys/fs/cgroup") / relative.lstrip("/")
-controllers = set((root / "cgroup.controllers").read_text().split())
-if not {"cpu", "memory"} <= controllers:
-    raise SystemExit(f"Delegated cgroup lacks cpu/memory controllers: {sorted(controllers)}")
-leaf = root / "probe-coordinator"
-leaf.mkdir()
-(leaf / "cgroup.procs").write_text(str(os.getpid()))
-(root / "cgroup.subtree_control").write_text("+cpu +memory")
-worker = root / "probe-worker"
-worker.mkdir()
-for name, value in (
-    ("memory.max", str(4096 * 1024**2)),
-    ("memory.swap.max", "0"),
-    ("memory.oom.group", "1"),
-    ("cpu.max", "100000 100000"),
+
+CAP_MIB = 256
+HOLD = "import sys, time; block = b'x' * (int(sys.argv[1]) << 20); time.sleep(float(sys.argv[2]))"
+workers = NativeWorkers(2, memory_mib=CAP_MIB)
+with tempfile.TemporaryDirectory() as folder:
+    started = [
+        workers.start([sys.executable, "-c", HOLD, str(size), str(seconds)], Path(folder) / name, slot)
+        for slot, (name, size, seconds) in enumerate((("within", CAP_MIB // 2, 1), ("over", 2 * CAP_MIB, 60)))
+    ]
+    codes = [worker["process"].wait(timeout=60) for worker in started]
+    usage = [workers.finish(worker) for worker in started]
+record["memory_cap"] = [{"exit_code": code, **row} for code, row in zip(codes, usage)]
+if (
+    codes != [0, -9]
+    or [row["oom_kills"] for row in usage] != [0, 1]
+    or not CAP_MIB // 2 << 20 <= usage[0]["peak_memory_bytes"] <= CAP_MIB << 20
 ):
-    (worker / name).write_text(value)
-record["worker_cgroup_files"] = sorted(
-    name for name in ("memory.events", "memory.peak", "cpu.stat") if (worker / name).exists()
-)
-if len(record["worker_cgroup_files"]) != 3:
-    raise SystemExit("Delegated worker cgroup lacks memory.events, memory.peak or cpu.stat")
-worker.rmdir()
-record["cgroup"] = str(root)
-record["affinity"] = sorted(os.sched_getaffinity(0))
+    raise SystemExit(f"The worker memory cap does not hold: {record['memory_cap']}")
 print(json.dumps(record))

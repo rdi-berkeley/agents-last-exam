@@ -31,7 +31,12 @@ def compare_case(actual, expected):
         reported = getattr(actual, name)
         for key, (identifier, offset, weights, masters) in getattr(expected, name).items():
             saved_id, saved_offset, saved_weights, saved_masters = reported[key]
-            if ((saved_id, saved_weights, saved_masters) != (identifier, weights, masters)
+            # Interpolation weights are rounded differently by different CPUs' BLAS kernels (an
+            # endpoint on a node gets 8e-15 or 0), and the solver's machine need not be this one.
+            # The tolerance is native_result_adapter's for the same weights.
+            if ((saved_id, saved_masters) != (identifier, masters)
+                    or len(saved_weights) != len(weights)
+                    or not np.allclose(saved_weights, weights, rtol=6e-6, atol=2e-9)
                     or abs(saved_offset - offset) > 5e-6):
                 raise ValueError(f'Native {name} differ at {key}')
     if actual.nodes.keys() != expected.nodes.keys():

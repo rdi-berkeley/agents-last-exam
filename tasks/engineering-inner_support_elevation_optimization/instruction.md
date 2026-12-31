@@ -39,14 +39,14 @@ Report the largest downward settlement over DBC1 through DBC10 and the largest
 horizontal displacement magnitude over the full CX1 through CX10 wall profiles,
 in millimeters, relative to the end of Stage 1.
 
-The task VM has 8 vCPU and 30 GiB RAM and no network. The solving window is
-18000 seconds (5 hours). Independent native replay runs on a separate evaluator
-VM, whose speed can differ from this VM's, so replay times you measure here are
+The task container has 8 vCPU and 30 GiB RAM and no network. The solving window is
+18000 seconds (5 hours). Independent native replay runs in a separate evaluator
+container, whose speed can differ from this one's, so replay times you measure here are
 estimates only. It has a shared 6600-second (110-minute)
 wall-clock budget, including the common Stage 7 prefix, five parallel case
 suffixes, native state audits and result extraction. Each single-threaded
 worker has one CPU and a 4 GiB memory cap. Five suffix workers and a 4 GiB
-coordinator allowance share 24 GiB with swap disabled. There is no element-count
+coordinator allowance share 24 GiB; swapped memory counts. There is no element-count
 cap. Geometry, local refinement, physical and convergence requirements remain
 in force. Exceeding the published replay time or confirmed worker memory cap
 receives zero, and so does a family whose replay fails on its own account (a

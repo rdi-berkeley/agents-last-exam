@@ -287,6 +287,19 @@ class ScoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 delivery.compare_case(stale, expected)
 
+    def test_constraint_weights(self):
+        def case(weights, masters=(2708, 2709), offset=2.78775e-05):
+            key = (3690, 'DISPLACEMENT_X')
+            return adapter.NativeResult(nodes={1: [0, 0, 0]}, fields={'ux': {1: 0}},
+                                        constraints={key: (2311, offset, weights, masters)})
+
+        expected = case((0.0, 1.0))
+        delivery.compare_case(case((7.99361e-15, 1.0)), expected)
+        for wrong in (case((1e-6, 1.0)), case((0.0, 1.00001)), case((0.0,)),
+                      case((0.0, 1.0), masters=(2709, 2708)), case((0.0, 1.0), offset=4e-05)):
+            with self.assertRaisesRegex(ValueError, 'constraints differ'):
+                delivery.compare_case(wrong, expected)
+
     def test_handoff(self):
         with tempfile.TemporaryDirectory(dir='.') as folder:
             root = Path(folder)

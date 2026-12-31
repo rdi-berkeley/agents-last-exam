@@ -1,14 +1,14 @@
 """Separate verifier for engineering/inner_support_elevation_optimization.
 
-It runs in a fresh VM of the Task image that holds only the declared artifacts (restored to
+It runs in a fresh container of the Task image that holds only the declared artifacts (restored to
 their paths under output/), never the agent's processes or restart checkpoints. As in v1.1:
 
 1. The numerical answer must be valid and the family must pass the
    admissibility preflight (model_definition.md), or the score is 0 (isa/evaluate.py check).
 2. The evaluator replays the submitted family itself with Kratos 10.4.3: the common Stage 7
-   prefix once, then the five case suffixes in parallel, one CPU and 4 GiB per worker in its own
-   delegated cgroup, 24 GiB in all, no swap, 6600 s of wall time, up to 1000 nonlinear
-   iterations per step (isa/scripts/native_replay_family.py). Exceeding the time or a confirmed
+   prefix once, then the five case suffixes in parallel, one CPU and 4 GiB per worker, 24 GiB in
+   all, swapped memory included, 6600 s of wall time, up to 1000 nonlinear iterations per step
+   (isa/scripts/native_replay_family.py). Exceeding the time or a confirmed
    worker memory cap scores 0; so does a failure of the family itself (a nonconverged step, K0
    drift, a failed native state audit or monitor extraction). Faults of the evaluator are
    checked before the replay starts and raise, so they never become a score.
@@ -19,18 +19,20 @@ their paths under output/), never the agent's processes or restart checkpoints. 
    only what it approves. A Judge failure fails verification.
 
 Every step that reads the submission runs as an unprivileged account under
-/opt/ale-kratos/bin/python in a transient systemd unit with resource limits; this process only
-orchestrates, calls the Judge and writes the result.
+/opt/ale-kratos/bin/python. This process starts it, samples its memory and kills it when it
+passes its memory cap or time limit (isa/scripts/process_limits.py: a container has no cgroup of
+its own to set limits on); beyond that it only calls the Judge and writes the result.
 """
 
 import json
 import os
-import re
+import pwd
 import shutil
 import subprocess
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from orbit_verify import judge, write
@@ -47,6 +49,12 @@ from native_resources import (  # noqa: E402  (standard library only)
     REPLAY_WORKERS,
     WORKER_MEMORY_MIB,
     replay_resources,
+)
+from process_limits import (  # noqa: E402  (standard library only)
+    SAMPLE_SECONDS,
+    ProcessMeter,
+    memory_of,
+    process_status,
 )
 
 OUTPUT = Path("/media/user/data/agenthle/engineering/inner_support_elevation_optimization/base/output")
@@ -75,8 +83,7 @@ CASE_FILES = (
 )
 KRATOS = "/opt/ale-kratos/bin/python"
 ACCOUNT = "isareplay"
-# Five worker CPUs; CPU 0 stays with the system, this process and guestd ("5 + 1").
-WORKER_CPUS = tuple(range(1, REPLAY_WORKERS + 1))
+REPLAY_MEMORY_MIB = REPLAY_WORKERS * WORKER_MEMORY_MIB + COORDINATOR_MEMORY_MIB
 DISK_RESERVE_BYTES = 12 * 1024**3
 THREADS = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
 
@@ -89,54 +96,63 @@ def llm_judge(name, prompt, schema, files):
     return judge("llm", name, prompt=prompt, output_schema=schema, files=[str(path) for path in files])
 
 
-def run(argv, *, timeout, check=True):
-    result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout)
-    if check and result.returncode:
-        raise EvaluatorFault(f"{argv[0]} exited {result.returncode}: {result.stderr[-2000:]}")
-    return result
+@dataclass
+class Step:
+    """How a confined step ended. ``exceeded`` is "timeout" or "memory" when it was killed for it."""
+    returncode: int
+    exceeded: str | None
+    peak_memory_bytes: int
+    elapsed_s: float
+    output: str
+
+    @property
+    def failed(self):
+        return bool(self.returncode or self.exceeded)
 
 
-def unit_command(unit, work, *, cpus, memory, runtime, wait=True, delegate=False):
-    command = ["systemd-run", f"--unit={unit}", f"--uid={ACCOUNT}", f"--gid={ACCOUNT}"]
-    if wait:
-        command += ["--wait", "--pipe", "--collect"]
-    properties = {
-        "AllowedCPUs": " ".join(map(str, cpus)),
-        "CPUQuota": f"{100 * len(cpus)}%",
-        "MemoryMax": f"{memory}M",
-        "MemorySwapMax": "0",
-        "OOMPolicy": "continue",
-        "LimitCORE": "0",
-        "RuntimeMaxSec": str(runtime),
-        "WorkingDirectory": str(work / "isa" / "scripts"),
-    }
-    if delegate:
-        properties["Delegate"] = "yes"
-    for name, value in properties.items():
-        command += ["-p", f"{name}={value}"]
-    for name, value in {**THREADS, "HOME": str(work / "run"), "PYTHONDONTWRITEBYTECODE": "1"}.items():
-        command.append(f"--setenv={name}={value}")
-    return command + ["taskset", "--cpu-list", ",".join(map(str, cpus))]
-
-
-def unprivileged(work, label, argv, *, memory, runtime, cpus=(0,)):
-    """Run one step as the replay account and return (exit status, systemd result, output)."""
-    unit = f"isa-{label}-{work.name}"
-    command = unit_command(unit, work, cpus=cpus, memory=memory, runtime=runtime) + argv
-    result = run(command, timeout=runtime + 120, check=False)
-    finished = re.findall(r"Finished with result: (\S+)", result.stderr)
-    return result.returncode, finished[-1] if finished else None, result
+def confined(work, label, argv, *, memory, runtime, own_memory=None):
+    """Run one step as the replay account within ``memory`` MiB for all its processes together,
+    ``own_memory`` MiB for the first of them alone, and ``runtime`` seconds. Nothing of the
+    account is left running when this returns."""
+    uid = pwd.getpwnam(ACCOUNT).pw_uid
+    log = work / f"{label}.log"  # root's: the step only inherits the open file
+    # The step is what the kernel should kill first if the container ever runs out of memory.
+    command = ["choom", "-n", "1000", "--", "setpriv", f"--reuid={ACCOUNT}", f"--regid={ACCOUNT}",
+               "--clear-groups", "--no-new-privs", "--", "prlimit", "--core=0:0", "--", *argv]
+    environment = {**THREADS, "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+                   "HOME": str(work / "run"), "PYTHONDONTWRITEBYTECODE": "1"}
+    meter = ProcessMeter(uid=uid)
+    meter.kill()
+    exceeded = None
+    started = time.monotonic()
+    with log.open("wb") as stream:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+            cwd=work / "isa" / "scripts", env=environment, start_new_session=True,
+        )
+    try:
+        while process.poll() is None:
+            meter.sample()
+            own = memory_of(process_status(process.pid) or {})[1] if own_memory else 0
+            if meter.peak_bytes > memory * 1024**2 or own > (own_memory or 0) * 1024**2:
+                exceeded = "memory"
+            elif time.monotonic() - started > runtime:
+                exceeded = "timeout"
+            if exceeded:
+                break
+            time.sleep(SAMPLE_SECONDS)
+    finally:
+        if process.poll() is None:
+            process.kill()  # also when it has not become the replay account yet
+        meter.kill()
+        process.wait()
+    return Step(process.returncode, exceeded, meter.peak_bytes, time.monotonic() - started,
+                log.read_text(errors="replace"))
 
 
 def prepare(work):
-    """The account, the evaluator code (root-owned, read-only to the account) and a copy of the
-    declared artifacts: regular files only, never links."""
-    if run(["getent", "passwd", ACCOUNT], timeout=30, check=False).returncode:
-        run(
-            ["useradd", "--system", "--no-create-home", "--home-dir", "/nonexistent",
-             "--shell", "/usr/sbin/nologin", ACCOUNT],
-            timeout=60,
-        )
+    """The evaluator code (root-owned, read-only to the account) and a copy of the declared
+    artifacts: regular files only, never links."""
     work.mkdir(parents=True, mode=0o755)
     shutil.copytree(STAGE / "isa", work / "isa", ignore=shutil.ignore_patterns("__pycache__"))
     # The scripts read v1.1's benchmark facts and source manifest from ../assets (tests/assets).
@@ -173,82 +189,40 @@ def probe(work):
     if usage.free < DISK_RESERVE_BYTES:
         raise EvaluatorFault(f"Only {usage.free} bytes free for the replay")
     try:
-        resources = replay_resources(WORKER_CPUS)
+        resources = replay_resources()
     except ValueError as error:
-        raise EvaluatorFault(f"Replay needs CPUs {WORKER_CPUS} and 26 GiB free: {error}") from error
-    unit = f"isa-probe-{work.name}"
-    command = unit_command(
-        unit,
-        work,
-        cpus=WORKER_CPUS,
-        memory=REPLAY_WORKERS * WORKER_MEMORY_MIB + COORDINATOR_MEMORY_MIB,
-        runtime=300,
-        delegate=True,
-    )
-    result = run(command + [KRATOS, "-s", str(work / "isa" / "probe.py")], timeout=420, check=False)
-    if result.returncode:
-        raise EvaluatorFault(f"Infrastructure probe failed: {result.stdout[-1000:]} {result.stderr[-2000:]}")
+        raise EvaluatorFault(str(error)) from error
+    step = confined(work, "probe", [KRATOS, "-s", str(work / "isa" / "probe.py")],
+                    memory=REPLAY_MEMORY_MIB, runtime=300)
+    if step.failed:
+        raise EvaluatorFault(f"Infrastructure probe failed ({step.exceeded}): {step.output[-3000:]}")
     # Kratos prints its banner and "Deregistering ..." lines around the probe's own JSON line.
-    lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
+    lines = [line for line in step.output.splitlines() if line.startswith("{")]
     if not lines:
-        raise EvaluatorFault(f"Infrastructure probe printed no record: {result.stdout[-2000:]}")
+        raise EvaluatorFault(f"Infrastructure probe printed no record: {step.output[-2000:]}")
     return {**json.loads(lines[-1]), **resources}
 
 
 def replay(work, review_path, submission):
-    """The family replay in a delegated unit, as v1.1 ran it; returns (record, unit state)."""
-    unit = f"isa-replay-{work.name}"
+    """The family replay with the published resources; returns (record, step)."""
     output = work / "run" / "replay"
-    command = unit_command(
-        unit,
-        work,
-        cpus=WORKER_CPUS,
-        memory=REPLAY_WORKERS * WORKER_MEMORY_MIB + COORDINATOR_MEMORY_MIB,
-        runtime=REPLAY_SECONDS + 30,
-        wait=False,
-        delegate=True,
+    step = confined(
+        work, "replay",
+        [KRATOS, "-s", "-u", str(work / "isa" / "scripts" / "native_replay_family.py"),
+         str(submission / MODEL), str(output), str(review_path),
+         "--total-seconds", str(REPLAY_SECONDS), "--max-iterations", str(REPLAY_MAX_ITERATIONS)],
+        memory=REPLAY_MEMORY_MIB, own_memory=COORDINATOR_MEMORY_MIB, runtime=REPLAY_SECONDS + 30,
     )
-    command[1:1] = [
-        "-p", "RemainAfterExit=yes",
-        "-p", f"StandardOutput=append:{work / 'run' / 'launcher.log'}",
-        "-p", f"StandardError=append:{work / 'run' / 'launcher.log'}",
-    ]
-    command += [
-        KRATOS, "-s", "-u", str(work / "isa" / "scripts" / "native_replay_family.py"),
-        str(submission / MODEL), str(output), str(review_path),
-        "--total-seconds", str(REPLAY_SECONDS),
-        "--max-iterations", str(REPLAY_MAX_ITERATIONS),
-        "--cpus", *map(str, WORKER_CPUS),
-    ]
-    started = time.monotonic()
-    run(command, timeout=60)
-    fields = {}
-    try:
-        while True:
-            status = run(
-                ["systemctl", "show", unit, "-p",
-                 "MainPID,SubState,ExecMainCode,ExecMainStatus,Result,MemoryPeak,ControlGroup"],
-                timeout=60,
-            )
-            fields = dict(line.split("=", 1) for line in status.stdout.splitlines() if "=" in line)
-            if fields.get("MainPID") == "0" and fields.get("SubState") in ("exited", "failed", "dead"):
-                break
-            if time.monotonic() - started > REPLAY_SECONDS + 180:
-                raise EvaluatorFault(f"Replay unit {unit} outlived its budget: {fields}")
-            time.sleep(15)
-    finally:
-        run(["systemctl", "stop", unit], timeout=120, check=False)
-        run(["systemctl", "reset-failed", unit], timeout=60, check=False)
-    wall = time.monotonic() - started
     try:
         record = json.loads((output / "family-replay.json").read_text())
     except (OSError, ValueError) as error:
-        log = (work / "run" / "launcher.log").read_text(errors="replace")[-3000:]
-        raise EvaluatorFault(f"Replay left no terminal record ({fields}): {log}") from error
-    return record, {**fields, "supervisor_wall_s": wall}
+        raise EvaluatorFault(
+            f"Replay left no terminal record ({step.returncode}, {step.exceeded}): {step.output[-3000:]}"
+        ) from error
+    return record, step
 
 
-def compact_replay(record, unit):
+def compact_replay(record, step):
     return {
         "completed": record.get("completed"),
         "failure_kind": record.get("failure_kind"),
@@ -263,7 +237,7 @@ def compact_replay(record, unit):
             {
                 key: row.get(key)
                 for key in ("position", "scope", "native_exit_code", "worker_exit_code", "elapsed_s",
-                            "cpu", "cpu_s", "peak_memory_bytes", "memory_limit_bytes", "oom_kills",
+                            "slot", "cpu_s", "peak_memory_bytes", "memory_limit_bytes", "oom_kills",
                             "coordinator_timeout")
             }
             for row in record.get("attempts", [])
@@ -275,15 +249,18 @@ def compact_replay(record, unit):
             }
             for case, row in record.get("cases", {}).items()
         },
-        "unit": {key: unit.get(key) for key in ("Result", "ExecMainCode", "ExecMainStatus",
-                                                  "MemoryPeak", "supervisor_wall_s")},
+        "process": {
+            "exit_code": step.returncode,
+            "exceeded": step.exceeded,
+            "peak_memory_bytes": step.peak_memory_bytes,
+            "wall_s": step.elapsed_s,
+        },
     }
 
 
-def replay_zero(record, unit):
+def replay_zero(record, step):
     """The zero a failed replay earns, or None when the evaluator must raise instead."""
-    exited = unit.get("ExecMainCode") == "1" and unit.get("Result") in ("exit-code", "success")
-    if not exited or record.get("completed"):
+    if step.exceeded or step.returncode < 0 or record.get("completed"):
         return None
     kind = record.get("failure_kind")
     if kind == "resource_exhausted" and record.get("runtime_budget_s") == REPLAY_SECONDS:
@@ -309,56 +286,58 @@ def verify():
     submission = prepare(work)
     environment = probe(work)
     check_path = work / "run" / "check.json"
-    status, finished, result = unprivileged(
+    step = confined(
         work, "check",
         [KRATOS, "-s", str(work / "isa" / "evaluate.py"), "check", str(submission), str(check_path)],
         memory=8192, runtime=900,
     )
-    if status:
-        if finished in ("timeout", "oom-kill"):
+    if step.failed:
+        if step.exceeded:
             # 8 GiB and 900 s for the preflight alone; the replay gives each worker 4 GiB.
             return {"reward": 0.0, "evaluation_status": "source_review_resources_exceeded",
-                    "systemd_result": finished}
-        raise EvaluatorFault(f"Submission check failed ({finished}): {result.stderr[-3000:]}")
+                    "exceeded": step.exceeded}
+        raise EvaluatorFault(f"Submission check failed ({step.returncode}): {step.output[-3000:]}")
     check = json.loads(check_path.read_text())
     if check["status"] == "zero":
         return {"reward": 0.0, "evaluation_status": check.pop("reason"), **check}
     review_path = work / "review.json"
     review_path.write_text(json.dumps(check["review"], indent=2))
     review_path.chmod(0o644)
-    record, unit = replay(work, review_path, submission)
-    summary = compact_replay(record, unit)
-    if not record.get("completed") or unit.get("ExecMainStatus") != "0":
-        outcome = replay_zero(record, unit)
+    record, step = replay(work, review_path, submission)
+    summary = compact_replay(record, step)
+    if not record.get("completed") or step.failed:
+        outcome = replay_zero(record, step)
         if outcome is None:
             raise EvaluatorFault(f"Native replay incomplete: {json.dumps(summary)[-4000:]}")
         return {"reward": 0.0, "evaluation_status": outcome, "replay": summary,
                 "review_geometry": check["review"].get("geometry")}
     delivery_path = work / "run" / "native-delivery.json"
-    status, finished, result = unprivileged(
+    step = confined(
         work, "delivery",
         [KRATOS, "-s", str(work / "isa" / "scripts" / "native_verify_delivery.py"),
          str(submission / MODEL), str(work / "run" / "replay" / "family-replay.json"),
          str(review_path), str(delivery_path)],
         memory=WORKER_MEMORY_MIB, runtime=900,
     )
-    if status:
-        if finished not in ("timeout", "oom-kill"):
-            raise EvaluatorFault(f"Delivered-field reader failed ({finished}): {result.stderr[-3000:]}")
+    if step.failed:
+        if not step.exceeded:
+            raise EvaluatorFault(f"Delivered-field reader failed ({step.returncode}): {step.output[-3000:]}")
         # Delivered native fields too large to read within a worker's resources are unreadable.
         delivery_path.write_text(json.dumps({"cases": {
-            case: {"native_result_read": False, "error": f"reader {finished}"} for case in CASES
+            case: {"native_result_read": False, "error": f"reader exceeded its {step.exceeded} limit"} for case in CASES
         }}))
         shutil.chown(delivery_path, ACCOUNT, ACCOUNT)
     score_path = work / "run" / "score.json"
-    status, finished, result = unprivileged(
+    step = confined(
         work, "score",
         [KRATOS, "-s", str(work / "isa" / "evaluate.py"), "score", str(submission),
          str(work / "run" / "replay" / "family-replay.json"), str(delivery_path), str(score_path)],
         memory=WORKER_MEMORY_MIB, runtime=600,
     )
-    if status:
-        raise EvaluatorFault(f"Scoring failed ({finished}): {result.stderr[-3000:]}")
+    if step.failed:
+        raise EvaluatorFault(
+            f"Scoring failed ({step.returncode}, {step.exceeded}): {step.output[-3000:]}"
+        )
     record_score = json.loads(score_path.read_text())
     judged = None
     if "engineering_components" in record_score:
