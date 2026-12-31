@@ -15,7 +15,7 @@ CPython 3.10 with KratosMultiphysics, KratosGeoMechanicsApplication,
 KratosStructuralMechanicsApplication and KratosLinearSolversApplication 10.4.3,
 numpy 2.2.6, scipy 1.15.3, matplotlib 3.10.9, Pillow 12.3.0, gmsh 4.15.2,
 shapely 2.1.2, triangle 20250106 and psutil 7.2.2; `python`, `python3` and `pip`
-run it. The task VM has no network. The Kratos 10.4.3 source tree, its
+run it. The task container has no network. The Kratos 10.4.3 source tree, its
 applications and tests included, is in `/opt/ale-kratos/src/Kratos-10.4.3`
 (read-only).
 
@@ -84,7 +84,7 @@ OMP_NUM_THREADS=1 /opt/ale-kratos/bin/python "$SOFTWARE/scripts/native_family_ru
 applies the deterministic admissibility checks of model_definition.md, as the
 evaluator does before it replays a family. It knows no expected response.
 
-The task VM and independent replay resource limits are specified in
+The task container and independent replay resource limits are specified in
 model_definition.md. Additional mesh/domain studies are optional.
 
 The runner saves native editable/results files, a precision nodal-field export,

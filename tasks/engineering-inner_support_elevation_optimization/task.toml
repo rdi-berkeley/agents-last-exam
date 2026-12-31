@@ -1,12 +1,12 @@
 # Agents' Last Exam v1.1 engineering/inner_support_elevation_optimization, rebuilt from
 # rdi-berkeley/agents-last-exam 2e91edd. The agent builds a declarative Kratos model family for a
 # staged 3D pit-in-pit excavation and reports five support positions; the score is v1.1's rubric
-# against the evaluator's own native replay of that family, in a separate verifier VM
+# against the evaluator's own native replay of that family, in a separate verifier container
 # (tests/verify.py). The run's LLM Judge reviews the figures and the memo against that replay.
 #
-# A Linux VM rather than a container: the replay holds each of its five workers to one CPU and
-# 4 GiB in a delegated cgroup v2 (isa/scripts/native_parallel.py), which needs a kernel of its
-# own; the agent's VM is v1.1's 8 vCPU / 30 GiB.
+# A container with the 8 vCPU / 30 GiB of v1.1's VM. The replay holds each of its five workers to
+# one thread and 4 GiB by sampling its processes (tests/isa/scripts/process_limits.py), since a
+# container has no cgroup of its own to set limits on.
 
 schema_version = "0.2"
 artifacts = [
@@ -56,16 +56,16 @@ source_url = "https://github.com/rdi-berkeley/agents-last-exam/tree/2e91edd3cd26
 source_snapshot = "2026-10-27"
 conversion_notes = [
   "Converted to Orbit Task format 0.2: the v1.1 data release in environment/assets, changed documents and public scripts in environment/overrides, the scorer in tests/ with v1.1's benchmark facts and source manifest in tests/assets, and the calibration cases under calibration/.",
-  "Runs in a Linux VM as in v1.1 (8 vCPU, 30 GiB): the replay's per-worker cgroup limits need a kernel of its own.",
+  "Runs in a Linux container (Ubuntu 22.04) with the 8 vCPU and 30 GiB of v1.1's VM.",
   "Environment: Kratos 10.4.3 (GeoMechanics, StructuralMechanics, LinearSolvers) in a self-contained CPython 3.10.22 at /opt/ale-kratos, which python, python3 and pip run, with numpy 2.2.6, scipy 1.15.3, matplotlib 3.10.9, Pillow 12.3.0, gmsh 4.15.2 (libgmsh registered with the dynamic linker), shapely 2.1.2, triangle 20250106 and psutil 7.2.2, and a read-only copy of the Kratos 10.4.3 sources and tests; v1.1's CUA Python, extra system Pythons and miniforge are left out.",
   "Limits: no network and no sudo (v1.1 runs used sudo only to emulate the replay limits); agent time limit 18000 s.",
-  "Verification is separate: a fresh VM of this image with 6 vCPUs and 30 GiB receives only the declared deliverables and family files (no restart checkpoints) and replays the family itself on 5 dedicated CPUs in delegated cgroups, 4 GiB per worker and 24 GiB in all, within the unchanged 6600 s budget; v1.1 replayed inside the agent's VM, with sudo available, from paths and processes the agent could reach.",
+  "Verification is separate: a fresh container of this image with 6 vCPUs and 30 GiB receives only the declared deliverables and family files (no restart checkpoints) and replays the family itself in five single-threaded workers, 4 GiB per worker and 24 GiB in all, within the unchanged 6600 s budget; v1.1 replayed inside the agent's VM, with sudo available, from paths and processes the agent could reach.",
   "One perimeter tolerance of 1e-4 m in the preflight, native_member_sections.on_perimeter and the runner's brace attachment (twice that, wall and brace each within it); v1.1 used 1e-7 m in the preflight, so a family written with 6-decimal coordinates scored 0.",
   "Preflight: wall faces are matched to straight runs of the polygon, consecutive vertices within the tolerance of their neighbours' chord being one side; v1.1 required each face on one declared edge, so a polygon with collinear CX vertices scored 0.",
   "The preflight (native_model_contract.py) is a public script in software/scripts; v1.1 deleted it at setup.",
-  "A replay the family itself fails (a nonconverged step, K0 drift, a failed native state audit or monitor extraction) scores 0 with a receipt; v1.1 raised an evaluation error. Evaluator faults are probed before the replay (Kratos, the delegated cgroup, CPUs, memory, disk) and still raise.",
+  "A replay the family itself fails (a nonconverged step, K0 drift, a failed native state audit or monitor extraction) scores 0 with a receipt; v1.1 raised an evaluation error. Evaluator faults are probed before the replay (Kratos, the worker memory cap, CPUs, memory, disk) and still raise.",
   "The replay allows 1000 nonlinear iterations per step, the public runner's maximum; v1.1's replay allowed 400.",
-  "Replay: a finished worker's cgroup is killed empty before it is removed; v1.1's rmdir failed with EBUSY after an OOM kill, so a confirmed 4 GiB overrun became an evaluation error instead of 0.",
+  "Replay: the evaluator samples each worker's anonymous and shared memory every 0.05 s and kills a worker that passes 4 GiB, which scores 0; v1.1 used a delegated cgroup per worker, and its removal failed with EBUSY after an OOM kill, so a confirmed overrun became an evaluation error.",
   "Preflight and result reader test element nodes one by one; v1.1 copied the node table for every element (quadratic), so the preflight of a 396,000-element family ran over 26 minutes (now 15 s) and reading a 64,000-element result spent 17 of 24 s there.",
   "Scorer: case_summary.csv agrees with answer.json within 0.005 mm per response; v1.1 required bit-equal numbers, so a CSV printed with 6 decimals lost 0.08.",
   "Scorer: an unreadable raw table, answer or delivered native file counts as missing or disagreeing; v1.1 crashed on a JSON list in independent_monitors.json and on non-UTF-8 answer.json.",
@@ -75,14 +75,14 @@ conversion_notes = [
   "Preflight and reader limits: the evaluator's preflight has 8 GiB and 900 s and a family exceeding them scores 0 (v1.1: an evaluation error after 240 s); the delivered-field reader has 4 GiB and 900 s and fields it cannot read within them count as unreadable, losing the native-project check (v1.1: 3 GiB and 170 s, a timeout being an evaluation error); both are stated in the instruction.",
   "Public runner: the receipt records full_case_complete true once Stage 9 completes; v1.1's runner wrote false even then.",
   "Documents: model_definition.md says both crowns are required (an uncrowned outer shell would rise above the +6.50 m domain top; Stage 8 installs the inner crown, so pos_1m to pos_4m fail without it); v1.1's model_definition.md said shell tops are +7 / -10.10 m without crowns, but its preflight rejects an uncrowned outer shell and its runner a family without the inner crown (inherited from v1.1).",
-  "Documents: model_definition.md states the tolerance, the straight-run rule, the replay's iteration allowance, the zero for model-caused replay failures, the separate evaluator VM, whose speed can differ from the task VM's (v1.1 said 'the same CPU type'), the preflight's and the delivered-field reader's limits, and what SOFTWARE and FAMILY name; native_interface.md describes the installed runtime, the preflight and how the evaluator extracts DBC, shell and crown monitor rows; delivery_schema.md states the CSV tolerance, the 0.005 mm tie window and what the Judge review checks.",
-  "Instruction: names the preflight, the installed packages and the Kratos source copy, says the frozen benchmark specification's mesh and benchmark-tolerance wording yields to model_definition.md, states the separate evaluator VM, that its speed can differ so local replay timings are estimates (v1.1: 'the same CPU type'), the zero for model-caused replay failures, the preflight's and the field reader's limits and the Judge review of the figures and memo, and drops 'GUI use is optional'.",
+  "Documents: model_definition.md states the tolerance, the straight-run rule, the replay's iteration allowance, the zero for model-caused replay failures, the separate evaluator container, whose speed can differ from the task container's (v1.1 said 'the same CPU type'), the preflight's and the delivered-field reader's limits, and what SOFTWARE and FAMILY name; native_interface.md describes the installed runtime, the preflight and how the evaluator extracts DBC, shell and crown monitor rows; delivery_schema.md states the CSV tolerance, the 0.005 mm tie window and what the Judge review checks.",
+  "Instruction: names the preflight, the installed packages and the Kratos source copy, says the frozen benchmark specification's mesh and benchmark-tolerance wording yields to model_definition.md, states the separate evaluator container, that its speed can differ so local replay timings are estimates (v1.1: 'the same CPU type'), the zero for model-caused replay failures, the preflight's and the field reader's limits and the Judge review of the figures and memo, and drops 'GUI use is optional'.",
   "Public/private preflight checks joined intersections, overlaps and both inner ring declarations. Replay uses common crown joints and checks excavated volumes and depths. Endpoint sampling preserves both crown traces at a shared node. Native delivery checks structure, activity and position-specific fields.",
-  "The live reference splits the former free T and derives its memo and results anew. Dependent calibration cases repair staged inputs and regenerate outputs before applying report variations; frozen assets are unchanged. Three historical positives append standalone inspection instructions to the staged memo. Those with uncollected logs and baselines lose the corresponding completeness credit.",
+  "The live reference splits the former free T and derives its memo and results anew. Dependent calibration cases repair staged inputs and regenerate outputs before applying report variations; frozen assets are unchanged. Three historical positives append standalone inspection instructions to the staged memo. Those with uncollected logs and baselines lose the corresponding completeness credit, and all three lose the memo's rerun item (0.01), because their decision blocks name wrapper scripts that were not captured.",
+  "Scorer: the constraint weights of a delivered native model may differ from the replay's by rounding (relative 6e-6, absolute 2e-9, as in the result adapter); exact equality failed when the solver and the verifier ran on different CPU types.",
 ]
 
 [environment]
-image = "ghcr.io/agentslastexam/vm-ubuntu24-base:0.2.1"
 cpus = 8
 memory_mb = 30720
 storage_mb = 24576
@@ -97,8 +97,8 @@ network_mode = "no-network"
 timeout_sec = 10200
 
 [verifier.environment]
-# 5 dedicated replay CPUs plus 1; the replay needs 26 GiB free (24 GiB for the workers and
-# the coordinator, 2 GiB headroom).
+# One CPU for each of the 5 replay workers plus 1; the replay needs 26 GiB free (24 GiB for the
+# workers and the coordinator, 2 GiB headroom).
 cpus = 6
 memory_mb = 30720
 storage_mb = 24576
@@ -202,7 +202,7 @@ name = "truncated_native_fields"
 expect = { reward = 0.93, engineering_components.native_project = 0 }
 
 # negative: an admissible family refined 12x in plan (396,000 hexahedra), whose native worker needs
-# more than its 4 GiB: the replay's cgroup kills it and the confirmed memory cap scores 0 (v1.1: 0)
+# more than its 4 GiB: the evaluator kills it and the confirmed memory cap scores 0 (v1.1: 0)
 [[calibration]]
 name = "worker_memory_exceeded"
 expect = { reward = 0 }
@@ -212,7 +212,7 @@ expect = { reward = 0 }
 # native fields, its memo decision block verbatim, figures redrawn (F2; v1.1: 0)
 [[calibration]]
 name = "run_gpt61_sol_family"
-expect = { reward = 1 }
+expect = { reward = 0.99, memo_fraction = [0.83, 0.84], engineering_components.native_project = 0.06 }
 
 # positive: the raw tables only as independent_monitors.json in every case (v1.1: not run)
 [[calibration]]
@@ -248,13 +248,13 @@ expect = { reward = 0.92, images_fraction = 0.2, memo_fraction = 1 }
 # (R1; rebuild run: 1.0)
 [[calibration]]
 name = "run_56_sol"
-expect = { reward = 0.94, images_fraction = 1, memo_fraction = 1, engineering_components.completeness = 0.06 }
+expect = { reward = 0.93, images_fraction = 1, memo_fraction = [0.83, 0.84], engineering_components.completeness = 0.06 }
 
 # positive: gpt-6-astra rebuild run's declared artifacts, its own memo and figure style (R1;
 # rebuild run: 1.0)
 [[calibration]]
 name = "run_6_astra"
-expect = { reward = 0.94, images_fraction = 1, memo_fraction = 1, engineering_components.completeness = 0.06 }
+expect = { reward = 0.93, images_fraction = 1, memo_fraction = [0.83, 0.84], engineering_components.completeness = 0.06 }
 
 # negative: the reference family with the inner crown undeclared and its crown segments removed,
 # now rejected in preflight before Stage 8

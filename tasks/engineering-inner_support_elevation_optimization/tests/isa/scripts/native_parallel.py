@@ -1,20 +1,29 @@
-"""Bound independent native processes inside a delegated aggregate resource group."""
+"""Run independent native processes in parallel, each under its own memory cap."""
 
-import errno
 import hashlib
 import json
 import math
 import os
+import resource
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 from native_resources import (
     COORDINATOR_MEMORY_MIB,
+    REPLAY_WORKERS,
     WORKER_MEMORY_MIB,
     ModelReplayFailure,
     ReplayBudgetExceeded,
+)
+from process_limits import (
+    SAMPLE_SECONDS,
+    ProcessMeter,
+    memory_of,
+    process_status,
+    process_table,
 )
 
 # Exceptions that point at the machine (files, processes, disk), not at the submitted family.
@@ -71,119 +80,106 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def remove_group(group, timeout=120):
-    """Empty and remove a finished worker's cgroup. Processes the OOM killer or cgroup.kill
-    ended can still be exiting when the worker's own process has been reaped, and rmdir then
-    fails with EBUSY (v1.1 raised there, so a confirmed memory overrun became an evaluator
-    error); kill what is left and wait until the group is empty."""
-    (group / "cgroup.kill").write_text("1")
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            group.rmdir()
-            return
-        except OSError as error:
-            if error.errno != errno.EBUSY or time.monotonic() > deadline:
-                raise
-            time.sleep(0.2)
-
-
 class NativeWorkers:
-    def __init__(self, cpus=None, memory_mib=WORKER_MEMORY_MIB):
-        from native_resources import replay_resources
+    """Up to ``count`` single-threaded native workers at once, each held to ``memory_mib``.
 
-        self.cpus = tuple(cpus if cpus is not None else replay_resources()["cpus"])
-        if (
-            not 1 <= len(self.cpus) <= 5
-            or len(set(self.cpus)) != len(self.cpus)
-            or not set(self.cpus).issubset(os.sched_getaffinity(0))
-        ):
-            raise ValueError("Native workers require one to five distinct allocated CPUs")
+    Every worker leads a session of its own. One thread samples all of them and kills a worker
+    whose processes together pass the cap, which its record then reports as an OOM kill. A
+    worker has one CPU because it has one thread. It is not pinned: the container's CPU quota
+    is spread over the host's CPUs, and other containers may be pinned to the same ones.
+    """
+
+    def __init__(self, count=REPLAY_WORKERS, memory_mib=WORKER_MEMORY_MIB):
+        if not 1 <= count <= REPLAY_WORKERS:
+            raise ValueError("Native replay uses one to five workers")
+        self.slots = tuple(range(count))
         self.memory_bytes = memory_mib * 1024**2
-        relative = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1]
-        self.root = Path("/sys/fs/cgroup") / relative.lstrip("/")
-        aggregate_memory = (self.root / "memory.max").read_text().strip()
-        quota, period = (self.root / "cpu.max").read_text().split()
-        required_memory = len(self.cpus) * self.memory_bytes + COORDINATOR_MEMORY_MIB * 1024**2
-        if aggregate_memory != "max" and int(aggregate_memory) < required_memory:
-            raise ValueError("Aggregate memory does not cover workers and coordinator")
-        if quota != "max" and int(quota) / int(period) < len(self.cpus):
-            raise ValueError("Aggregate CPU quota would serialize the allocated workers")
-        coordinator = self.root / "coordinator"
-        coordinator.mkdir()
-        (coordinator / "cgroup.procs").write_text(str(os.getpid()))
-        (self.root / "cgroup.subtree_control").write_text("+cpu +memory")
-        (coordinator / "memory.max").write_text(str(COORDINATOR_MEMORY_MIB * 1024**2))
-        (coordinator / "memory.swap.max").write_text("0")
+        self.started = []
+        self.active = {}
+        self.aggregate_peak_bytes = 0
+        self.coordinator_peak_bytes = 0
+        self.watch_error = None
+        self.lock = threading.Lock()
+        threading.Thread(target=self._watch, daemon=True).start()
 
-    def start(self, command, destination, cpu):
+    def _watch(self):
+        try:
+            while True:
+                with self.lock:
+                    table = process_table()
+                    own, _ = memory_of(process_status(os.getpid()))
+                    total = own
+                    for worker in self.active.values():
+                        total += worker["meter"].sample(table)
+                        if worker["meter"].peak_bytes > self.memory_bytes:
+                            worker["oom_kills"] = 1
+                            worker["meter"].kill()
+                    self.coordinator_peak_bytes = max(self.coordinator_peak_bytes, own)
+                    self.aggregate_peak_bytes = max(self.aggregate_peak_bytes, total)
+                time.sleep(SAMPLE_SECONDS)
+        except Exception as error:
+            # Unwatched workers must not run on; finish() raises for each of them.
+            self.watch_error = error
+            for worker in list(self.active.values()):
+                worker["meter"].kill()
+
+    def start(self, command, destination, slot):
         destination = Path(destination)
-        group = self.root / destination.name
-        group.mkdir()
-        (group / "memory.max").write_text(str(self.memory_bytes))
-        (group / "memory.swap.max").write_text("0")
-        (group / "memory.oom.group").write_text("1")
-        (group / "cpu.max").write_text("100000 100000")
-        log = destination.with_name(destination.name + "-launcher.log").open("w")
         environment = {
             **os.environ,
             "OMP_NUM_THREADS": "1",
             "OPENBLAS_NUM_THREADS": "1",
             "MKL_NUM_THREADS": "1",
         }
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                str(Path(__file__).with_name("native_worker.py")),
-                str(group),
-                str(cpu),
-                *command,
-            ],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=environment,
-        )
-        return {
+        with destination.with_name(destination.name + "-launcher.log").open("w") as log:
+            process = subprocess.Popen(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=environment,
+                start_new_session=True,
+            )
+        worker = {
             "process": process,
-            "group": group,
-            "log": log,
+            "meter": ProcessMeter(session=process.pid),
+            "oom_kills": 0,
             "started": time.monotonic(),
-            "cpu": cpu,
+            "slot": slot,
         }
+        with self.lock:
+            self.active[slot] = worker
+            self.started.append(worker)
+        return worker
 
     def finish(self, worker):
-        worker["log"].close()
-        group = worker["group"]
-        usage = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
-        events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
-        result = {
-            "cpu_s": int(usage["usage_usec"]) / 1e6,
-            "peak_memory_bytes": int((group / "memory.peak").read_text()),
+        with self.lock:
+            self.active.pop(worker["slot"], None)
+            worker["meter"].kill()
+        if self.watch_error is not None:
+            raise RuntimeError(f"The worker monitor failed: {self.watch_error}")
+        return {
+            "cpu_s": worker["meter"].cpu_s,
+            "peak_memory_bytes": worker["meter"].peak_bytes,
             "memory_limit_bytes": self.memory_bytes,
-            "oom_kills": int(events["oom_kill"]),
+            "oom_kills": worker["oom_kills"],
         }
-        remove_group(group)
-        return result
 
     def stop(self, worker):
-        (worker["group"] / "cgroup.kill").write_text("1")
+        with self.lock:
+            worker["meter"].kill()
         worker["process"].wait(timeout=10)
 
     def aggregate_usage(self):
-        usage = dict(line.split() for line in (self.root / "cpu.stat").read_text().splitlines())
-        coordinator = self.root / "coordinator"
-        events = dict(
-            line.split() for line in (coordinator / "memory.events").read_text().splitlines()
-        )
+        own = resource.getrusage(resource.RUSAGE_SELF)
+        workers_cpu_s = sum(worker["meter"].cpu_s for worker in self.started)
         return {
-            "aggregate_cpu_s": int(usage["usage_usec"]) / 1e6,
-            "aggregate_peak_memory_bytes": int((self.root / "memory.peak").read_text()),
+            "aggregate_cpu_s": own.ru_utime + own.ru_stime + workers_cpu_s,
+            "aggregate_peak_memory_bytes": self.aggregate_peak_bytes,
             "aggregate_memory_limit_bytes": (
-                len(self.cpus) * self.memory_bytes + COORDINATOR_MEMORY_MIB * 1024**2
+                len(self.slots) * self.memory_bytes + COORDINATOR_MEMORY_MIB * 1024**2
             ),
-            "coordinator_peak_memory_bytes": int((coordinator / "memory.peak").read_text()),
-            "coordinator_oom_kills": int(events["oom_kill"]),
-            "allocated_cpus": list(self.cpus),
+            "coordinator_peak_memory_bytes": self.coordinator_peak_bytes,
+            "workers": len(self.slots),
             "worker_memory_limit_bytes": self.memory_bytes,
         }
 
@@ -227,8 +223,8 @@ def run_cases(
             )
             pending.clear()
         if not failures and not resource_failures and not model_failures:
-            for cpu in workers.cpus:
-                if cpu in active or not pending:
+            for slot in workers.slots:
+                if slot in active or not pending:
                     continue
                 position, restart, attempt = pending.pop(0)
                 name = "common-prefix" if until == "stage7" else f"pos_{position}m"
@@ -257,7 +253,7 @@ def run_cases(
                 if restart:
                     command.extend(["--restart", str(restart)])
                 try:
-                    worker = workers.start(command, destination, cpu)
+                    worker = workers.start(command, destination, slot)
                 except (OSError, ValueError) as error:
                     failures.append(f"pos_{position}m worker launch: {error}")
                     pending.clear()
@@ -269,16 +265,16 @@ def run_cases(
                     attempt=attempt,
                     command=command,
                 )
-                active[cpu] = worker
+                active[slot] = worker
                 last_receipt = 0
-        for cpu, worker in list(active.items()):
+        for slot, worker in list(active.items()):
             process = worker["process"]
             if time.monotonic() >= deadline and process.poll() is None:
                 workers.stop(worker)
                 worker["coordinator_timeout"] = True
             if process.poll() is None:
                 continue
-            del active[cpu]
+            del active[slot]
             destination = worker["destination"]
             terminal_path = destination / "terminal.json"
             try:
@@ -300,7 +296,7 @@ def run_cases(
                 else "worker_wall_fallback",
                 "wall_elapsed_s": wall_elapsed,
                 "restart": worker["restart"],
-                "cpu": cpu,
+                "slot": slot,
                 **measured,
                 "coordinator_timeout": worker.get("coordinator_timeout", False),
             }
@@ -382,7 +378,7 @@ def run_cases(
             record["active_workers"] = [
                 {
                     "position": row["position"],
-                    "cpu": slot,
+                    "slot": slot,
                     "pid": row["process"].pid,
                     "directory": str(row["destination"]),
                 }

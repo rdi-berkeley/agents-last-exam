@@ -1,6 +1,5 @@
-"""Select native replay workers within guest affinity, quota and memory headroom."""
+"""The replay's published resources, and the check that the machine provides them."""
 
-import json
 import os
 from pathlib import Path
 
@@ -25,50 +24,46 @@ class ModelReplayFailure(RuntimeError):
     native state audit or monitor extraction); it scores zero with this receipt."""
 
 
-def replay_resources(cpus=None, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
-    available = sorted(os.sched_getaffinity(0))
+def replay_resources(workers=REPLAY_WORKERS, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    """Check that this machine can give every worker its CPU and memory; raises ValueError.
+
+    /proc/meminfo is the host's in a container, so the limits of the container's own cgroup and
+    of every group above it that is visible count as well. Page cache is reclaimable there.
+    """
+    cpus = float(len(os.sched_getaffinity(0)))
     memory = next(
         int(line.split()[1]) * 1024
         for line in (proc / "meminfo").read_text().splitlines()
         if line.startswith("MemAvailable:")
     )
-    capacity = len(available)
     relative = next(
-        line.split("::", 1)[1]
-        for line in (proc / "self/cgroup").read_text().splitlines()
-        if line.startswith("0::")
+        (
+            line.split("::", 1)[1]
+            for line in (proc / "self/cgroup").read_text().splitlines()
+            if line.startswith("0::")
+        ),
+        "/",
     )
     group = cgroups / relative.lstrip("/")
     while True:
         if (group / "cpu.max").exists():
             quota, period = (group / "cpu.max").read_text().split()
             if quota != "max":
-                capacity = min(capacity, int(quota) // int(period))
+                cpus = min(cpus, int(quota) / int(period))
         if (group / "memory.max").exists():
             limit = (group / "memory.max").read_text().strip()
             if limit != "max":
-                current = int((group / "memory.current").read_text())
-                memory = min(memory, max(0, int(limit) - current))
+                stat = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+                cache = int(stat["active_file"]) + int(stat["inactive_file"])
+                used = int((group / "memory.current").read_text()) - cache
+                memory = min(memory, int(limit) - used)
         if group == cgroups:
             break
         group = group.parent
-    capacity = min(
-        REPLAY_WORKERS,
-        capacity,
-        (memory - (COORDINATOR_MEMORY_MIB + 2048) * 1024**2) // (WORKER_MEMORY_MIB * 1024**2),
-    )
-    selected = tuple(available[: max(0, capacity)] if cpus is None else cpus)
-    if (
-        not 1 <= len(selected) <= capacity
-        or any(type(cpu) is not int for cpu in selected)
-        or len(set(selected)) != len(selected)
-        or not set(selected).issubset(available)
-    ):
-        raise ValueError("Invalid native evaluator CPU allocation or insufficient memory headroom")
-    return {"cpus": selected, "available_cpus": available, "available_memory_bytes": memory}
-
-
-if __name__ == "__main__":
-    import sys
-
-    print(json.dumps(replay_resources(json.loads(sys.argv[1]) if len(sys.argv) > 1 else None)))
+    needed = (workers * WORKER_MEMORY_MIB + COORDINATOR_MEMORY_MIB + 2048) * 1024**2
+    if cpus < workers or memory < needed:
+        raise ValueError(
+            f"The replay needs {workers} CPUs and {needed} bytes of memory; "
+            f"{cpus:g} CPUs and {memory} bytes are available"
+        )
+    return {"available_cpus": cpus, "available_memory_bytes": memory}

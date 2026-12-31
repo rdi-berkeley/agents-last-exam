@@ -122,15 +122,15 @@ them receives zero.
 
 ## Native replay resource policy
 
-The task VM has 8 vCPU and 30 GiB RAM. The original solver window remains
-18000 seconds (5 hours). The independent native replay runs on a separate
-evaluator VM, which receives only the family inputs and deliverables:
+The task container has 8 vCPU and 30 GiB RAM. The original solver window remains
+18000 seconds (5 hours). The independent native replay runs in a separate
+evaluator container, which receives only the family inputs and deliverables:
 `answer.json`, `case_summary.csv`, the memo, the five images, `family.json`,
 `model.mdpa`, `Materials.json`, and each case's
 `native_model.mdpa`, `native_nodal_fields.tsv`, raw monitor table and inspection
 products, plus any inert rerun utilities listed in `native_interface.md`. It
-receives no restart checkpoints. Its speed can differ from the task VM's in
-either direction, so replay times measured in the task VM are estimates, not
+receives no restart checkpoints. Its speed can differ from the task container's in
+either direction, so replay times measured in the task container are estimates, not
 guarantees. Independent native replay receives
 exactly 6600 seconds (110 minutes) of wall-clock time from native replay start.
 This shared budget includes computing the common Stage 7 prefix once, running
@@ -140,8 +140,9 @@ the common prefix.
 
 Each replay worker, including the common-prefix worker, is single-threaded
 with one CPU and a 4 GiB memory cap. Five suffix workers plus the coordinator's
-4 GiB allowance have a 24 GiB aggregate memory cap, with swap disabled. The
-evaluator VM provides headroom outside this replay allocation. The evaluator
+4 GiB allowance have a 24 GiB aggregate memory cap. The caps count anonymous
+and shared memory, swapped pages included, not file cache. The
+evaluator container provides headroom outside this replay allocation. The evaluator
 must provide the published allocation to apply resource-exhaustion scoring.
 
 There is no element-count cap. You may choose or revise the mesh within the
