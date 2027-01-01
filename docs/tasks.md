@@ -1,6 +1,6 @@
 # ALE v1.5 tasks
 
-113 tasks across 13 fields. Fields are provisional. Tasks marked "yes" under LLM judge need [judge settings](llm-judge.md). The full manifest is [metadata/tasks.csv](../metadata/tasks.csv).
+112 tasks across 13 fields. Fields are provisional. Tasks marked "yes" under LLM judge need [judge settings](llm-judge.md). The full manifest is [metadata/tasks.csv](../metadata/tasks.csv).
 
 ## Agriculture and environment (1)
 
@@ -38,7 +38,7 @@
 | [Name reading in early modern English secretary hand](../tasks/secretary_hand_name_reading/instruction.md) | 4 | 8 GiB | 2 h | none | no |
 | [Wu Chinese speech to Mandarin transcription](../tasks/wu_to_mandarin_transcription/instruction.md) | 4 | 8 GiB | 2 h | none | yes |
 
-## Engineering (34)
+## Engineering (33)
 
 | Task | CPUs | Memory | Time limit | Network | LLM judge |
 |:---|---:|---:|---:|:---|:---|
@@ -54,7 +54,6 @@
 | [HVAC operations across randomized buildings](../tasks/hvac_operations_randomized_buildings_instance_1/instruction.md) | 2 | 8 GiB | 12 h | none | no |
 | [HVAC operations in a known building](../tasks/hvac_operations_known_building_instance_1/instruction.md) | 2 | 8 GiB | 4 h | none | no |
 | [Hub recognition failure on a gripper core board](../tasks/s13_gripper_core_board_hub_recognition_failure_4875db33/instruction.md) | 2 | 4 GiB | 1.5 h | open | yes |
-| [Inner support elevation optimization for a pit-in-pit excavation](../tasks/engineering-inner_support_elevation_optimization/instruction.md) | 8 | 30 GiB | 5 h | none | yes |
 | [Intermittent power and synchronization loss diagnosis](../tasks/s39_intermittent_power_and_synchronization_loss_dba0014e/instruction.md) | 4 | 8 GiB | 0.7 h | open | yes |
 | [Intermittent servo power loss diagnosis](../tasks/s20_intermittent_servo_power_loss_d4573cb3/instruction.md) | 4 | 8 GiB | 2 h | open | yes |
 | [Kijfhoek track section inventory in QGIS](../tasks/qgis_kijfhoek_track_section_inventory_b8ba298e/instruction.md) | 4 | 8 GiB | 4 h | none | no |

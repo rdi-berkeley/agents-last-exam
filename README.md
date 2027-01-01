@@ -28,13 +28,13 @@ Led by **[UC Berkeley RDI](https://rdi.berkeley.edu/)** × **RDI Foundation**
 
 Agents' Last Exam (ALE) measures AI agents on long-horizon professional work with verifiable outcomes. Each task gives an agent a real working environment and a job to finish. A hidden grader then scores what the agent delivers.
 
-**ALE v1.5 is the current version.** It has **113 tasks across 13 fields**, from circuit design and medical imaging to P&ID digitization and database reconstruction. The [task list](docs/tasks.md) links to every one.
+**ALE v1.5 is the current version.** It has **112 tasks across 13 fields**, from circuit design and medical imaging to P&ID digitization and database reconstruction. The [task list](docs/tasks.md) links to every one.
 
 ## What's new in v1.5
 
-- **New tasks.** 94 of the 113 tasks are new to ALE. The other 19 are v1.1 tasks rebuilt with revised environments and graders.
+- **New tasks.** 94 of the 112 tasks are new to ALE. The other 18 are v1.1 tasks rebuilt with revised environments and graders.
 - **New framework.** Tasks now run on [Orbit](https://github.com/AgentsLastExam/orbit) instead of the `ale_run` toolkit used for v1.1.
-- **Self-contained tasks.** Each task folder holds its own instructions, image definition, resource limits and grader. 103 of the 113 tasks run without network access.
+- **Self-contained tasks.** Each task folder holds its own instructions, image definition, resource limits and grader. 102 of the 112 tasks run without network access.
 
 ### Orbit and Harbor
 
