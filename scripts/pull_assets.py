@@ -23,7 +23,7 @@ DATASET = "agents-last-exam/agents-last-exam-1.5-assets"
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tasks", nargs="*", metavar="TASK", help="folder names below tasks/")
-    parser.add_argument("--all", action="store_true", help="download every task (about 41 GB)")
+    parser.add_argument("--all", action="store_true", help="download every task (about 38 GB)")
     args = parser.parse_args()
     with (ROOT / "metadata/tasks.csv").open(encoding="utf-8", newline="") as stream:
         manifest = {row["task"]: row for row in csv.DictReader(stream)}
