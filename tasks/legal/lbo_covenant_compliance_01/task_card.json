@@ -1,0 +1,99 @@
+{
+  "taskId": "legal/lbo_covenant_compliance_01",
+  "title": "Leveraged Buyout Credit Agreement Covenant Compliance Audit",
+  "summary": "Audit FY2025 covenant EBITDA, net leverage, springing maintenance covenant status, excess cash flow sweep, restricted payment capacity, and incremental debt capacity under a staged leveraged-finance Credit Agreement and financial schedules.",
+  "category": "legal",
+  "releaseStatus": "self_contained_controls_passed",
+  "software": [
+    "Python 3"
+  ],
+  "taskPrompt": "You are assisting lender's counsel on an FY2025 covenant compliance audit for Harborview Logistics Holdings, Inc. under its senior secured Credit Agreement.\n\n## Closed-Book Rule\n\n- Use only the staged materials under `base/input`.\n- Do not use outside web search or external legal or financial knowledge.\n- The Credit Agreement excerpts govern all definitions and calculations. Management's non-GAAP Adjusted EBITDA memo is context only and is not covenant-compliant.\n\n## Inputs\n\n- Task brief: `base/input/task_brief.md`\n- Credit Agreement excerpts: `base/input/credit_agreement_excerpts.md`\n- Output contract and field schema: `base/input/output_contract.json`\n- Supporting schedules in `base/input`: consolidated income statement, Portside standalone quarterly results, cost synergy log, debt and cash schedule, and FY2025 cash flow and equity activity.\n\n## Your Task\n\nUsing the Credit Agreement definitions and the staged FY2025 schedules (fiscal year ended December 31, 2025; Portside acquired October 1, 2025):\n\n1. Compute permitted restructuring add-backs, Consolidated EBITDA on a Pro Forma Basis, Senior Secured Net Debt, Total Net Debt, and the Senior Secured and Total Net Leverage Ratios.\n2. Determine whether the springing financial maintenance covenant is tested as of December 31, 2025, and whether the Borrower is compliant.\n3. Compute FY2025 Excess Cash Flow, the applicable ECF Sweep Percentage, and the required mandatory prepayment after the voluntary prepayment credit.\n4. Determine whether the proposed $28,000,000 sponsor dividend is permitted under Section 6.08, and the maximum dividend that could be paid immediately under all available baskets and conditions.\n5. Determine whether the proposed $22,000,000 senior secured equipment facility may be incurred under Section 6.01, and the maximum new senior secured Indebtedness permitted immediately.\n\n## Deliverable\n\nWrite exactly one JSON file here:\n\n- `base/output/covenant_audit.json`\n\nReport all 15 fields specified in `base/input/output_contract.json` with the exact field names, units, and JSON types required there. Carry full precision through intermediate steps and round final values as specified in `base/input/output_contract.json`. Do not modify files under `base/input`.\n",
+  "agentMustDo": [
+    "Read the staged Credit Agreement excerpts, output contract, and all supporting financial schedules under input/.",
+    "Apply the contractual EBITDA add-back cap (calculated after giving effect to the restructuring add-back), Pro Forma acquisition adjustment, certified synergy filter, and Qualified Cash cap and exclusions.",
+    "Evaluate the springing maintenance covenant trigger, the Excess Cash Flow sweep tier and voluntary prepayment credit, the Restricted Payments builder basket leverage condition and general basket, and concurrent fixed and ratio debt basket capacity.",
+    "Write output/covenant_audit.json with all 15 fields matching the public output_contract.json schema and units."
+  ],
+  "inputFiles": [
+    {
+      "name": "task_brief.md",
+      "format": "Markdown",
+      "path": "input/task_brief.md",
+      "description": "Engagement context, transaction timeline, borrower requests, and staged file index."
+    },
+    {
+      "name": "credit_agreement_excerpts.md",
+      "format": "Markdown",
+      "path": "input/credit_agreement_excerpts.md",
+      "description": "Synthetic Credit Agreement definitions (Section 1.01), Pro Forma and ratio rules (Sections 1.03-1.04), ECF prepayment (Section 2.05(b)), debt and dividend covenants (Sections 6.01, 6.08), and springing maintenance covenant (Section 7.11)."
+    },
+    {
+      "name": "financial_statements.csv",
+      "format": "CSV",
+      "path": "input/financial_statements.csv",
+      "description": "FY2025 GAAP consolidated income statement and FY2024 consolidated net income."
+    },
+    {
+      "name": "portside_standalone.csv",
+      "format": "CSV",
+      "path": "input/portside_standalone.csv",
+      "description": "Portside Cold Chain LLC quarterly standalone results for Q1-Q4 2025, split by pre- and post-acquisition periods."
+    },
+    {
+      "name": "synergy_log.json",
+      "format": "JSON",
+      "path": "input/synergy_log.json",
+      "description": "Annualized run-rate cost synergy initiatives with completion dates and CFO certification status."
+    },
+    {
+      "name": "debt_and_cash_schedule.csv",
+      "format": "CSV",
+      "path": "input/debt_and_cash_schedule.csv",
+      "description": "December 31, 2025 debt balances, revolver commitment and letters of credit, and cash balances by entity and restriction."
+    },
+    {
+      "name": "cash_flow_and_equity.csv",
+      "format": "CSV",
+      "path": "input/cash_flow_and_equity.csv",
+      "description": "FY2025 cash interest, cash taxes, capital expenditures, Term Loan amortization and voluntary prepayments, sponsor equity contributions, and prior basket usage."
+    },
+    {
+      "name": "management_ebitda_memo.md",
+      "format": "Markdown",
+      "path": "input/management_ebitda_memo.md",
+      "description": "Management non-GAAP Adjusted EBITDA bridge containing non-covenant add-backs; included as a reconciliation distractor."
+    },
+    {
+      "name": "output_contract.json",
+      "format": "JSON",
+      "path": "input/output_contract.json",
+      "description": "Required output filename, field names, JSON types, units, rounding rules, scoring tolerances, and field weights."
+    }
+  ],
+  "referenceFiles": [
+    {
+      "name": "covenant_audit.json",
+      "format": "JSON",
+      "path": "output/covenant_audit.json",
+      "description": "Required structured covenant compliance audit deliverable with 11 numeric fields and 4 boolean determinations."
+    }
+  ],
+  "evaluation": "The task is self-contained (requires_task_data=false): start() stages only input/ into the sandbox and verifies that reference/ is absent. evaluate() runs host-side, parses output/covenant_audit.json, and compares all 15 fields against a host-side Decimal reference model computed from the staged schedules. Missing output, malformed JSON, or a non-object root scores 0.0. Otherwise each field earns its published weight (summing to 100) if it has the required JSON type and matches within the published tolerance (USD 1.00 for currency fields, 0.005 for leverage ratios, 0.01 for percentages, exact match for booleans). Booleans in numeric fields and non-finite numbers receive no credit for that field. Controls: the full covenant-compliant calculation scores 1.0; substituting management Adjusted EBITDA, omitting the circular restructuring cap, netting all cash, ignoring the builder-basket leverage condition, or netting new debt proceeds each reduce the score across multiple dependent fields; missing or malformed output scores 0.0.",
+  "vm": {
+    "snapshot": "cpu-free-ubuntu",
+    "vcpus": 4,
+    "memory_gb": 16,
+    "disk_gb": 200,
+    "timeout_s": 3600
+  },
+  "taxonomy": {
+    "domain_id": "7",
+    "domain_code": "legal",
+    "subdomain_id": "7.3",
+    "subdomain_code": "corporate_finance_transactions",
+    "subdomain_name": "Corporate, Finance & Transactional Law"
+  },
+  "requiredSystemPackages": [
+    "python3"
+  ]
+}

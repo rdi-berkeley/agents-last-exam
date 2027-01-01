@@ -1,0 +1,11 @@
+item,category,lien_or_restriction,balance_usd,as_of,notes
+revolving_credit_facility_drawn,debt,senior_secured,68000000.00,2025-12-31,"Drawn revolving loans"
+revolving_credit_facility_commitment,facility_limit,not_applicable,150000000.00,2025-12-31,"Aggregate Revolving Commitments"
+letters_of_credit_issued_undrawn,letter_of_credit,senior_secured,6000000.00,2025-12-31,"Undrawn face amount of standby letters of credit"
+letters_of_credit_drawn_unreimbursed,debt,senior_secured,0.00,2025-12-31,"Drawn and unreimbursed LC reimbursement obligations"
+term_loan_b_outstanding,debt,senior_secured,380000000.00,2025-12-31,"Outstanding principal after FY2025 scheduled amortization and voluntary prepayments"
+senior_unsecured_notes,debt,unsecured,125000000.00,2025-12-31,"6.75% Senior Notes due 2031"
+finance_lease_obligations,debt,unsecured,14500000.00,2025-12-31,"Capital/finance lease liabilities (includes 6000000.00 new equipment leases originated in FY2025)"
+cash_borrower_and_domestic_guarantors,cash,unrestricted,38200000.00,2025-12-31,"Operating accounts of Borrower and Domestic Guarantor Restricted Subsidiaries"
+cash_foreign_non_guarantor_subsidiaries,cash,foreign_non_guarantor,11400000.00,2025-12-31,"Held by Foreign Non-Guarantor Subsidiaries; subject to local repatriation restrictions"
+cash_customer_escrow,cash,restricted,3100000.00,2025-12-31,"Restricted customer escrow deposits"

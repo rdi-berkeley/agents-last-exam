@@ -1,0 +1,21 @@
+{
+  "transaction": "Portside Acquisition (closed 2025-10-01)",
+  "initiatives": [
+    {
+      "initiative_id": "SYN-01",
+      "description": "Freight lane and cold-storage procurement consolidation",
+      "annualized_run_rate_usd": 4800000.00,
+      "actions_completed_date": "2025-11-15",
+      "cfo_certified": true,
+      "status": "realized"
+    },
+    {
+      "initiative_id": "SYN-02",
+      "description": "IT platform migration and ERP consolidation",
+      "annualized_run_rate_usd": 3200000.00,
+      "actions_completed_date": null,
+      "cfo_certified": false,
+      "status": "projected_only"
+    }
+  ]
+}
